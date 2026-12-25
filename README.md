@@ -20,7 +20,38 @@ The program runs as it always does. Then its output opens in the browser, and yo
 `--why` prints the same answer as text. That also suits a coding agent, which can ask instead of adding print statements and running again.
 
 ```
-BILL_ANSWER
+$ howcome -q --why 42.20 bill.py
+
+How come 42.20? (line 5 of the output)
+
+  1  line 34: print(f"{'total':<27}{total:>8.2f}")
+     print(f"{'total':<27}{42.201:>8.2f}")
+  2  line 33: total = bill(load("orders.csv"), member=True)
+     total = 42.201
+  3  line 30: return total
+     return 42.201
+  4  line 29: total -= total * DISCOUNT
+     46.89 -= 46.89 * 0.1
+     only because `member` was True
+  5  line 27, round 4 of the loop on line 24: total += cost
+     46.89 += 0.0
+     4 rounds, each +=: 29.0  12.899999999999999  4.99  0.0
+  6  line 25, round 4 of the loop on line 24: cost = qty * price
+     cost = 0.0 * 9.0
+  7  line 24, round 4: for item, qty, price in orders
+     qty = 0.0
+  8  line 18, round 4 of the loop on line 17: orders.append((row["item"], number(row["qty"]), number(row["price"])))
+     number(row["qty"]) gave 0.0
+  9  line 11: return 0.0
+ 10  line 11 ran because ValueError: could not convert string to float: 'l' was caught on line 10
+ 11  line 9: return float(text)
+     float('l')
+ 12  line 6: given as text = 'l' by the call on line 18
+ 13  line 18, round 4 of the loop on line 17: orders.append((row["item"], number(row["qty"]), number(row["price"])))
+     row["qty"] gave 'l'
+ 14  line 17: for row in csv.DictReader(f)
+ 15  orders.csv:5:5
+     mug,«l»,9.00
 ```
 
 More ways to use it:
@@ -39,7 +70,16 @@ More ways to use it:
 `howcome -m pytest` runs your tests as usual, and then you can ask about what pytest printed. Here a cart with two mugs costs too much, but only when another test ran before it:
 
 ```
-TEST_ANSWER
+$ howcome -q --why 20.2 -m pytest test_cart.py
+
+How come 20.2? (line 15 of the output)
+
+  1  test_cart.py:13: assert cart.total() == 17.00
+  2  cart.py:12: return round(sum(PRICES[name] * n for name, n in self.items.items()), 2)
+     return 20.2
+     self.items is the default on cart.py:5, which was made once and is shared by all calls
+     8.5 * 2 gave 17.0
+  3  cart.py:1: PRICES = {"tea": 3.20, "mug": 8.50, "tin": 5.00}
 ```
 
 The line that matters is not in the traceback at all. `unittest` works too.

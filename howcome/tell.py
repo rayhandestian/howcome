@@ -207,7 +207,7 @@ class Tale:
             k == "call" and nd.label in ("len", "bool") or k == "op" and nd.label in ("in", "not in", "not ") or k == "test"
         ):  # fmt: skip
             if self.text(e) == "True" and k == "op" and nd.label == "in":
-                key = next((q for q in w if self.k[q] not in ("mut", "whole")), None)
+                key = next((q for q in w if self.k[q] not in ("mut", "whole", "fed")), None)
                 if key is not None:
                     return key, 0, INF, 0, -1
             m = next((q for q in w if self.k[q] == "mut"), None)
@@ -223,6 +223,8 @@ class Tale:
                 for x, y in zip(a, b):
                     if x >= 0 and y >= 0 and self.text(x) != self.text(y):
                         return y if self.literal(x) and not self.literal(y) else x, 0, INF, 0, -1
+        if k == "fed":
+            return self.p[e][0], 0, INF, 0, -1
         if k == "whole" and w and not any(self.k[q] == "mut" for q in (*self.p[e], *w)):
             return w[0], 0, INF, 0, -1
         if k in ("list", "tuple", "set", "dict", "shape") and sum(q >= 0 for q in self.p[e]) > 1:
@@ -236,7 +238,7 @@ class Tale:
         if x.__class__ is dict and "el" in x:
             ops += [(q, 99) for q in x["el"] if q >= 0]
         if k != "whole":
-            ops += [(q, 98) for q in w if self.k[q] == "whole"]
+            ops += [(q, 98) for q in w if self.k[q] in ("whole", "fed")]
         if not ops:
             return None
         if k == "call" and self.node(e).label in ("any", "all") and x.__class__ is dict and x.get("el"):
@@ -267,7 +269,7 @@ class Tale:
                 s += 2
             if i == 99:
                 s += -6 if zero(t) else min(1, math.log10(1 + abs(number(t))) / 20)
-            if self.k[q] == "whole":
+            if self.k[q] in ("whole", "fed"):
                 s += 1
             if i == 1 and blame:
                 s += 9
@@ -354,7 +356,7 @@ class Tale:
                 break
         if q >= 0 and self.k[q] != "default" and not self.literal(q) and not self.constant(q):
             return q, 0, INF, 0, -1
-        key = next((q for q in self.w[e] or () if q >= 0 and self.k[q] not in ("whole", "mut")), None)
+        key = next((q for q in self.w[e] or () if q >= 0 and self.k[q] not in ("whole", "mut", "fed")), None)
         if key is not None and not self.constant(key):
             return key, 0, INF, 0, -1
         c = self.c[e]

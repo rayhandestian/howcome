@@ -6,7 +6,7 @@ unchanged program) has to name the literal. A miss is a cause that was not liste
     python tests/corpus/truth.py FILE            one program, with details
     python tests/corpus/truth.py --all FOLDER    many programs, a summary as JSON lines
 
-EVERY=5 in the environment takes every fifth program, JOBS=4 runs four at a time.
+TRIES=40 in the environment changes up to 40 literals of each program instead of 12. EVERY=5 takes every fifth program, JOBS=4 runs four at a time.
 """
 
 import ast
@@ -43,12 +43,12 @@ def native(source, path, timeout=10):
         f.flush()
         try:
             p = subprocess.run(
-                [sys.executable, "-c", boot, path, f.name], input=STDIN, capture_output=True, text=True,
-                timeout=timeout, env=env, cwd=os.path.dirname(path), errors="replace",
+                [sys.executable, "-c", boot, path, f.name], input=STDIN.encode(), capture_output=True,
+                timeout=timeout, env=env, cwd=os.path.dirname(path),
             )  # fmt: skip
         except subprocess.TimeoutExpired:
             return None
-    return p.stdout, p.returncode
+    return p.stdout.decode("utf-8", "replace"), p.returncode
 
 
 def literals(source):
@@ -87,7 +87,7 @@ def literals(source):
             new = repr(v * 1.5 + 0.25)
         elif type(v) is str and v and len(v) < 200:
             i = random.randrange(len(v))
-            if v[i] in "{}%\\\n":
+            if v[i] in "{}%\\" or v[i].isspace():  # words are told apart by their spaces
                 continue
             new = repr(v[:i] + random.choice("xqz7") + v[i + 1 :])
         else:
@@ -201,7 +201,7 @@ def causes(evs, strong=False):
                 for q in e[X][1]:
                     add(q)
             for q in e[W] or ():
-                if q is not None and q[K] == "whole":
+                if q is not None and q[K] in ("whole", "fed"):
                     add(q)
         else:
             for q in parents(e):
@@ -229,6 +229,8 @@ def test(path, tries=12, verbose=False, seed=0):
     r, out = record(source, path)
     if out != base[0]:
         return {"path": path, "skip": "recorded output differs"}
+    if r.thin or r.lost_at is not None:
+        return {"path": path, "skip": "too long to record all causes"}
     chunks = r.outs.get("stdout", [])
     text, words = word_events(chunks)
     if text != out:
@@ -259,10 +261,11 @@ def test(path, tries=12, verbose=False, seed=0):
         else:
             # Words were added or lost. Added ones are no part of the output that was asked about, so
             # only the first word that was replaced or lost is counted.
-            ops = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+            same = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+            ops = difflib.SequenceMatcher(None, a[same:], b[same:], autojunk=False).get_opcodes()
             op = next(o for o in ops if o[0] != "equal")
-            changed = [op[1]] if op[0] != "insert" else []
-            if m[1] and op[2] == len(a):  # the program stopped with an error before it came to print the rest
+            changed = [same + op[1]] if op[0] != "insert" else []
+            if m[1] and same + op[2] == len(a):  # the program stopped with an error before it came to print the rest
                 stopped += 1
                 continue
         changed = [i for i in changed if i is not None]
@@ -309,7 +312,7 @@ def child(path):
 
 def main():
     if sys.argv[1] == "--json":
-        print(json.dumps(test(sys.argv[2])))
+        print(json.dumps(test(sys.argv[2], int(os.environ.get("TRIES", "12")))))
         return
     if sys.argv[1] != "--all":
         print(json.dumps(test(os.path.abspath(sys.argv[1]), 40, True), indent=1))

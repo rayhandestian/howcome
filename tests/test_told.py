@@ -254,6 +254,33 @@ CASES = {
         "fine",
         ["only because `assert f(3) == 6` held"],
     ),
+    "generator given to a library": (
+        "import statistics\ndef cut(ps):\n    for p in ps:\n        yield p * 0.5\nprint(statistics.mean(cut([4, 8])))\n",
+        "3",
+        ["statistics.mean(<generator>) gave 3.0", "line 4, round 2 of the loop on line 3: yield p * 0.5", "8 * 0.5 gave 4.0"],
+    ),
+    "context manager": (
+        "import contextlib\n@contextlib.contextmanager\ndef tag(name):\n    print('<' + name)\n    yield\nwith tag('b'):\n    pass\n",
+        "<b",
+        ["print('<' + 'b')", "given as name = 'b' by the call on line 6"],
+    ),
+    "thread": (
+        "import threading\ndef f(n, k=2):\n    print(n * k)\nt = threading.Thread(target=f, args=(3,))\nt.start()\nt.join()\n",
+        "6",
+        ["print(3 * 2)", "given as n = 3 by the call on line 5", "line 4: t = threading.Thread(target=f, args=(3,))"],
+    ),
+    "async for": (
+        "import asyncio\nasync def ticks():\n    for i in range(3):\n        yield i * 2\nasync def main():\n    async for t in ticks():\n"
+        "        last = t\n    print('last', last, [t + 1 async for t in ticks()])\nasyncio.run(main())\n",
+        "last 4",
+        ["last = 4", "line 6, round 3: async for t in ticks()", "t = 4", "2 * 2 gave 4"],
+    ),
+    "file written and read": (
+        "import os\nwith open('n.txt', 'w') as f:\n    f.write(str(len('abc') + 4) + '\\n')\nwith open('n.txt') as f:\n    n = int(f.read())\n"
+        "os.remove('n.txt')\nprint('n is', n)\n",
+        "n is 7",
+        ["int('7\\n') gave 7", "line 3: f.write(str(len('abc') + 4) + '\\n')", "3 + 4"],
+    ),
 }  # fmt: skip
 
 

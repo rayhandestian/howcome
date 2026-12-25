@@ -24,9 +24,11 @@ object. Code this module cannot see may change a list; then the shadow notices
 and never answers with a stale origin.
 """
 
+import contextlib
 import gc
 import itertools
 import operator
+import random
 import re
 import sys
 import types
@@ -77,7 +79,7 @@ class State:
         self.pend = None  # the call that is about to enter a function
         self.opq = None  # the innermost call in progress
         self.lr = None  # (value, event) of the last return
-        self.ly = None  # (value, event) of the last value an iterator produced
+        self.ly = None  # (value, event, event of the iterator) of the last value an iterator produced
         self.full = False
         self.check = EVERY
         self.sweep = 20_000
@@ -90,6 +92,7 @@ class State:
         self.thread = get_ident()
         self.sent = None  # what was just given to generator.send
         self.gave = {}  # id of a value -> (value, event of the coroutine's return)
+        self.seeded = None  # the last call of random.seed
         self.callees = []  # of calls with * or ** that are being put together
         self.depth = 0  # how many calls are in progress, as the program would count them
         self.deepest = 1000
@@ -548,6 +551,12 @@ def attr_event(obj, name, v):
     return None
 
 
+def as_dict(o, d, ev):
+    """d is o.__dict__."""
+    if type(o) is not MODULE:
+        new_dict(d, {k: (v, attr_event(o, k, v), None) for k, v in d.items()}, ev)
+
+
 def whole(o, ev, nid, ctl, depth=3):
     """An event for a container as it is now: it depends on every element."""
     t = type(o)
@@ -893,7 +902,8 @@ def fields_from_args(ev, r, t, names, c):
         evs[n] = e
     evs.update(c.kevs)
     if is_a(r, tuple):
-        ev[E] = tuple(evs.get(n) for n in names)
+        made = attrs_of(t) or {}  # what the class body gave as defaults
+        ev[E] = tuple([evs[n] if n in evs else made[n][1] if n in made else None for n in names])
         return
     d = attrs_of(r, True)
     for n, e in evs.items():
@@ -903,6 +913,30 @@ def fields_from_args(ev, r, t, names, c):
 
 
 # -- iteration ---------------------------------------------------------------
+
+
+def offer(v, e, own):
+    """An iterator of the program has a value for whoever runs it. Our own code takes it away at once."""
+    if ST.ly is not None:
+        fed()
+    ST.ly = (v, e, own)
+
+
+def fed():
+    """Nobody took the last value, so it went into code that we cannot see into, such as statistics.mean.
+
+    Then all that is known of what comes out there is that it was made from this iterator, whose event `own`
+    is. So the iterator gets a list of what it gave: the last value, and what came before.
+    """
+    _, e, own = ST.ly
+    ST.ly = None
+    if e is None or own is None or ST.full:
+        return
+    w = own[W] or ()
+    old = None
+    if w and w[-1] is not None and w[-1][K] == "fed":
+        w, old = w[:-1], w[-1]
+    own[W] = (*w, [own[N], "fed", (e, old), None, None, None, None, tick(), None, None])
 
 
 class It:
@@ -915,9 +949,10 @@ class It:
     _native = None
     _size = None
 
-    def __init__(self, pairs, cls):
+    def __init__(self, pairs, cls, own=None):
         self._pairs = pairs
         self._cls = cls
+        self._own = own
 
     def __getattr__(self, name):
         if self._native is None or name[:2] == "__":
@@ -929,7 +964,7 @@ class It:
 
     def __next__(self):
         v, e = next(self._pairs)
-        ST.ly = (v, e)
+        offer(v, e, self._own)
         if self._size:
             self._size -= 1
         return v
@@ -998,9 +1033,44 @@ def pairs(o, ev, F, nid):
     return it_other(iter(o), ev, F, nid)
 
 
+class Later:
+    """What `async for` runs over: passes every value on, and tells the frame about it."""
+
+    def __init__(self, F, nid, it, e):
+        self.F = F
+        self.nid = nid
+        self.it = it
+        F.lq = e
+        F.li = -1
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        F = self.F
+        if ST.ly is not None:
+            fed()
+        ST.lr = None
+        v = await self.it.__anext__()
+        F.li = i = F.li + 1
+        F.lx = v
+        ly, lr, gave = ST.ly, ST.lr, ST.gave.get(id(v))
+        ST.ly = ST.lr = None
+        e = next((q[1] for q in (ly, lr, gave) if q is not None and q[0] is v), None)
+        F.le = e if e is not None else item(self.nid, F.lq, v, F, i)
+        return v
+
+
+def rounds_later(F, nid, o, e):
+    if not hasattr(type(o), "__aiter__"):
+        return o  # Python has something to say about that
+    it = o.__aiter__()
+    return Later(F, nid, it, e) if hasattr(type(it), "__anext__") else o
+
+
 def it_ours(o, ev, F, nid):
     for v in o:
-        ly = ST.ly
+        ly, ST.ly = ST.ly, None
         yield v, ly[1] if ly is not None and ly[0] is v else None
 
 
@@ -1093,7 +1163,9 @@ def it_other(it, ev, F, nid):
         if d is not None and d[0]() is it:
             ev[W] = (ev[W] or ()) + (d[1],)
     while True:
-        ST.ly = ST.lr = None
+        if ST.ly is not None:
+            fed()
+        ST.lr = None
         try:
             v = next(it)
         except StopIteration:
@@ -1101,7 +1173,7 @@ def it_other(it, ev, F, nid):
                 DONE[id(it)] = weakref.ref(it), [nid, "used", (), None, None, None, None, tick(), None, None]
             return
         ly, lr = ST.ly, ST.lr
-        ST.lr = None
+        ST.ly = ST.lr = None
         if ly is not None and ly[0] is v:
             e = ly[1]
         elif lr is not None and lr[0] is v:
@@ -1251,6 +1323,7 @@ class Frame:
         "acc",
         "keys",
         "drop",
+        "own",  # the event of the generator that this is the frame of
         "it0",  # comprehensions: events of the elements, of the keys, of failed tests, first iterable
         "__weakref__",
     )
@@ -1307,6 +1380,8 @@ class Frame:
         """An expression that ran natively."""
         evs = NODES[nid].kids(self)
         ev = [nid, "call", evs, None, snap(v), self.ctl, None, tick(), None, None]
+        if type(v) is list and ST.gave:
+            new_list(v, [r[1] if (r := ST.gave.get(id(x))) is not None and r[0] is x else None for x in v], ev)
         lr = ST.lr
         if lr is not None:
             ST.lr = None
@@ -1461,7 +1536,10 @@ class Frame:
                         src = es[t._fields.index(name)]
         rt = type(r)
         v = r if rt in ATOM else snap(r) if rt in PLAIN else glance(r)
-        self.s.append([nid, "attr", evs, src, v, self.ctl, None, tick(), None, None])
+        ev = [nid, "attr", evs, src, v, self.ctl, None, tick(), None, None]
+        if rt is dict and name == "__dict__":
+            as_dict(o, r, ev)
+        self.s.append(ev)
         return r
 
     def su(self, nid, o, k):
@@ -2036,12 +2114,8 @@ class Frame:
         self.ctl = [nid, "end", (e,), None, i, c, None, tick(), None, w]
 
     def ia(self, nid, o):
-        self.lq = NODES[nid].kids(self)[0]
         self.how = self.ctl
-        self.li = 0
-        self.le = None
-        self.lx = None
-        return o
+        return rounds_later(self, nid, o, NODES[nid].kids(self)[0])
 
     def lb(self, nid, d):
         nd = NODES[nid]
@@ -2182,6 +2256,7 @@ class Frame:
         f.m = self
         if fn.gen:
             c = STARTS.pop(id(getframe(1)), None)
+            f.own = c.ev if c is not None else None
         else:
             c = ST.pend
             ST.pend = None
@@ -2206,7 +2281,11 @@ class Frame:
                 evs.append(getattr(p, "__hc__", None) if e is None and is_a(p, BaseException) else e)
             if c is not None:
                 if None in evs:
-                    w = tuple([e for e in c.aevs if e is not None])
+                    w = [e for e in (*c.aevs, *c.kevs.values(), c.sev) if e is not None]
+                    f0 = c.ev[P][0] if c.ev[P] else None
+                    if f0 is not None and f0 is not c.sev:
+                        w.append(f0)  # it may be a functools.partial, which holds arguments
+                    w = tuple(w)
                     evs = [
                         e if e is not None else [pn, "given", w, None, snap(p), c.called(), None, n, None, None]
                         for e, p, pn in zip(evs, params, fn.params)
@@ -2219,7 +2298,7 @@ class Frame:
         v = f.v
         i = 0
         for key, p, e, pn in zip(fn.keys, params, evs, fn.params):
-            if i < skip:
+            if i < skip or e is not None and e[K] == "given":
                 v[key] = e
             else:
                 v[key] = [pn, "param", (e,), e, snap(p), ctl, None, n, None, None]
@@ -2239,7 +2318,10 @@ class Frame:
 
     def yv(self, nid, v):
         evs = NODES[nid].kids(self)
-        ST.ly = (v, [nid, "yield", evs, evs[0], snap(v), self.ctl, None, tick(), None, None])
+        ev = [nid, "yield", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
+        offer(v, ev, self.own)
+        if NODES[nid].info:
+            hand_over(v, ev)
         return v
 
     def yr(self, nid, v):
@@ -2255,7 +2337,7 @@ class Frame:
         evs = NODES[nid].kids(self)
         self.s.append(evs[0])
         if type(v) in PLAIN:
-            return It(pairs(v, evs[0], self, nid), type(v))
+            return It(pairs(v, evs[0], self, nid), type(v), self.own)
         return v
 
     def wa(self, nid, v):
@@ -2360,6 +2442,22 @@ class Frame:
         self.gs.append(g)
         return g
 
+    def sua(self, nid, o):
+        """The same for one that begins with `async for`."""
+        g = Frame(self.m, self.ctl)
+        g.acc = []
+        g.keys = []
+        g.drop = []
+        g.it0 = (o, self.s.pop(), None)
+        self.gs.append(g)
+        return g
+
+    def ia0(self, nid):
+        return rounds_later(self, nid, *self.it0[:2])
+
+    def ia1(self, nid, d, o):
+        return rounds_later(self, nid, o, self.s.pop())
+
     def i0(self, nid):
         return self.rounds(self.it0[2], self.it0[1])
 
@@ -2395,13 +2493,14 @@ class Frame:
 
     def ge(self, nid, v):
         e = self.s.pop()
-        ST.ly = (v, [nid, "yield", (e,), e, snap(v), self.ctl, None, tick(), None, None])
+        offer(v, [nid, "yield", (e,), e, snap(v), self.ctl, None, tick(), None, None], self.own)
         return v
 
     def cg(self, nid, v):
         g = self.gs.pop()
         o, e, _ = g.it0
-        self.s.append([nid, "gen", (e,), None, Snap(("generator", -1, ())), self.ctl, None, tick(), None, (current(o),)])
+        g.own = [nid, "gen", (e,), None, Snap(("generator", -1, ())), self.ctl, None, tick(), None, (current(o),)]
+        self.s.append(g.own)
         GENS[id(v)] = weakref.ref(v, lambda _, i=id(v): GENS.pop(i, None)), g
         return v
 
@@ -2463,9 +2562,14 @@ def spread(ev, evs, n, names):
     aevs = []
     kevs = {}
     ps = [evs[0]]
+    ws = []
     for i, e in enumerate(evs[1:]):
         star = type(e) is Star
         ps.append(e.ev if star else e)
+        if star:
+            inside = tuple([q for q in (e.evs if i < n else e.evs.values()) if q is not None and q is not e.ev])
+            if inside:
+                ws.append([ev[N], "whole", inside, None, None, ev[C], None, tick(), None, (e.ev,)])
         if i < n:
             if star:
                 aevs += e.evs
@@ -2476,6 +2580,8 @@ def spread(ev, evs, n, names):
         else:
             kevs[names[i - n]] = e
     ev[P] = tuple(ps)
+    if ws:
+        ev[W] = (*(ev[W] or ()), *ws)
     return tuple(aevs), kevs
 
 
@@ -2511,8 +2617,10 @@ def match(fn, params, c):
             evs.append(kevs[pos[i]])
         elif pos[i] in c.kw:
             evs.append(None)
+        elif pos[i] not in fn.defaults:
+            return None  # the function was called by something else, with an argument that is not in this call
         else:
-            evs.append(fn.defaults.get(pos[i]))
+            evs.append(fn.defaults[pos[i]])
     j = n
     if fn.var is not None:
         rest = c.aevs[m:]
@@ -2548,6 +2656,11 @@ def call(F, ev, func, a, k, aevs, kevs):
             r = invoke(ev, func, a, k, aevs, kevs, o, None)
             if type(r) in STARTED:
                 started(r, ev, a, k, aevs, kevs, o)
+            if o is RANDOM:
+                if func.__name__ == "seed":
+                    ST.seeded = ev
+                elif ST.seeded is not None and r is not None:
+                    ev[W] = (*(ev[W] or ()), ST.seeded)
             return r
         if t is BUILTIN:
             o = func.__self__
@@ -2575,11 +2688,15 @@ def at_home(func):
 
 
 CARRY = (lambda func, a, k: func(*a, **k)).__code__
-STARTED = frozenset((types.GeneratorType, types.CoroutineType, types.AsyncGeneratorType))
+RANDOM = random.seed.__self__  # what the functions of the module random belong to
+MANAGERS = (contextlib._GeneratorContextManager, contextlib._AsyncGeneratorContextManager)
+STARTED = frozenset((types.GeneratorType, types.CoroutineType, types.AsyncGeneratorType, *MANAGERS))
 
 
 def started(r, ev, a, k, aevs, kevs, o=None, oe=None):
     """A generator or coroutine was made; its body runs later, maybe after other calls."""
+    if type(r) in MANAGERS:
+        r = r.gen
     f = getattr(r, "gi_frame", None) or getattr(r, "cr_frame", None) or getattr(r, "ag_frame", None)
     if f is not None:
         STARTS[id(f)] = Call(ev, a, k, aevs, kevs, o, oe)
@@ -2677,7 +2794,7 @@ CHANGES = tuple("set add put push insert update append extend execute read_ load
 
 def changed(o, ev, evs):
     """Notes a change to an object whose insides we do not know, such as an array or a database connection."""
-    if type(o) in PLAIN or is_a(o, (list, dict, set)):
+    if type(o) in PLAIN and type(o) is not bytearray or is_a(o, (list, dict, set)):
         return
     d = attrs_of(o, True)
     old = d.get("*")

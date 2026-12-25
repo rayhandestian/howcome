@@ -258,13 +258,19 @@ class Rewriter:
         """Rewrites e so that it leaves one event on the frame's stack."""
         m = getattr(self, "x_" + type(e).__name__, None)
         if m is None:
-            nd = self.node(e, "opaque")
-            nd.plan = 0
-            r = self.F("r", self.num(nd.id, e), e, at=e)
+            nd, r = self.as_it_is(e)
         else:
             nd, r = m(e)
         self.last = nd.id
         return r
+
+    def as_it_is(self, e):
+        """An expression that is not rewritten. All that can be told is what variables and constants are in it."""
+        nd = self.node(e, "opaque")
+        plan = [self.static(x, ()) for x in ast.walk(e) if isinstance(x, (ast.Name, ast.Constant))]
+        plan = [p for p in plan if p is not None]
+        nd.plan = tuple(plan) or 0
+        return nd, self.F("r", self.num(nd.id, e), e, at=e)
 
     def x_Constant(self, e):
         nd = self.node(e, "const")
@@ -494,6 +500,7 @@ class Rewriter:
 
     def x_Yield(self, e):
         nd = self.node(e, "yield")
+        nd.info = isinstance(self.func, ast.AsyncFunctionDef)
         v = self.operands(nd, [e.value or ast.copy_location(ast.Constant(None), e)])[0]
         y = ast.copy_location(ast.Yield(self.F("yv", self.num(nd.id, e), v, at=e)), e)
         return nd, self.F("yr", self.num(nd.id, e), y, at=e)
@@ -512,7 +519,8 @@ class Rewriter:
 
     def x_Call(self, e):
         f = e.func
-        if isinstance(f, ast.Name) and f.id in FRAME_READERS and self.scope.resolve(f.id)[0] == "g":
+        asks = isinstance(f, ast.Name) and f.id in FRAME_READERS and not (f.id in ("vars", "dir") and e.args)
+        if asks and self.scope.resolve(f.id)[0] == "g":
             if f.id not in self.scopes[self.tree].bound:
                 return self.frame_reader(e)
         nd = self.node(e, "call")
@@ -713,16 +721,15 @@ class Rewriter:
     # -- comprehensions --------------------------------------------------------
 
     def comprehension(self, e, kind):
-        if any(g.is_async for g in e.generators) or contains(e, (ast.Await, ast.Yield, ast.YieldFrom)):
-            nd = self.node(e, "opaque")
-            return nd, self.F("r", self.num(nd.id, e), e, at=e)
+        if kind == "genexp" and (any(g.is_async for g in e.generators) or contains(e, ast.Await)):
+            return self.as_it_is(e)
         nd = self.node(e, kind)
         first = self.node(e.generators[0].iter, "loop")
         self.in_iterable += 1
         outer_push = self.push(e.generators[0].iter)
         self.in_iterable -= 1
         first_ch = self.last
-        sub = self.F("sub", self.num(nd.id, e), outer_push, at=e.generators[0].iter if ITERABLE else e)
+        sub = self.F("sua" if e.generators[0].is_async else "sub", self.num(nd.id, e), outer_push, at=e.generators[0].iter if ITERABLE else e)
         saved = (self.scope, self.depth)
         self.scope = self.scopes[e]
         self.depth = 0
@@ -742,10 +749,10 @@ class Rewriter:
             loop.label = self.target_name(g.target)
             if i == 0:
                 loop.ch = (first_ch,)
-                it = self.F("i0", self.num(loop.id, e), at=g.iter if ITERABLE else e)
+                it = self.F("ia0" if g.is_async else "i0", self.num(loop.id, e), at=g.iter if ITERABLE else e)
             else:
                 self.in_iterable += 1
-                it = self.F("i1", self.num(loop.id, e), self.num(self.depth, e), self.push(g.iter), at=g.iter if ITERABLE else e)
+                it = self.F("ia1" if g.is_async else "i1", self.num(loop.id, e), self.num(self.depth, e), self.push(g.iter), at=g.iter if ITERABLE else e)
                 self.in_iterable -= 1
                 loop.ch = (self.last,)
             target = g.target
@@ -759,7 +766,7 @@ class Rewriter:
                 self.depth += 1
                 v = self.operands(t, [c])[0]
                 ifs.append(self.F("ct", self.num(t.id, c), self.num(self.depth, c), v, at=c))
-            gens.append(ast.comprehension(target, it, ifs, 0))
+            gens.append(ast.comprehension(target, it, ifs, g.is_async))
         if isinstance(e, ast.DictComp):
             key = self.F("ek", self.push(e.key), at=e.key)
             ch = [self.last]

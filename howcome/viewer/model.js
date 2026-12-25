@@ -229,7 +229,7 @@ class Trace {
       }
       all(this.p[q]);
       if (x && x.el) all(x.el);
-      if (this.w[q]) for (const r of this.w[q]) if (this.k[r] === "whole") push(r, 0, Infinity);
+      if (this.w[q]) for (const r of this.w[q]) if (this.k[r] === "whole" || this.k[r] === "fed") push(r, 0, Infinity);
     };
     push(e, a, b);
     while (todo.length) {
@@ -354,7 +354,7 @@ class Trace {
     }
     const sized = (k === "call" && (nd.label === "len" || nd.label === "bool")) || (k === "op" && (nd.label === "in" || nd.label === "not in" || nd.label === "not ")) || k === "test";
     if (sized) {
-      const key = this.text(e) === "True" ? w.find((q) => !["mut", "whole"].includes(this.k[q])) : undefined;
+      const key = this.text(e) === "True" ? w.find((q) => !["mut", "whole", "fed"].includes(this.k[q])) : undefined;
       if (key !== undefined && k === "op" && nd.label === "in") return to(key);
       const m = w.find((q) => this.k[q] === "mut");
       if (m !== undefined) return to(m);
@@ -371,6 +371,7 @@ class Trace {
             if (a[i] >= 0 && b[i] >= 0 && this.text(a[i]) !== this.text(b[i])) return to(this.isLiteral(a[i]) && !this.isLiteral(b[i]) ? b[i] : a[i]);
       }
     }
+    if (k === "fed") return to(this.p[e][0]);
     if (k === "whole" && w.length && ![...this.p[e], ...w].some((q) => this.k[q] === "mut")) return to(w[0]);
     // Any one of the elements of a display would be a guess.
     if (["list", "tuple", "set", "dict", "shape"].includes(k) && this.p[e].filter((q) => q >= 0).length > 1) return null;
@@ -384,7 +385,7 @@ class Trace {
     const x = this.x[e];
     const k = this.k[e];
     if (x && x.el) for (const q of x.el) if (q >= 0) ops.push({ q, i: 99 });
-    if (k !== "whole") for (const q of w) if (this.k[q] === "whole") ops.push({ q, i: 98 });
+    if (k !== "whole") for (const q of w) if (this.k[q] === "whole" || this.k[q] === "fed") ops.push({ q, i: 98 });
     if (!ops.length) return null;
     if (k === "call" && ["any", "all"].includes(this.node(e).label) && x && x.el && x.el.length) return x.el.at(-1); // the one that decided it
     if (k === "whole") {
@@ -406,7 +407,7 @@ class Trace {
       if (this.sameLoop(e, q)) s -= 3;
       if (/^[-\d.]+$/.test(this.text(e)) && /^-?[\d.]+(e[-+]?\d+)?$/.test(t)) s += 2;
       if (i === 99) s += Number(t) === 0 ? -6 : Math.min(1, Math.log10(1 + Math.abs(Number(t) || 0)) / 20); // of a sum, the largest
-      if (this.k[q] === "whole") s += 1;
+      if (this.k[q] === "whole" || this.k[q] === "fed") s += 1;
       // A division by zero is about the divisor, a missing key about the key.
       if (i === 1 && /^(ZeroDivision|Key|Index)Error/.test(error)) s += 9;
       return s - Math.min(i, 90) * 0.01;
@@ -445,7 +446,7 @@ class Trace {
       else break;
     }
     if (q >= 0 && this.k[q] !== "default" && !this.isLiteral(q) && !this.isConstant(q)) return { e: q, a: 0, b: Infinity };
-    const key = this.w[e] ? this.w[e].find((q) => q >= 0 && this.k[q] !== "whole" && this.k[q] !== "mut") : undefined;
+    const key = this.w[e] ? this.w[e].find((q) => q >= 0 && !["whole", "mut", "fed"].includes(this.k[q])) : undefined;
     if (key !== undefined && !this.isConstant(key)) return { e: key, a: 0, b: Infinity };
     const c = this.c[e];
     if (this.isCondition(c)) return { e: c, a: 0, b: Infinity, because: true, of: e };
@@ -948,7 +949,7 @@ class Trace {
         for (const r of this.p[i]) go(r, copied ? 0 : 1);
         go(this.s[i], 1);
         go(this.c[i], 0);
-        if (this.w[i]) for (const r of this.w[i]) go(r, this.k[r] === "whole" && !copied ? 1 : 0);
+        if (this.w[i]) for (const r of this.w[i]) go(r, (this.k[r] === "whole" || this.k[r] === "fed") && !copied ? 1 : 0);
         if (this.e[i]) for (const r of this.e[i]) go(r, 0);
       }
     };

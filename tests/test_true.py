@@ -1,0 +1,26 @@
+"""Are the answers true? See corpus/truth.py: a literal is changed, and the answers for the words that
+come out different have to name it."""
+
+import glob
+import os
+import sys
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "corpus"))
+import truth  # noqa: E402
+
+PROGRAMS = {os.path.basename(p)[:-3].strip("_"): p for p in sorted(glob.glob(os.path.join(HERE, "programs", "*.py")))}
+# What howcome is known not to see: an element of a list stays as it is because another one was changed
+# instead; names of files that come back from the file system; what went through a compressed file.
+KNOWN = {"containers": 1, "files": 5}
+
+
+@pytest.mark.parametrize("name", PROGRAMS)
+def test_causes(name, monkeypatch):
+    monkeypatch.setenv("TRIES", os.environ.get("TRIES", "6"))
+    r = truth.child(PROGRAMS[name])
+    assert "skip" not in r, r
+    assert r["literals"] and r["hit"]
+    assert r["miss"] <= KNOWN.get(name, 0), r["misses"]

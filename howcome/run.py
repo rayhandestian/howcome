@@ -438,6 +438,8 @@ def run(source, path, argv=(), roots=None, module=None):
             sys.modules["__main__"] = old_main
     result.frame = f
     result.ran = lines.ran if lines.on else None
+    if ST.ly is not None:
+        rt.fed()
     result.outs = ST.outs
     result.srcs = ST.srcs
     result.events = rt.tick() - first

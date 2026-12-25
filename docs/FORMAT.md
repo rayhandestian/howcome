@@ -38,4 +38,5 @@ Most kinds are named after the piece of source they come from (`op`, `call`, `su
 | `param`, `called` | a value arriving in a function; the call that it came with |
 | `kept` | a variable that could have been set here and was not, because of the test in `c` |
 | `mut`, `put`, `now`, `whole` | a change to a container; the element that was put in; the container as it was by then; the container with all that is in it |
+| `yield`, `fed` | a value that a generator gave; the same when it went to a function that is not recorded, with the one before it as second operand |
 | `end`, `caught`, `exc` | a loop that ran out; an exception that was caught; an exception where it was raised |

@@ -35,6 +35,7 @@ from .runtime import (
     DICTS,
     E,
     FILES_IN,
+    K,
     MODELS,
     N,
     NOKW,
@@ -170,6 +171,20 @@ def m_str(F, ev, func, a, k, aevs, kevs):
         else:
             ev[X], ev[S], ev[W] = e[X], e[S], e[W]
     return r
+
+
+@model(vars)
+def m_vars(F, ev, func, a, k, aevs, kevs):
+    r = func(*a, **k)
+    if a and type(r) is dict:
+        rt.as_dict(a[0], r, ev)
+    return r
+
+
+@model(dir)
+def m_dir(F, ev, func, a, k, aevs, kevs):
+    r = func(*a, **k)
+    return [n for n in r if type(n) is not str or n[:4] != "__hc"] if type(r) is list else r
 
 
 @model(repr)
@@ -454,7 +469,7 @@ def m_counter(F, ev, func, a, k, aevs, kevs):
         if a and is_a(a[0], dict):
             new_dict(r, dict(rt.known(a[0])), ev)
         else:
-            new_dict(r, {}, ev)
+            new_dict(r, {} if a else {hk(n): (v, kevs.get(n), None) for n, v in k.items()}, ev)
         return r
     vals, es = gather(a[0], aevs[0], F, ev)
     r = func(vals)
@@ -467,7 +482,7 @@ def m_counter(F, ev, func, a, k, aevs, kevs):
 
 
 def ours(F, ev, cls, gen, native=None, size=None):
-    r = It(gen, cls)
+    r = It(gen, cls, ev)
     r._size = size
     r._native = native
     ev[V] = rt.Snap((cls.__name__, -1, ()))
@@ -635,7 +650,9 @@ def m_next(F, ev, func, a, k, aevs, kevs):
         return next(*a, **k)
     o = a[0]
     f = file_in(o)
-    ST.ly = ST.lr = None
+    if ST.ly is not None:
+        rt.fed()
+    ST.lr = None
     try:
         r = next(o)
     except StopIteration:
@@ -644,7 +661,7 @@ def m_next(F, ev, func, a, k, aevs, kevs):
             return a[1]
         raise
     ly, lr = ST.ly, ST.lr
-    ST.lr = None
+    ST.ly = ST.lr = None
     if f is not None:
         ev[S] = f.take(r, ev[N], aevs[0], F.ctl)
     elif ly is not None and ly[0] is r:
@@ -668,7 +685,9 @@ def lst(o):
 
 
 def put(ev, F, v, e):
-    return [ev[N], "put", (None, e), e, snap(v), F.ctl, None, tick(), None, None]
+    at = ev[P][0] if ev[P] else None
+    at = at[P][1:] if at is not None and at[K] == "sub" else None  # in groups[k].append(v), it is k that decided where v went
+    return [ev[N], "put", (None, e), e, snap(v), F.ctl, None, tick(), None, at or None]
 
 
 def grew(s, ev, F, es):
@@ -762,6 +781,7 @@ def l_change(name):
             o.reverse(*a, **k)
             s.vals.reverse()
             s.evs.reverse()
+            grew(s, ev, F, ())
             return
         if name == "rotate":
             by = a[0] if a else 1
@@ -770,6 +790,7 @@ def l_change(name):
                 by %= n
                 s.vals = s.vals[n - by :] + s.vals[: n - by]
                 s.evs = s.evs[n - by :] + s.evs[: n - by]
+            grew(s, ev, F, aevs)
             return
         if name == "remove":
             old = list(o)
@@ -981,9 +1002,40 @@ TM[dict] = {
 }
 
 
+def merge(F, ev, o, name, a, k, aevs, kevs):
+    """Adds the counts of another mapping to those of a Counter, or takes them away."""
+    more = a[0] if a else {}
+    parts = [(x, dict_get(more, x, n) or aevs[0], key_event(more, x)) for x, n in more.items()]
+    parts += [(x, kevs.get(x), None) for x in k]
+    getattr(o, name)(*a, **k)
+    s = rt.shadow_dict(o)
+    for x, e, ke in parts:
+        was = s.evs.get(hk(x))
+        c = [ev[N], "counted", (e,), None, o[x], F.ctl, None, tick(), None, (was[1], ke) if was else (ke,)]
+        s.evs[hk(x)] = (o[x], c, was[2] if was else ke)
+    grew(s, ev, F, ())
+
+
+def c_subtract(F, ev, o, a, k, aevs, kevs, oe):
+    if len(a) > 1:
+        return o.subtract(*a, **k)
+    if a and not is_a(a[0], dict):
+        vals, es = gather(a[0], aevs[0], F, ev)
+        a = (vals := list(vals),)
+        o.subtract(vals, **k)
+        s = rt.shadow_dict(o)
+        s.evs = counts(F, ev, o, vals, es, s.evs)
+        return grew(s, ev, F, ())
+    merge(F, ev, o, "subtract", a, k, aevs, kevs)
+
+
 def c_update(F, ev, o, a, k, aevs, kevs, oe):
+    if len(a) > 1:
+        return o.update(*a, **k)
     if not a or k or is_a(a[0], dict):
-        return rt.opaque(F, ev, o.update, a, k, aevs, kevs)
+        if a and not is_a(a[0], dict):
+            return rt.opaque(F, ev, o.update, a, k, aevs, kevs)
+        return merge(F, ev, o, "update", a, k, aevs, kevs)
     vals, es = gather(a[0], aevs[0], F, ev)
     vals = list(vals)
     o.update(vals)
@@ -1007,7 +1059,7 @@ def c_most_common(F, ev, o, a, k, aevs, kevs, oe):
 
 
 TM[Counter] = {n: m for n, m in TM[dict].items() if n not in ("update", "copy")}
-TM[Counter].update(update=c_update, most_common=c_most_common, copy=d_copy)
+TM[Counter].update(update=c_update, subtract=c_subtract, most_common=c_most_common, copy=d_copy)
 TM[OrderedDict] = dict(TM[dict])
 TM[defaultdict] = dict(TM[dict])
 
@@ -1516,6 +1568,10 @@ def opened(f, path, F, ev, newline=None):
         except (OSError, UnicodeError):
             return
         key = os.path.abspath(name)
+        parts = wrote(key, t)
+        if parts:
+            FILES_IN[id(f)] = TextIn(f, t, [ev[N], "str", (ev,), None, t, F.ctl, parts, tick(), None, None])
+            return
         src = SOURCES.get(key)
         if src is None or src.text != t:
             src = SOURCES[key] = Source(name, t)
@@ -1525,6 +1581,35 @@ def opened(f, path, F, ev, newline=None):
         OUTF[id(f)] = (weakref.ref(f, lambda _, i=id(f), pop=OUTF.pop: pop(i, None)), name)
         if f.mode[:1] in "wx":
             ST.outs[name] = []
+
+
+def wrote(path, t):
+    """The parts of a file that this program wrote itself, if that is all there is in it."""
+    if not t:
+        return None
+    for name, chunks in ST.outs.items():
+        if os.path.abspath(name) == path:
+            whole_ = "".join([c for c, _ in chunks])
+            if whole_ == t:
+                return joined(chunks)
+            if whole_.replace("\r\n", "\n") == t:
+                return joined(chunks, "\r\n")
+    return None
+
+
+def joined(chunks, ending=None):
+    """The parts of a text put together from others. The first character of each `ending` was dropped."""
+    parts, n = [], 0
+    for t, e in chunks:
+        at = 0
+        while at < len(t):
+            end = t.find(ending, at) if ending else -1
+            end = len(t) if end < 0 else end
+            if end > at:
+                parts.append((n, n + end - at, e, at))
+                n += end - at
+            at = end + 1
+    return parts
 
 
 @model(open)
@@ -1544,6 +1629,10 @@ def p_open(F, ev, o, a, k, aevs, kevs, oe):
 def p_read_text(F, ev, o, a, k, aevs, kevs, oe):
     r = o.read_text(*a, **k)
     key = os.path.abspath(o)
+    parts = wrote(key, r)
+    if parts:
+        ev[X] = parts
+        return r
     src = SOURCES.get(key)
     if src is None or src.text != r:
         src = SOURCES[key] = Source(os.fspath(o), r)
@@ -1655,12 +1744,7 @@ def b_getvalue(F, ev, o, a, k, aevs, kevs, oe):
     r = o.getvalue()
     b = BUFS.get(id(o))
     if b is not None and "".join([t for t, _ in b[1]]) == r:
-        parts, n = [], 0
-        for t, e in b[1]:
-            if t:
-                parts.append((n, n + len(t), e, 0))
-                n += len(t)
-        ev[X] = parts
+        ev[X] = joined(b[1])
     return r
 
 
@@ -1770,7 +1854,7 @@ def m_dict_reader(F, ev, func, a, k, aevs, kevs):
         native, gen = csv_rows(F, ev, f, fe, rest, k)
     else:
         native, gen = csv_rows(F, ev, f, fe, (), k)
-    it = It(gen, READER)
+    it = It(gen, READER, ev)
     it._native = native
     r.reader = it
     return r
@@ -1778,7 +1862,7 @@ def m_dict_reader(F, ev, func, a, k, aevs, kevs):
 
 def dict_row(o, r, ly, ev, F):
     """The event of a row of a DictReader, which has just been made from the list in ly."""
-    row, re_ = ly
+    row, re_, _ = ly
     if type(row) is not list:
         return None
     names = o.fieldnames or []
@@ -1796,12 +1880,14 @@ def dict_row(o, r, ly, ev, F):
 def it_dictreader(o, ev, F, nid, it):
     x = [nid, "", (), None, None, F.ctl, None, 0, None, None]
     while True:
-        ST.ly = None
+        if ST.ly is not None:
+            rt.fed()
         try:
             r = next(o)
         except StopIteration:
             return
         e = dict_row(o, r, ST.ly, x, F) if ST.ly is not None else None
+        ST.ly = None
         yield r, e if e is not None else [nid, "item", (ev,), None, snap(r), F.ctl, None, tick(), None, None]
 
 
@@ -1813,11 +1899,12 @@ WR = {}  # id of a csv writer -> (writer, file)
 @model(csv.writer)
 def m_csv_writer(F, ev, func, a, k, aevs, kevs):
     r = func(*a, **k)
-    WR[id(r)] = (r, a[0])
+    WR[id(r)] = (r, a[0], ev)
     return r
 
 
-def write_row(F, ev, w, f, row, e):
+def write_row(F, ev, w, f, row, e, made):
+    """made is the event of the writer: what stands between the fields was decided when it was made."""
     b = io.StringIO()
     csv.writer(b, w.dialect).writerow(row)
     t = b.getvalue()
@@ -1827,8 +1914,12 @@ def write_row(F, ev, w, f, row, e):
         s = v if type(v) is str else "" if v is None else str(v)
         i = t.find(s, p) if s else -1
         if i >= 0:
+            if i > p:
+                parts.append((p, i, made, -1))
             parts.append((i, i + len(s), x, 0 if type(v) is str else -1))
             p = i + len(s)
+    if p < len(t):
+        parts.append((p, len(t), made, -1))
     o = [ev[N], "print", tuple(es), None, t, F.ctl, parts, tick(), None, None]
     name = out_name(f)
     if name is not None:
@@ -1850,7 +1941,7 @@ def w_writerow(F, ev, o, a, k, aevs, kevs, oe):
     finally:
         ST_MUTE.pop()
     if f is not None:
-        write_row(F, ev, o, f[1], a[0], aevs[0])
+        write_row(F, ev, o, f[1], a[0], aevs[0], f[2])
     return r
 
 
@@ -1887,7 +1978,7 @@ def dw(name):
 @model(csv.DictWriter)
 def m_dict_writer(F, ev, func, a, k, aevs, kevs):
     r = func(*a, **k)
-    WR[id(r.writer)] = (r.writer, a[0] if a else k.get("f"))
+    WR[id(r.writer)] = (r.writer, a[0] if a else k.get("f"), ev)
     return r
 
 
@@ -2308,11 +2399,12 @@ for _t in (queue.Queue, queue.LifoQueue, queue.PriorityQueue, queue.SimpleQueue)
 
 def g_send(F, ev, o, a, k, aevs, kevs, oe):
     ST.sent = (a[0], aevs[0]) if a else None
-    ST.ly = None
+    if ST.ly is not None:
+        rt.fed()
     r = o.send(*a, **k)
     if ST.ly is not None and ST.ly[0] is r:
         ev[S] = ST.ly[1]
-    ST.lr = None
+    ST.ly = ST.lr = None
     return r
 
 
@@ -2485,7 +2577,7 @@ def m_groupby(F, ev, func, a, k, aevs, kevs):
     def gen():
         for v, group in itertools.groupby(pairs(a[0], aevs[0], F, ev[N]), of):
             g = [ev[N], "item", (ev,), None, rt.Snap(("_grouper", -1, ())), F.ctl, None, tick(), None, None]
-            t = (v, It(group, type(group)))
+            t = (v, It(group, type(group), g))
             yield t, [ev[N], "tuple", (last[0], g), None, snap(t), F.ctl, None, tick(), (last[0], g), None]
 
     return ours(F, ev, func, gen())
