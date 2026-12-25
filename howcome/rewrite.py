@@ -150,7 +150,9 @@ def from_name(e, attr):
 
 
 def item_key(e):
-    """The key in d["key"] or d[0], written so that it can be compared with a value of the trace."""
+    """The key in d["key"] or d[0], written so that it can be compared with a value of the trace. For d[name], (name,)."""
+    if isinstance(e, ast.Name):
+        return (e.id,)
     v = e.value if isinstance(e, ast.Constant) else None
     return f"s:{v}" if type(v) is str else f"i:{v}" if type(v) is int else None
 
@@ -173,6 +175,9 @@ class Rewriter:
         self.func = None  # innermost function definition node
         self.classes = []
         self.changes_memo = {}
+        self.bound = frozenset()  # names that surely have a value at this point
+        self.lost = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del)}
+        self.lost |= {n.name for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler)}
         self.truths = {}  # expressions of which only the truth matters: what they decide
         self.guards = GUARDS[self.file] = []
         self.in_iterable = 0  # := may not appear anywhere inside a comprehension's iterable
@@ -666,15 +671,16 @@ class Rewriter:
 
     def inner(self, n, name):
         """Switches to the scope of n; returns what is needed to switch back."""
-        saved = (self.scope, self.depth, self.later, self.func, self.stmt)
+        saved = (self.scope, self.depth, self.later, self.func, self.stmt, self.bound)
         self.scope = self.scopes[n]
         self.depth = 0
         self.later = []
         self.func = n
+        self.bound = frozenset(self.scope.params) - self.lost if self.scope.kind == "function" else frozenset()
         return saved
 
     def back(self, saved):
-        self.scope, self.depth, self.later, self.func, self.stmt = saved
+        self.scope, self.depth, self.later, self.func, self.stmt, self.bound = saved
 
     def x_Lambda(self, e):
         nd = self.node(e, "def", "lambda")
@@ -1010,6 +1016,7 @@ class Rewriter:
 
     def block(self, stmts):
         out = []
+        bound = self.bound
         for i, s in enumerate(stmts):
             compound = hasattr(s, "body") and not isinstance(s, FUNCTIONS + (ast.ClassDef,))
             if compound:
@@ -1017,10 +1024,13 @@ class Rewriter:
             outer = self.stmt
             self.stmt = 0
             m = getattr(self, "s_" + type(s).__name__, None)
+            names = [t.id for t in s.targets if isinstance(t, ast.Name)] if isinstance(s, ast.Assign) else ()
             out += [s] if m is None else m(s)
+            self.bound = self.bound.union(names) - self.lost
             self.stmt = outer
             if compound:
                 self.later.pop()
+        self.bound = bound
         return out
 
     def begin(self, nd):
@@ -1123,6 +1133,16 @@ class Rewriter:
                 t = t.value
             return t
 
+        def inside(t, s):
+            """d["name"], self.d["name"] and d[name] are told apart from other items."""
+            r, item = t.value, item_key(t.slice)
+            if isinstance(r, ast.Attribute) and isinstance(r.value, ast.Name):
+                attrs.setdefault((r.value.id, r.attr, item), s)
+            elif isinstance(r, ast.Name):
+                names.setdefault((r.id, item) if item else r.id, s)
+            elif isinstance(root(t), ast.Name):
+                names.setdefault(root(t).id, s)
+
         def target(t, s):
             if isinstance(t, ast.Name):
                 names.setdefault(t.id, s)
@@ -1132,14 +1152,7 @@ class Rewriter:
             elif isinstance(t, ast.Starred):
                 target(t.value, s)
             elif isinstance(t, ast.Subscript):
-                r = t.value
-                item = item_key(t.slice)  # d["name"] is told apart from other items, d[x] is not
-                if isinstance(r, ast.Attribute) and isinstance(r.value, ast.Name):
-                    attrs.setdefault((r.value.id, r.attr, item), s)
-                elif isinstance(r, ast.Name):
-                    names.setdefault((r.id, item) if item else r.id, s)
-                elif isinstance(root(t), ast.Name):
-                    names.setdefault(root(t).id, s)
+                inside(t, s)
             elif isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name):
                 attrs.setdefault((t.value.id, t.attr, None), s)
 
@@ -1171,6 +1184,8 @@ class Rewriter:
                         v = c.func.value
                         if isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name):
                             attrs.setdefault((v.value.id, v.attr, None), s)
+                        elif isinstance(v, ast.Subscript):
+                            inside(v, s)
                         elif isinstance(root(v), ast.Name):
                             names.setdefault(root(v).id, s)
         self.changes_memo[id(stmts[0])] = (len(stmts), (names, attrs))
@@ -1186,19 +1201,19 @@ class Rewriter:
 
         def note(s, name, item):
             nd = self.node(s, kind, name)
-            nd.info = item and (item,)
-            return nd.id
+            if type(item) is str:
+                nd.info = (item,)
+            return nd.id, self.key(item[0]) if type(item) is tuple else None
 
         for name, s in names.items():
             name, item = name if type(name) is tuple else (name, None)
             k = name if name == "yield" else self.key(name)
             if k is not None:
-                info.append((k, note(s, name, item)))
+                info.append((k, *note(s, name, item)))
         objs, ainfo = [], []
-        params = self.scope.params if self.scope.kind == "function" else ()
         for (obj, attr, item), s in attrs.items():
-            if obj in params and self.key(obj) is not None:
-                ainfo.append((self.mangle(attr), note(s, attr, item)))
+            if obj in self.bound and self.key(obj) is not None:
+                ainfo.append((self.mangle(attr), *note(s, attr, item)))
                 objs.append(self.name(obj, at))
         if not info and not ainfo:
             return []
@@ -1284,7 +1299,11 @@ class Rewriter:
             start += [self.stmt_call("lp", n, at=s)] + self.store(s.target)
             s.target = self.place(ast.Attribute(ast.Name(self.scope.var, ast.Load()), "lx", ast.Store()), s.target)
         self.stmt = 0
+        bound, target = self.bound, s.target
+        if isinstance(target, ast.Name):
+            self.bound = bound.union([target.id]) - self.lost
         s.body = start + self.block(s.body)
+        self.bound = bound
         s.orelse = self.block(s.orelse)
         self.later = later
         self.depth -= 1

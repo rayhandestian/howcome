@@ -78,6 +78,13 @@ def silence():
 
 def ask(argv):
     p = parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    for i, a in enumerate(argv[:-1]):  # argparse takes `--why "----"` for two options
+        if a in ("-w", "--why") and argv[i + 1].startswith("-") and argv[i + 1] not in p._option_string_actions:
+            argv[i : i + 2] = ["--why=" + argv[i + 1]]
+            break
+        if not a.startswith("-") and argv[i - 1] not in ("-w", "--why", "--at", "-o", "--output", "--json", "--memory"):
+            break  # the program, and what follows is for the program
     o = p.parse_args(argv)
     from . import runtime
     from .report import page

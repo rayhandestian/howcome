@@ -53,7 +53,7 @@ CASES = {
     'no return': (
         'def find(xs, w):\n    for x in xs:\n        if x == w:\n            return x\nprint("result:", find([1, 2], 3))\n',
         'None',
-        ['find() came to its end without returning anything', 'it came that far because `for x in xs` came to its end after 2 rounds on line 2', 'nothing ended it early, because `x == w` was False on line 3, 2 times'],
+        ['find() came to its end without returning anything', 'it came that far because `for x in xs` on line 2 came to its end after 2 rounds', 'nothing ended it early, because `x == w` was False on line 3, 2 times'],
     ),
     'item not set': (
         'state = {"name": "bob", "n": 1}\nnew = "al"\nif len(new) > 3:\n    state["name"] = new\nif new == "x":\n    state["n"] = 2\nprint(state["name"])\n',
@@ -98,13 +98,13 @@ CASES = {
     "for else": (
         "limit = 3\nfor n in range(limit):\n    if n == 7:\n        break\nelse:\n    print('not found')\n",
         "not found",
-        ["line 6 ran because `for n in range(limit)` came to its end after 3 rounds on line 2",
+        ["line 6 ran because `for n in range(limit)` on line 2 came to its end after 3 rounds",
          "nothing ended it early, because `n == 7` was False on line 3, 3 times", "limit = 3"],
     ),
     "nothing found": (
         "def find(xs):\n    for x in xs:\n        if x == 7:\n            return x\n    return -1\nprint(find([]))\n",
         "-1",
-        ["line 5 ran because `for x in xs` had nothing to go through on line 2"],
+        ["line 5 ran because `for x in xs` on line 2 had nothing to go through"],
     ),
     "skipped by continue": (
         "total = 0\nfor price in [1, 2, 500]:\n    if price > 100:\n        continue\n    total += price\nprint(total)\n",

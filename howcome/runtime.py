@@ -51,6 +51,7 @@ NUM = frozenset((int, float, bool, complex))
 ATOM = frozenset((int, float, bool, complex, str, bytes, type(None)))
 PLAIN = ATOM | {list, tuple, dict, set, frozenset, range, deque, defaultdict, OrderedDict, Counter, bytearray, slice}
 DICTS = frozenset((dict, defaultdict, OrderedDict, Counter))
+FIXED = frozenset((tuple, frozenset, range, slice, type))
 FUNCTION = types.FunctionType
 METHOD = types.MethodType
 MODULE = types.ModuleType
@@ -1364,16 +1365,18 @@ def exception_event(e):
     old = getattr(e, "__hc__", None)
     if old is not None:
         return old
-    user = None
-    rec = None
+    user = rec = None
+    keys = ()
     tb = e.__traceback__
     while tb is not None:
         f = tb.tb_frame
         if f.f_code.co_filename.startswith(HERE):
             if rec is None and "nid" in f.f_locals:
                 rec = f.f_locals
+            if f.f_locals.get("key") is not None and type(f.f_locals.get("kes")) is list:
+                keys = [k for k in f.f_locals["kes"] if k[V] is None][:1]  # sorted(xs, key=...) cannot compare None
         elif frame_of(f) is not None:
-            user, rec = tb, None
+            user, rec, keys = tb, None, ()
         tb = tb.tb_next
     F = frame_of(user.tb_frame) if user is not None else None
     evs, nid, ctl = (), 0, None
@@ -1401,6 +1404,8 @@ def exception_event(e):
         absent(ev, rec["o"], rec["k"])
     if len(evs) == 1 and evs[0] is not None and evs[0][K] in ("raise", "assert"):
         ev[S] = evs[0]
+    if keys and type(e) is TypeError:
+        ev[W] = tuple(keys)
     try:
         e.__hc__ = ev
         if rec is not None and type(rec.get("a")) is tuple:
@@ -2327,21 +2332,25 @@ class Frame:
         names, attrs = NODES[nid].info
         g = self.ctl
         v = self.v
-        for k, kn in names:
+        for k, kn, key in names:
             old = v.get(k)
             if k == "yield":
                 if old is not None and g is not None:
                     old.append(g)
             elif old is not None:
-                v[k] = [kn, "kept", (), old, old[V], g, None, tick(), old[E], None]
-        for o, (name, kn) in zip(objs, attrs):
+                v[k] = [kn, "kept", (v.get(key),) if key else (), old, old[V], g, None, tick(), old[E], None]
+        for o, (name, kn, key) in zip(objs, attrs):
             a = attrs_of(o)
-            if a is not None:
+            if a is None or name not in a:  # it may have a value from the class
+                t = next((c[name] for c in map(attrs_of, type(o).__mro__) if c and name in c), None)
+                if t is not None and t[1] is not None:
+                    attrs_of(o, True)[name] = (t[0], [kn, "kept", (), t[1], t[1][V], g, None, tick(), t[1][E], None])
+            else:
                 t = a.get(name)
                 if t is not None:
                     old = t[1]
                     if old is not None:
-                        a[name] = (t[0], [kn, "kept", (), old, old[V], g, None, tick(), old[E], None])
+                        a[name] = (t[0], [kn, "kept", (v.get(key),) if key else (), old, old[V], g, None, tick(), old[E], None])
 
     def im(self, nid, module, *vals):
         for (key, name, member), v in zip(NODES[nid].info, vals):
@@ -3217,6 +3226,8 @@ def put_dict(o, k, v, ev, ke, new, nid, ctl):
         s = SH[id(o)] = Shadow(o, None, {}, None)
     h = hk(k)
     if new:
+        if ke is not None:  # the key has got here by way of this line
+            ke = [nid, "put", (ke,), ke, ke[V], ctl, None, tick(), None, None]
         s.evs[h] = (v, ev, ke)
         s.cur = [nid, "mut", (ev,), None, None, ctl, None, tick(), None, (s.cur,)]
     else:
@@ -3309,7 +3320,8 @@ def unknown(ev, o, e):
 
 def aliased(ev, x, e):
     """The event of an object that is now in several places at once, if that could make a difference."""
-    if e is None or type(x) in ATOM or type(x) is tuple:
+    t = type(x)
+    if e is None or t in ATOM or t in FIXED or t.__module__ in STANDARD and t not in PLAIN or is_a(x, Enum):
         return e
     return [ev[N], "alias", (e,), e, e[V], ev[C], None, tick(), e[E], None]
 

@@ -193,6 +193,9 @@ def plain(v, depth=0):
     return spelled(v, None, depth + 1) is not None
 
 
+SAY_ARGS = {c.__str__ for c in (BaseException, OSError, SyntaxError, ImportError)}  # with one argument, all of them just show it
+
+
 def text_of(v, ev, F, nid):
     """str(v), and an event that knows where its characters came from."""
     t = type(v)
@@ -204,7 +207,7 @@ def text_of(v, ev, F, nid):
         e[X] = [(0, len(r), ev, -1)]
     elif t in (list, tuple, set, frozenset, dict) or t.__str__ is object.__str__ and spelled(v, ev) is not None:
         r, e[X] = repr_of(v, ev, F, nid)
-    elif isinstance(v, BaseException) and t.__str__ is BaseException.__str__ and len(v.args) == 1 and type(v.args[0]) is str:
+    elif isinstance(v, BaseException) and t.__str__ in SAY_ARGS and len(v.args) == 1 and type(v.args[0]) is str:
         r = v.args[0]
         x = rt.attr_event(v, "args", v.args)
         e[X] = [(0, len(r), x[rt.E][0], 0) if x is not None and x[rt.E] and x[rt.E][0] is not None else (0, len(r), ev, -1)]

@@ -25,7 +25,8 @@ INF = float("inf")
 STILL = {"set", "now", "kept", "default"}  # a constant that was only given a name is still one
 COMPUTED = {"op", "call", "bool", "ifexp"}
 CHOOSERS = {"max", "min", "heappop", "heapreplace", "heappushpop", "popitem", "choice", "nlargest", "nsmallest", "popleft"}
-PLAIN_CALLS = set("len strip lstrip rstrip upper lower title split join replace str int float bool repr abs round sum min max sorted".split())
+PLAIN_CALLS = set("len strip lstrip rstrip upper lower title split join replace str int float bool repr abs round sum min max sorted set list dict tuple frozenset deque defaultdict OrderedDict Counter".split())
+EMPTY = set("set list dict tuple frozenset deque defaultdict OrderedDict Counter str int float bool bytes".split())
 MADE = {"op", "call", "attr", "tuple", "format", "fstring", "slice"}
 
 
@@ -68,7 +69,7 @@ class Tale:
         self.d = d
         c = d["events"]
         self.n, self.p, self.s, self.c = c["n"], c["p"], c["s"], c["c"]
-        self.x, self.t, self.v, self.w = c["x"], c["t"], c["v"], c["w"]
+        self.x, self.t, self.v, self.w, self.e = c["x"], c["t"], c["v"], c["w"], c["e"]
         self.k = [d["kinds"][i] for i in c["k"]]
         self.nodes = [Node(i, a) for i, a in enumerate(d["nodes"])]
         self.lines = [f["text"].split("\n") for f in d["files"]]
@@ -167,6 +168,9 @@ class Tale:
     def back(self, e, a, b):
         ps = self.parts(e)
         if ps is not None:
+            if b == INF and self.k[e] in ("aug", "op"):  # of a text as a whole, what was added last
+                last = [p for p in ps if p[2] >= 0 and not (p[2] == self.p[e][0] if self.k[e] == "aug" else self.same_loop(e, p[2]))]
+                ps = last or ps
             best, most = None, 0
             for s, t, q, o in ps:
                 n = (min(b, t) - max(a, s)) * (0.001 if q >= 0 and self.literal(q) else 1)
@@ -200,6 +204,12 @@ class Tale:
         if count:
             return count
         w = [q for q in self.w[e] or () if q >= 0]
+        used = next((q for q in w if self.k[q] == "used"), None)
+        if used is not None:
+            return None
+        left = self.sieve(e)
+        if left:  # what is not there has no trail, but the test that kept it out has
+            return self.onward(left[-1])
         if k == "mut":
             if self.condition(self.c[e]):
                 return self.c[e], 0, INF, 1, e
@@ -216,9 +226,17 @@ class Tale:
         x = self.x[e] if self.x[e].__class__ is dict else {}
         if "gone" in x:
             return w[0], 0, INF, 0, -1
-        if k == "call" and "absent" in x:
-            q = self.p[e][1] if len(self.p[e]) > 1 else -1
-            return (q, 0, INF, 0, -1) if q >= 0 and self.k[q] != "const" else None
+        if "absent" in x and len(self.p[e]) > 1:
+            q, key = self.p[e][:2]
+            if key >= 0 and self.k[key] != "const":
+                return key, 0, INF, 0, -1
+            while q >= 0 and self.k[q] in ("now", "kept"):  # where did it get what it has?
+                q = self.s[q]
+            return (q, 0, INF, 0, -1) if q >= 0 and self.k[q] not in ("const", "def", "import") else None
+        if k == "exc":
+            q = next((q for q in w if self.k[q] == "callback"), None)
+            if q is not None:
+                return q, 0, INF, 0, -1
         if (
             k == "call" and nd.label in ("len", "bool") or k == "op" and nd.label in ("in", "not in", "not ") or k == "test"
         ):  # fmt: skip
@@ -413,6 +431,45 @@ class Tale:
         nd = self.node(c)
         return nd.kind == "assert" or nd.kind == "if" and ASSERT.match(self.source(nd)) is not None
 
+    def stops(self, c):
+        """Whether c kept something from being changed: a test, or a loop that had nothing to go through."""
+        return self.k[c] == "test" and self.condition(c) or self.k[c] == "end" and self.text(c) == "0"
+
+    def blank(self, e):
+        """Whether an event is a literal, or something empty and new, which says as little."""
+        k, p = self.k[e], self.p[e]
+        if k == "const" or k in ("list", "dict", "set", "tuple") and self.s[e] < 0 and not any(q >= 0 for q in p):
+            return True
+        return k == "call" and self.node(e).label in EMPTY and self.s[e] < 0 and all(q < 0 or self.k[q] in ("def", "import") for q in p[1:])
+
+    def over(self, e, q):
+        """The condition over a literal q that got into e by way of a call or a container, and what it decided about."""
+        d = -1
+        if self.k[e] == "param":
+            d = self.c[e]
+        elif q not in self.p[e] or self.k[e] == "set":
+            for o in [*(self.w[e] or [])[:1], *self.p[e]]:
+                for _ in range(60):
+                    if o < 0:
+                        break
+                    if self.k[o] in ("tuple", "list", "dict") and (q in self.p[o] or q in (self.e[o] or ())):
+                        d = o
+                        break
+                    o = self.s[o]
+                if d >= 0:
+                    break
+        if d < 0:
+            return -1, -1
+        if self.k[d] != "called" and self.c[d] >= 0 and self.k[self.c[d]] == "called" and self.n[self.c[d]] == self.n[d]:
+            d = self.c[d]  # the *args of a call
+        c = self.c[d]
+        return (c, d) if self.condition(c) and not self.asserts(c) else (-1, -1)
+
+    def again(self, steps, z):
+        """Whether the statement that did not change something here had changed it before, as one of these steps says."""
+        at = lambda nd: (nd.file, nd.l0, nd.c0)
+        return any(at(self.nodes[s["stmt"]]) == at(self.node(z)) for s in steps)
+
     def path(self, e, a=0, b=INF, most=400):
         """[(event, a, b, made here, how it was reached, only carried along, what the condition is of)]
 
@@ -429,9 +486,9 @@ class Tale:
             k = self.k[e]
             if k == "kept":
                 again = self.node(e).kind == "after" and self.node(self.c[e]).kind == "while"
-                if (not left or weak) and self.k[self.c[e]] == "test" and self.condition(self.c[e]):
+                if (not left or weak) and self.stops(self.c[e]):
                     guard, left, of, weak = self.c[e], True, e, again
-            elif k not in ("const", "iter") and not (left and k in COPIES):
+            elif k != "iter" and not self.blank(e) and not (left and k in COPIES):
                 guard = self.c[e] if self.condition(self.c[e]) and not self.asserts(self.c[e]) else -1
                 left, of = False, e
             n = self.back(e, a, b)
@@ -448,18 +505,32 @@ class Tale:
                 for z in self.passed(e, n[0]):
                     out.append((z, 0, INF, False, 0, False, -1))
                     c = self.c[z]
-                    if (not left or weak) and self.k[c] == "test" and self.condition(c):
+                    if (not left or weak) and self.stops(c):
                         guard, left, of = c, True, z
                         weak = self.node(z).kind == "after" and self.node(c).kind == "while"
+                if guard < 0 and self.blank(n[0]):
+                    guard, of = self.over(e, n[0])
+                    left = False
                 cur = (*n, 0, -1)
                 continue
             out.append((e, a, b, True, because, False, whose))
             if k == "input":
                 break
             cur = self.onward(e)
+            if cur is not None and self.k[cur[0]] == "mut":  # what could have changed it since
+                out += [(z, 0, INF, False, 0, False, -1) for q in self.p[e] for z in self.since(q, cur[0])]
             if cur is None and guard >= 0:
                 cur = (guard, 0, INF, 2 if left else 1, of)
                 guard, left = -1, False
+        return out
+
+    def since(self, q, m):
+        """The notes that a container could have been changed after m, latest first."""
+        out = []
+        while q > m and (self.k[q] in COPIES or self.k[q] == "attr"):
+            if self.k[q] == "kept" and not self.node(q).op and not self.p[q]:
+                out.append(q)
+            q = self.s[q]
         return out
 
     def passed(self, e, since):
@@ -469,7 +540,7 @@ class Tale:
             return []
         key, q, out = f"{'s' if self.t[p[1]] == 1 else 'i'}:{self.text(p[1])}", p[0], []
         while q > since and (self.k[q] in COPIES or self.k[q] == "attr"):
-            if self.k[q] == "kept" and self.node(q).op == key:
+            if self.k[q] == "kept" and (self.node(q).op == key or self.p[q] and self.p[q][0] >= 0 and self.v[self.p[q][0]] == self.v[p[1]]):
                 out.append(q)
             q = self.s[q]
         return out
@@ -504,17 +575,21 @@ class Tale:
         return e
 
     def steps(self, path):
-        out, kept = [], []
+        out, kept, later = [], [], False
         for p in path:
             e, because = p[0], p[4]
             k, nd = self.k[e], self.node(e)
             last = out[-1] if out else None
-            if p[5] or k == "now" and last:
+            if p[5]:
+                kept, later = [], True  # it was changed again after what comes next
+                continue
+            if k == "now" and last:
                 continue
             if k == "param" and nd.label == "self":
                 continue
             if k == "kept":
-                if self.k[self.c[e]] != "end" and nd.kind != "after":
+                c = self.c[e]
+                if not later and (self.text(c) == "0" if self.k[c] == "end" else nd.kind != "after" or self.k[c] == "test" and self.node(c).kind != "while"):
                     kept.append(e)
                 continue
             if k != "input" and not nd.l0:
@@ -530,14 +605,14 @@ class Tale:
                 continue
             kind = "input" if k == "input" else "param" if k in ("param", "given") else "code"
             out.append({"kind": kind, "stmt": nd.stmt, "root": self.main(e), "path": [p], "because": because, "of": p[6], "kept": kept})
-            kept = []
+            kept, later = [], False
         return out
 
     def by_default(self, e):
         return self.x[e].__class__ is dict and "default" in self.x[e]
 
     def plain_default(self, e):
-        return self.k[e] in ("const", "alias") or self.k[e] in ("list", "dict", "set") and not self.p[e]
+        return self.k[e] in ("const", "alias") or self.constant(e) or self.k[e] in ("list", "dict", "set") and not self.p[e]
 
     def inside(self, step, q):
         nq = self.node(q)
@@ -599,13 +674,14 @@ class Tale:
             for cn, r, c in kids:
                 if (cn.l0, cn.c0) < at:
                     continue
-                put(self.between(lines, at, (cn.l0, cn.c0)))
+                before = self.between(lines, at, (cn.l0, cn.c0))
+                put(before)
                 star = None
                 if cn.kind == "star" and cn.ch:
                     star, cn = cn, self.nodes[cn.ch[0]]
                     put(self.between(lines, (star.l0, star.c0), (cn.l0, cn.c0)))
                 first = nd.kind == "op" and (nd.label == "**" and c == nd.ch[0] or nd.label == "-" and len(nd.ch) == 1)
-                minus = first and r >= 0 and self.text(r).startswith("-")
+                minus = first and r >= 0 and self.text(r).startswith("-") and not before.endswith("(")
                 if minus:
                     put("(")
                 if r < 0 or self.k[r] in ("const", "def", "import", "gen") and not (self.n[r] == cn.id and self.k[r] in INLINE):
@@ -644,24 +720,25 @@ class Tale:
                     out.append(e)
         return out[:3]
 
-    def test_words(self, c):
+    def test_words(self, c, where=""):
+        """How a condition is put. `where` is a place, if it needs to be told."""
         nd = self.node(c)
         if self.k[c] == "caught":
             return f"{self.show(c, 90)} was caught on line {nd.l0}"
         src = re.sub(r"\s+", " ", self.source(nd))
         if self.k[c] == "end":
             n = self.text(c)
-            return f"`{src}` " + ("had nothing to go through" if n == "0" else f"came to its end after {n} round{'s' * (n != '1')}")
+            return f"`{src}`{where} " + ("had nothing to go through" if n == "0" else f"came to its end after {n} round{'s' * (n != '1')}")
         if nd.kind == "assert":
             src = re.sub(r"\s+", " ", self.source(self.nodes[nd.ch[0]]))
-            return f"`assert {src}` held"
+            return f"`assert {src}` held{where}"
         if nd.kind == "call":  # filter(), takewhile()
-            return f"`{src}` let it through"
+            return f"`{src}` let it through{where}"
         if self.asserts(c):  # pytest's version of one
-            return f"`{src}` held"
+            return f"`{src}` held{where}"
         if nd.kind == "case":
-            return f"`case {src}` matched"
-        return f"`{src}` {'was' if self.was_bool(c) else 'counted as'} {self.text(c)}"
+            return f"`case {src}` matched{where}"
+        return f"`{src}` {'was' if self.was_bool(c) else 'counted as'} {self.text(c)}{where}"
 
     def within(self, st, c):
         """Whether a statement is in the loop that c is a round of. What comes after a loop can depend on its last round."""
@@ -739,7 +816,8 @@ class Tale:
             n = self.back(e, a, b)
             hops += 1
             if n is None:
-                return hops if self.k[e] == "const" and put else 0
+                own = self.parts(e) and self.k[e] != "print"  # what a function wrote round its arguments
+                return hops if self.k[e] == "const" and put or own else 0
             put = self.parts(e) is not None
             e, a, b = n
         return 0
@@ -814,10 +892,8 @@ class Tale:
                 if s["because"] == 2:
                     n = sum(self.alike(self.c[z], e0) for z in steps[i - 2]["kept"]) if i > 1 else 1
                     kept = self.node(s["of"])
-                    if kept.kind != "after":
-                        why = f"{at(kept)} did not change it, because "
-                    elif nd.kind == "while":
-                        why = f"{at(kept)} did not change it again, because "
+                    if kept.kind != "after" or nd.kind == "while" or self.k[e0] == "end":
+                        why = f"{at(kept)} did not change it{' again' if self.again(steps[: i - 1], s['of']) else ''}, because "
                     else:
                         why = "the loop was left there, because "
                 elif s["of"] >= 0 and self.k[s["of"]] == "end":
@@ -831,9 +907,9 @@ class Tale:
                 else:
                     why = f"{at(of)} ran because " if of else "that ran because "
                 where = f" on {at(nd)}" if of and (nd.l0, nd.file) != (of.l0, of.file) and self.k[e0] != "caught" else ""
-                res.append(f"{head}{paint(why + self.test_words(e0) + where + (f', {n} times' if n > 1 else ''), '35')}")
+                res.append(f"{head}{paint(why + self.test_words(e0, where) + (f', {n} times' if n > 1 else ''), '35')}")
                 filled = self.filled(s["root"], paint) if self.k[e0] == "test" else None
-                if filled:
+                if filled and not (self.text(self.p[e0][0]) == filled if self.p[e0][0] >= 0 and self.was_bool(e0) else False):
                     res.append(f"{pad}{filled}")
                 continue
             code = self.brief(st)
@@ -861,8 +937,8 @@ class Tale:
                 res.append(f"{pad}{what}" + ("" if again else f" raised {paint(self.show(e0, 200), '35')}"))
             else:
                 filled = self.filled(s["root"], paint)
-                gave = nd.kind in ("sub", "attr") or nd.id != nd.stmt and self.k[s["root"]] == "call"
-                if gave:
+                gave = nd.kind in ("sub", "attr") and self.k[e0] not in ("mut", "put") or nd.id != nd.stmt and self.k[s["root"]] == "call"
+                if gave and self.source(nd) != self.show(e0):
                     res.append(f"{pad}{re.sub(chr(10) + ' *', ' ', self.source(nd))} gave {paint(self.show(e0), '33')}")
                 elif filled and filled != code:
                     res.append(f"{pad}{filled}")
@@ -873,7 +949,7 @@ class Tale:
                 if self.node(t).kind == "call":  # filter() and the like
                     said = f"nothing got through: `{re.sub(chr(10) + ' *', ' ', self.source(self.node(t)))}`{where} kept {f'all {n}' if n > 1 else 'it'} out"
                 else:
-                    said = f"nothing got through, because {self.test_words(t)}{where}" + (f", {n} times" if n > 1 else "")
+                    said = f"nothing got through, because {self.test_words(t, where)}" + (f", {n} times" if n > 1 else "")
                 res.append(f"{pad}{paint(said, '35')}")
             for x in s["path"]:
                 if self.x[x[0]].__class__ is dict and "absent" in self.x[x[0]] and self.p[x[0]][1] >= 0:
@@ -902,9 +978,12 @@ class Tale:
             if part:
                 res.append(f"{pad}{part[0]}{paint(part[1], '30;46') if color else '«' + part[1] + '»'}{part[2]}")
             seen = set()
-            for q in s["kept"] if not (i < len(steps) and steps[i]["because"] == 2) else ():
+            for q in s["kept"] if not any(z["because"] == 2 and z["of"] in s["kept"] for z in steps[i:]) else ():
                 g = self.c[q]
-                w = f"{at(self.node(q))} could have changed it after this, but {self.test_words(g)}"
+                if self.node(q).kind == "after" and self.k[g] == "test":
+                    w = f"the loop was left after this, because {self.test_words(g, " on " + at(self.node(g)))}"
+                else:
+                    w = f"{at(self.node(q))} could have changed it after this, but {self.test_words(g)}"
                 if w not in seen and len(seen) < 3:
                     seen.add(w)
                     n = sum(1 for z in s["kept"] if self.n[z] == self.n[q] and self.alike(self.c[z], g))
@@ -918,14 +997,15 @@ class Tale:
                     if len(vals) > 12:
                         vals = vals[:6] + [f"… {len(vals) - 11} more …"] + vals[-5:]
                     res.append(f"{pad}{'' if complete else 'the last '}{len(rs)} rounds, each {self.node(aug).op}=: {'  '.join(vals)}")
+            picked = self.filter(s)
             for c in self.under(s["root"]):
                 if self.k[c] == "called":
                     break
                 own = self.node(c).l0 == st.l0 and self.node(c).c0 == st.c0  # an assert that pytest took apart
-                if self.condition(c) and not own and not any(z["because"] and z["path"][0][0] == c for z in steps):
+                if self.condition(c) and not own and (picked < 0 or self.n[c] != self.n[picked]) and not any(z["because"] and z["path"][0][0] == c for z in steps):
                     res.append(f"{pad}{paint('only because ' + self.test_words(c), '35')}")
                     break
-            c = self.filter(s)
+            c = picked
             if c >= 0 and not any(z["because"] and z["path"][0][0] == c for z in steps):
                 res.append(f"{pad}{paint('picked because ' + self.test_words(c), '35')}")
         else:
@@ -940,15 +1020,24 @@ class Tale:
 
     def brief(self, st):
         """The source of a statement on one line."""
-        src = self.source(st)
+        src = self.lines[st.file][st.l0 - 1].strip() if st.kind in ("const", "name") else self.source(st)  # as in a decorator
         code = src.split("\n")[0] + " …" if src.count("\n") > 4 else re.sub(r"\s*\n\s*", " ", src)
         return code if len(code) <= 160 else code[:158] + " …"
+
+    def ours(self, e):
+        """Whether a call is of a function or class of the program itself."""
+        q = self.p[e][0] if self.p[e] else -1
+        for _ in range(20):
+            if q < 0 or self.k[q] == "def":
+                return q >= 0
+            q = self.s[q]
+        return False
 
     def opaque(self, e):
         """Whether there is more to a call than the constants it was given."""
         if any(q >= 0 and self.k[q] == "drop" for q in self.w[e] or ()):
             return False  # a generator of the program itself
-        if self.node(e).label in PLAIN_CALLS:
+        if self.node(e).label in PLAIN_CALLS or self.node(e).label[:1] == "_" or self.ours(e):
             return False
         given = [q for q in self.p[e][1:] if q >= 0]
         return not given or not all(self.constant(q) and self.k[q] not in ("def", "import") for q in given)
@@ -988,18 +1077,24 @@ class Tale:
     def sieved(self, step):
         """The test that let nothing through, if that is why something in this step came out empty, and how often."""
         for p in step["path"]:
-            e = p[0]
-            empty = self.empty(e)
-            for q in (e, *self.p[e]):
-                w = [r for r in self.w[q] or () if r >= 0] if q >= 0 else []
-                if self.k[q] in ("listcomp", "setcomp", "dictcomp"):
-                    left = [r for r in w if self.k[r] == "test"] if self.empty(q) else []
-                else:
-                    d = next((r for r in w if self.k[r] == "drop"), -1)
-                    left = [r for r in self.p[d] if r >= 0 and self.k[r] == "test"] if empty and d >= 0 else []
-                if left:
-                    return left[-1], sum(1 for r in left if self.alike(r, left[-1]))
+            left = self.sieve(p[0])
+            if left:
+                return left[-1], sum(1 for r in left if self.alike(r, left[-1]))
         return None
+
+    def sieve(self, e):
+        """The tests that let nothing through, if that is why e is empty."""
+        empty = self.empty(e)
+        for q in (e, *self.p[e]):
+            w = [r for r in self.w[q] or () if r >= 0] if q >= 0 else []
+            if self.k[q] in ("listcomp", "setcomp", "dictcomp"):
+                left = [r for r in w if self.k[r] == "test"] if self.empty(q) else []
+            else:
+                d = next((r for r in w if self.k[r] == "drop"), -1)
+                left = [r for r in self.p[d] if r >= 0 and self.k[r] == "test"] if empty and d >= 0 else []
+            if left:
+                return left
+        return []
 
     def empty(self, e):
         """Whether nothing is in it, or it is what was asked for in case there is nothing."""
@@ -1020,6 +1115,10 @@ class Tale:
             k = self.k[e]
             if k not in ("sub", "attr", "call", "iter") or (k == "call" and e in beside):
                 continue
+            moved = next((q for q in self.w[e] or () if q >= 0 and self.k[q] == "mut"), None) if k == "sub" and self.s[e] >= 0 else None
+            if moved is not None and e not in beside and ("origin", moved) not in told:
+                told.add(("origin", moved))
+                out.append(("moved", moved, re.sub(r"\s+", " ", self.source(self.node(e)))))
             for i, q in enumerate(self.p[e]):
                 if i and k != "call" or not i and k == "call" or i >= len(self.node(e).ch):
                     continue
@@ -1029,6 +1128,8 @@ class Tale:
                         break
                     how, o = self.origin(q)
                     if how:
+                        if self.node(o).stmt == self.node(e).stmt:  # the step shows it
+                            break
                         if ("origin", o) not in told and (how == "alias" or k != "call" and e not in beside) and self.source(who) not in ("self", "cls"):
                             told.add(("origin", o))
                             out.append((how, o, re.sub(r"\s+", " ", re.sub(r"\.(items|values|keys)\(\)$", "", self.source(who)))))
@@ -1072,6 +1173,8 @@ class Tale:
         code = self.brief(self.nodes[nd.stmt])
         if how == "sorted":
             return f"{at(nd)} put {who} there: {code}"
+        if how == "moved":
+            return f"{at(nd)} moved it to {who}: {code}"
         if how == "chosen":
             return f"{at(nd)} chose {who}: {code}"
         if how == "set":
