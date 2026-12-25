@@ -22,6 +22,7 @@ INF = float("inf")
 
 
 STILL = {"set", "now", "kept", "default"}  # a constant that was only given a name is still one
+COMPUTED = {"op", "call", "bool", "ifexp"}
 MADE = {"op", "call", "attr", "tuple", "format", "fstring", "slice"}
 
 
@@ -292,7 +293,8 @@ class Tale:
                     break
                 n += 1
                 far = 0
-            q = next((r for r in self.w[q] or () if r >= 0 and self.k[r] in ("test", "iter")), None)
+            up = self.c[q] if self.c[q] >= 0 and self.k[self.c[q]] == "iter" else None
+            q = next((r for r in self.w[q] or () if r >= 0 and self.k[r] in ("test", "iter")), up)
         return n
 
     def picker(self, e):
@@ -444,11 +446,10 @@ class Tale:
         return out
 
     def inside(self, step, q):
-        prev = step["path"][-1][0]
-        nq, np = self.node(q), self.node(prev)
+        nq = self.node(q)
         if self.k[q] in WHOLE and nq.stmt == nq.id:
             return False
-        return nq.id != np.id or self.k[q] != self.k[prev] or self.k[q] == "str"
+        return self.k[q] == "str" or not any(self.n[p[0]] == nq.id and self.k[p[0]] == self.k[q] for p in step["path"])
 
     # -- words
 
@@ -471,9 +472,13 @@ class Tale:
             return True
         return ALIGNED.get(k) == nd.kind or (k == "test" and nd.kind != "case")
 
-    def pieces(self, e):
-        """The source of e's node with its operands' values filled in: [text or (event, text)]."""
+    def pieces(self, e, walked=None):
+        """The source of e's node with its operands' values filled in: [text or (event, text)].
+
+        What was written out in full on the way is added to `walked`.
+        """
         out = []
+        walked = set() if walked is None else walked
         lines = self.lines[self.node(e).file]
 
         def put(t):
@@ -485,6 +490,7 @@ class Tale:
 
         def walk(q, depth):
             nd = self.node(q)
+            walked.add(q)
             kids = []
             if self.aligned(q):
                 for c, r in zip(nd.ch, self.p[q]):
@@ -506,7 +512,7 @@ class Tale:
                 minus = first and r >= 0 and self.text(r).startswith("-")
                 if minus:
                     put("(")
-                if r < 0 or self.k[r] in ("const", "def", "import") and not (self.n[r] == cn.id and self.k[r] in INLINE):
+                if r < 0 or self.k[r] in ("const", "def", "import", "gen") and not (self.n[r] == cn.id and self.k[r] in INLINE):
                     put(self.source(cn))
                 elif self.n[r] == cn.id and depth < 6 and (self.k[r] in INLINE or nd.kind == "raise"):
                     walk(r, depth + 1)
@@ -522,6 +528,23 @@ class Tale:
 
         walk(e, 0)
         return [re.sub(r"\s*\n\s*", " ", p) if p.__class__ is str else p for p in out]
+
+    def inner(self, step):
+        """What was computed on the way inside a statement, where the statement's own line does not show it."""
+        root, out = step["root"], []
+        if self.k[root] in ("iter", "exc", "raise"):
+            return out
+        walked = {root} if self.node(root).kind in ("sub", "attr") else set()
+        if not walked:
+            self.pieces(root, walked)
+        for p in step["path"]:
+            e = p[0]
+            if p[3] and e not in walked and self.k[e] in COMPUTED and self.node(e).l0:
+                vals = [q for q in self.pieces(e, walked) if q.__class__ is tuple]
+                t = self.text(e)
+                if vals and t[:6] != "range(" and not (self.k[e] == "call" and len(vals) == 1 and self.text(vals[0][0]) == t):
+                    out.append(e)
+        return out[:3]
 
     def test_words(self, c):
         nd = self.node(c)
@@ -711,6 +734,8 @@ class Tale:
                 if n > 1:
                     where = ", ".join(map(str, sorted(lines)))
                     res.append(f"{pad}the last of {n} changes to it by then, on line{'s' * (len(lines) > 1)} {where}")
+            for q in self.inner(s):
+                res.append(f"{pad}{self.filled(q, paint)} gave {paint(self.show(q), '33')}")
             part = self.excerpt(s)
             if part:
                 res.append(f"{pad}{part[0]}{paint(part[1], '30;46') if color else '«' + part[1] + '»'}{part[2]}")

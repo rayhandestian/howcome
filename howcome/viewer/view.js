@@ -370,9 +370,9 @@ function mount(root, data, options = {}) {
     return h("span", { class: "chip " + (cls ?? ""), role: "button", tabindex: 0, onclick, onkeydown: press, title: "Ask how come" }, text ?? T.show(q));
   }
 
-  function values(step, i) {
-    // The statement with its values filled in; the one that the next step explains is marked.
-    const ps = T.pieces(step.root);
+  function values(step, i, e = step.root) {
+    // The statement, or a part of it, with its values filled in; the one that the next step explains is marked.
+    const ps = T.pieces(e);
     const follow = nextOf(i);
     const out = [];
     let marked = false;
@@ -564,6 +564,11 @@ function mount(root, data, options = {}) {
     if (T.k[step.root] === "mut") {
       const { n, lines } = T.fills(step.root);
       if (n > 1) li.append(h("p", { class: "note" }, `The last of ${n} changes to it by then, on ${lines.size > 1 ? "lines" : "line"} ${[...lines.keys()].sort((a, b) => a - b).join(", ")}.`));
+    }
+    for (const q of T.inner(step)) {
+      const v = values(step, i, q);
+      v.el.append(h("i", {}, " gave "), chip(q, "", () => turn(i, q), T.show(q, 50)));
+      li.append(v.el);
     }
     const part = T.excerpt(step);
     if (part) li.append(h("code", { class: "vals" }, part[0], h("mark", { class: "came" }, part[1]), part[2]));

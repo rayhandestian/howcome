@@ -466,7 +466,8 @@ class Trace {
         n++;
         far = 0;
       }
-      q = (this.w[q] || []).find((r) => r >= 0 && (this.k[r] === "test" || this.k[r] === "iter"));
+      const up = this.c[q] >= 0 && this.k[this.c[q]] === "iter" ? this.c[q] : undefined;
+      q = (this.w[q] || []).find((r) => r >= 0 && (this.k[r] === "test" || this.k[r] === "iter")) ?? up;
     }
     return n;
   }
@@ -628,17 +629,16 @@ class Trace {
 
   // Whether event q is part of the statement of a step, rather than an earlier run of the same statement.
   inside(step, q) {
-    const prev = step.path[step.path.length - 1].e;
-    const nq = this.node(q), np = this.node(prev);
+    const nq = this.node(q);
     if (["aug", "set", "ret", "iter", "test"].includes(this.k[q]) && nq.stmt === nq.id) return false;
-    return nq.id !== np.id || this.k[q] !== this.k[prev] || this.k[q] === "str";
+    return this.k[q] === "str" || !step.path.some((p) => this.n[p.e] === nq.id && this.k[p.e] === this.k[q]);
   }
 
   // -- how a statement looked when it ran
 
   // The source of an event's node with its operands replaced by their values:
-  // a list of {text} and {e, text, name}.
-  pieces(e) {
+  // a list of {text} and {e, text, name}. What was written out in full on the way is added to `walked`.
+  pieces(e, walked = new Set()) {
     const out = [];
     const nd = this.node(e);
     const lines = this.files[nd.file]?.lines ?? [];
@@ -651,6 +651,7 @@ class Trace {
     const chip = (q, src) => out.push({ e: q, text: this.show(q), name: src });
     const walk = (q, depth) => {
       const nd = this.node(q);
+      walked.add(q);
       const kids = [];
       if (this.aligned(q)) nd.ch.forEach((c, i) => {
         const cn = this.nodes[c];
@@ -678,7 +679,7 @@ class Trace {
         if (r < 0) put(src);
         else if (this.k[r] === "const") put(src);
         else if (this.n[r] === (star ?? cn).id && depth < 6 && (INLINE.has(this.k[r]) || nd.kind === "raise")) walk(r, depth + 1);
-        else if (this.k[r] === "def" || this.k[r] === "import") put(src);
+        else if (["def", "import", "gen"].includes(this.k[r])) put(src);
         else chip(r, src);
         if (minus) put(")");
         if (star) put(between(lines, [star.l1, star.c1], [cn.l1, cn.c1]));
@@ -725,6 +726,22 @@ class Trace {
     lo = Math.max(lo, a - 40);
     hi = Math.min(hi, b + 40);
     return [text.slice(lo, a).trimStart(), text.slice(a, b), text.slice(b, hi).trimEnd()];
+  }
+
+  // What was computed on the way inside a statement, where the statement's own line does not show it.
+  inner(step) {
+    const root = step.root;
+    if (["iter", "exc", "raise"].includes(this.k[root])) return [];
+    const walked = new Set([root]);
+    if (!["sub", "attr"].includes(this.node(root).kind)) walked.delete(root), this.pieces(root, walked);
+    const out = [];
+    for (const { e, made } of step.path) {
+      if (!made || walked.has(e) || !["op", "call", "bool", "ifexp"].includes(this.k[e]) || !this.node(e).l0) continue;
+      const vals = this.pieces(e, walked).filter((q) => q.e !== undefined);
+      const t = this.text(e);
+      if (vals.length && !t.startsWith("range(") && !(this.k[e] === "call" && vals.length === 1 && this.text(vals[0].e) === t)) out.push(e);
+    }
+    return out.slice(0, 3);
   }
 
   // Whether an event's operands correspond one by one to the pieces of its source.

@@ -1,0 +1,170 @@
+"""What the answers say, word for word where it matters.
+
+Each case is a program, the output asked about, and lines of the answer that must come in this order.
+A line that starts with ! must not be there. test_agree.py runs the same programs through the page.
+"""
+
+import pytest
+from helpers import Tale, record
+
+CASES = {
+    "early exit": (
+        "def first(xs):\n    for x in xs:\n        if x > 5:\n            return x * 2\nprint(first([1, 9]))\n",
+        "18",
+        ["return 9 * 2", "line 4 ran because `x > 5` was True on line 3", "9 > 5"],
+    ),
+    "left by break": (
+        "for x in [1, 9, 3]:\n    if x > 5:\n        break\nprint('after', x)\n",
+        "after 9",
+        ["How come 9?", "x = 9", "the loop was left there, because `x > 5` was True on line 2"],
+    ),
+    "for else": (
+        "limit = 3\nfor n in range(limit):\n    if n == 7:\n        break\nelse:\n    print('not found')\n",
+        "not found",
+        ["line 6 ran because `for n in range(limit)` came to its end after 3 rounds on line 2",
+         "nothing ended it early, because `n == 7` was False on line 3, 3 times", "limit = 3"],
+    ),
+    "nothing found": (
+        "def find(xs):\n    for x in xs:\n        if x == 7:\n            return x\n    return -1\nprint(find([]))\n",
+        "-1",
+        ["line 5 ran because `for x in xs` had nothing to go through on line 2"],
+    ),
+    "skipped by continue": (
+        "total = 0\nfor price in [1, 2, 500]:\n    if price > 100:\n        continue\n    total += price\nprint(total)\n",
+        "3",
+        ["1 += 2", "line 5 could have changed it after this, but `price > 100` was True"],
+    ),
+    "not changed": (
+        "price = 10\nsale = False\nif sale:\n    price = 8\nprint(price)\n",
+        "10",
+        ["line 1: price = 10", "line 4 did not change it, because `sale` was False on line 3", "sale = False"],
+    ),
+    "while": (
+        "i = 0\nwhile i < 5:\n    i += 2\nprint(i)\n",
+        "6",
+        ["4 += 2", "3 rounds, each +=: 2  2  2", "line 3 ran because `i < 5` was True on line 2"],
+    ),
+    "while True": (
+        "n = 1\nwhile True:\n    n *= 3\n    if n > 20:\n        break\nprint(n)\n",
+        "27",
+        ["9 *= 3", "!`True` was True"],
+    ),
+    "picked": (
+        "nums = [1, 2, 3]\nprint([n for n in nums if n > 2])\n",
+        "3",
+        ["nums = [1, 2, 3]", "it was picked because `n > 2` was True", "3 > 2"],
+    ),
+    "list grows": (
+        "import statistics\nxs = []\nfor v in (3, 9, 4):\n    xs.append(v)\nprint(statistics.median(xs))\n",
+        "4",
+        ["xs.append(v)", "the last of 3 changes to it by then, on line 4", "v = 4"],
+    ),
+    "how many": (
+        "words = 'a b c'.split()\nseen = set()\nfor w in words:\n    seen.add(w)\nprint(len(seen))\n",
+        "3",
+        ["seen.add(w)", "the last of 3 changes to it by then, on line 4"],
+    ),
+    "in a dictionary": ("d = {}\nd['a'] = 1\nprint('a' in d)\n", "True", ["'a' in {'a': 1}", "line 2: d['a'] = 1"]),
+    "largest addend": (
+        "nums = [1, 2, 3]\nrate = 5\nprint(sum(n * rate for n in nums if n > 1))\n",
+        "25",
+        ["3 * 5 gave 15"],
+    ),
+    "added up by key": (
+        "d = {}\nfor w, n in [('a', 1), ('b', 2), ('a', 3)]:\n    d.setdefault(w, [0])\n    d[w][0] += n\nprint(d['a'][0])\n",
+        "4",
+        ["1 += 3", "2 rounds, each +=: 1  3"],
+    ),
+    "minus": ("x = -3\nprint(x ** 2)\n", "9", ["(-3) ** 2"]),
+    "starred": ("a = [1, 2]\nprint(*a, sep='-')\n", "2", ["line 1: a = [1, 2]"]),
+    "raised": (
+        "def f(limit):\n    raise RuntimeError(f'gave up after {limit}')\ntry:\n    f(4)\nexcept RuntimeError as e:\n    print('error:', e)\n",
+        "4",
+        ["f'gave up after {4}'", "given as limit = 4 by the call on line 4"],
+    ),
+    "raised by super": (
+        "class Bad(Exception):\n    def __init__(self, state):\n        super().__init__(f'not in {state}')\n"
+        "try:\n    raise Bad('PAUSED')\nexcept Bad as e:\n    print(e)\n",
+        "PAUSED",
+        ["f'not in {'PAUSED'}'", "given as state = 'PAUSED' by the call on line 5", "!given as self"],
+    ),
+    "caught": (
+        "try:\n    n = int('x7')\nexcept ValueError:\n    n = -1\nprint(n)\n",
+        "-1",
+        ["n = -1", "line 4 ran because ValueError: invalid literal for int() with base 10: 'x7' was caught on line 3"],
+    ),
+    "after a try": (
+        "def f(n):\n    if n > 3:\n        raise ValueError(n)\ntry:\n    f(12)\n    raise KeyError\nexcept ValueError:\n    pass\nx = 5\nprint(x)\n",
+        "5",
+        ["line 9: x = 5", "!caught"],
+    ),
+    "dataclass": (
+        "from dataclasses import dataclass\n@dataclass\nclass A:\n    x: int\n    y: int\n    def __post_init__(self):\n        self.z = self.x * self.y\nprint(A(3, 4).z)\n",
+        "12",
+        ["self.z = 3 * 4", "print(A(3, 4).z)"],
+    ),
+    "replace": (
+        "from dataclasses import dataclass, replace, asdict\n@dataclass\nclass T:\n    who: str\n    memo: str\n"
+        "t = T('ann', 'one')\nu = replace(t, memo='two')\nprint(asdict(u))\n",
+        "ann",
+        ["u = replace(t, memo='two')", "t = T('ann', 'one')"],
+    ),
+    "library object": (
+        "import configparser\nINI = '[server]\\nport = 8080\\n'\ncp = configparser.ConfigParser()\ncp.read_string(INI)\nprint(cp['server']['port'])\n",
+        "8080",
+        ["cp.read_string(INI)"],
+    ),
+    "thread": (
+        "import threading\ndef work(out):\n    out.append(6 * 7)\nout = []\nt = threading.Thread(target=work, args=(out,))\nt.start(); t.join()\nprint(out[0])\n",
+        "42",
+        ["line 3: out.append(6 * 7)"],
+    ),
+    "pool": (
+        "from concurrent.futures import ThreadPoolExecutor\ndef sq(n):\n    return n * n\nwith ThreadPoolExecutor() as p:\n    print(p.submit(sq, 9).result())\n",
+        "81",
+        ["return 9 * 9", "given as n = 9"],
+    ),
+    "how many copies": ("n = len('abcd')\nprint('-' * n)\n", "-", ["'-' * 4", "n = len('abcd')"]),
+    "long text": (
+        "DATA = '''name,units\nnorth,12\nsouth,7\n'''\nrows = [l.split(',') for l in DATA.splitlines()]\nprint(rows[2][1])\n",
+        "7",
+        ["DATA = '''name,units", "south,«7»"],
+    ),
+    "long statement": (
+        "rows = [\n    ('a', 1),\n    ('b', 2),\n    ('c', 3),\n    ('d', 4),\n]\nprint(rows[2][1])\n",
+        "3",
+        ["rows = [ …", "('c', «3»),"],
+    ),
+    "not seen inside": (
+        "import os\nn = os.getpid()\nprint('pid', n > 0)\n",
+        "True",
+        ["The trail ends here: howcome does not see inside getpid()."],
+    ),
+    "named constant": (
+        "from decimal import Decimal\nCENT = Decimal('0.01')\nprice = Decimal('2.505')\nprint(price.quantize(CENT))\n",
+        "2.50",
+        ["price = Decimal('2.505')", "!CENT = Decimal"],
+    ),
+}  # fmt: skip
+
+
+def answer(source, text):
+    r, out = record(source)
+    tale = Tale(r.packed)
+    found = tale.find(text)
+    assert found, out
+    return tale.tell(found)
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_told(name):
+    source, text, want = CASES[name]
+    said = answer(source, text)
+    at = 0
+    for line in want:
+        if line[0] == "!":
+            assert line[1:] not in said, said
+            continue
+        i = said.find(line, at)
+        assert i >= 0, f"{line!r} is not in, or not in this order:\n{said}"
+        at = i
