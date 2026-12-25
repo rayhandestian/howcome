@@ -28,4 +28,14 @@ The columns of `events`, by letter. An event is referred to by its index, -1 mea
 | `c` | the event it happened under: a test, a loop round, a call |
 | `x` | for text, its parts `[start, end, event, offset]`, with offset -1 where a value was written out as a whole. For something read, `{"in": [source, start, end]}`. For a loop round, `{"i": number}`. For `sum` and the like, `{"el": events}` |
 | `e` | for tuples, the events of the elements |
-| `w` | events that mattered in a weaker sense |
+| `w` | events that mattered in a weaker sense: what is in a container that was looked at, values that `max` passed over, earlier rounds of a loop that could have ended it |
+
+Most kinds are named after the piece of source they come from (`op`, `call`, `sub`, `attr`, `set`, `aug`, `ret`, `iter`, `test`, `fstring`, `print`). The others:
+
+| kind | |
+|---|---|
+| `const`, `input`, `argv`, `import`, `def` | where a trail can begin: a literal, something read, a command line argument, a name from another module |
+| `param`, `called` | a value arriving in a function; the call that it came with |
+| `kept` | a variable that could have been set here and was not, because of the test in `c` |
+| `mut`, `put`, `now`, `whole` | a change to a container; the element that was put in; the container as it was by then; the container with all that is in it |
+| `end`, `caught`, `exc` | a loop that ran out; an exception that was caught; an exception where it was raised |

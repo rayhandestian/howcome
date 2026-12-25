@@ -32,7 +32,7 @@ A list can be changed from anywhere, including C code that the recorder cannot s
 
 ## Functions it cannot see into
 
-About 250 builtins, methods and library functions have a *model* that says which operand the result came from: `max` returns one of its arguments, `sorted` returns all of them in another order. For everything else, such as `math.hypot` or a compiled extension, the result is taken to depend on all that went in. When such a function returns one of the objects it was given, or a string that is part of a string it was given, that is recognised too.
+About 260 builtins, methods and library functions have a *model* that says which operand the result came from: `max` returns one of its arguments, `sorted` returns all of them in another order. For everything else, such as `math.hypot` or a compiled extension, the result is taken to depend on all that went in. When such a function returns one of the objects it was given, or a string that is part of a string it was given, that is recognised too.
 
 Files beside the program are recorded, and installed packages are not.
 
@@ -52,13 +52,17 @@ print(found)
 
 A plain trace of `False` leads to line 1 and says nothing. So whenever a branch is not taken, every variable that it would have assigned gets a note: *kept, because this test was false*. The trail for `False` goes through the comparisons. `break`, `continue` and the end of a loop leave the same kind of note.
 
+It works for output too. If a loop looks for something, and `return -1` or an `else` comes after it, the answer says that the loop came to its end, how many rounds that took, and which test did not stop it. What follows an `assert` depends on the assert.
+
 ## Which way the trail goes
 
 The full set of causes of a value is a graph, often a large one. The page lights up all of it, and the numbered trail is one walk through it. At a copy there is only one way to go. At a computation the walk picks one operand:
 
-* a value over a literal,
+* a value over a literal, or over something made from literals alone, like `Decimal("0.01")`,
 * what was added over the total so far, unless nothing was added,
+* of a sum, the largest part,
 * the divisor in a division by zero, the key in a `KeyError`,
+* for a list as a whole or its length, the last thing that changed it,
 * for a count, the thing that was counted.
 
 When it arrives at a literal, it goes on through whatever chose that literal: the condition, the index, the exception that was caught. These are guesses about what you want to know. Every other value in a step can be clicked, and the trail goes that way instead.
