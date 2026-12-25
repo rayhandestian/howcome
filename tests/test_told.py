@@ -264,7 +264,7 @@ CASES = {
         "<b",
         ["print('<' + 'b')", "given as name = 'b' by the call on line 6"],
     ),
-    "thread": (
+    "arguments of a thread": (
         "import threading\ndef f(n, k=2):\n    print(n * k)\nt = threading.Thread(target=f, args=(3,))\nt.start()\nt.join()\n",
         "6",
         ["print(3 * 2)", "given as n = 3 by the call on line 5", "line 4: t = threading.Thread(target=f, args=(3,))"],

@@ -21,7 +21,7 @@ import sys
 import warnings
 
 from .nodes import FILES, FUNCS, NODES, Func, fetcher, new_node
-from .scopes import COMPREHENSIONS, FUNCTIONS, Builder
+from .scopes import FUNCTIONS, Builder
 
 OPS = {
     ast.Add: ("+", operator.add, operator.iadd),

@@ -2779,10 +2779,6 @@ def opaque(F, ev, func, a, k, aevs, kevs, self_=None, sev=None):
             if t in (list, set, deque) or t in DICTS:
                 sizes.append((x, len(x)))
             full[i] = whole(x, aevs[i], nid, F.ctl)
-        elif type(x) is It or type(x) is It or t is GENERATOR:
-            if sizes is None:
-                sizes = []
-                full = list(aevs)
     r = invoke(ev, func, a, k, aevs, kevs, self_, sev)
     if sizes is not None:
         ev[W] = tuple([e for e in full if e is not None and e[K] == "whole"]) + (ev[W] or ())

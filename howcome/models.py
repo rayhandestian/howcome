@@ -32,7 +32,6 @@ from . import testing, text
 from .runtime import (
     ATOM,
     C,
-    DICTS,
     E,
     FILES_IN,
     K,

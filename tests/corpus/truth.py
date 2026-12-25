@@ -143,7 +143,7 @@ def word_events(chunks):
 
 def causes(evs, strong=False):
     """Every event behind these characters."""
-    from howcome.runtime import C, E, K, P, S, W, X
+    from howcome.runtime import C, K, P, S, W, X
     from howcome.trace import parents
 
     seen = {}
