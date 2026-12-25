@@ -413,7 +413,7 @@ class Trace {
         else if (this.node(e).op === "+" && number(t) === 0) s -= 6; // it added nothing
       }
       if (this.sameLoop(e, q)) s -= 3;
-      if ((/^[-\d.]+$/.test(plain(this.text(e))) && /^-?[\d.]+(e[-+]?\d+)?$/.test(plain(t))) || (i === 99 && sign === "sum")) s += 2;
+      if ((/^[-\d.]+$/.test(plain(this.text(e))) && /^-?[\d.]+(e[-+]?\d+)?$/.test(plain(t))) || (i === 99 && (sign === "sum" || sign === "count"))) s += 2;
       if (nothing && number(t) === 0) s += 20; // times zero is zero, whatever the rest was
       else if (i === 99) s += number(t) === 0 ? -6 : Math.min(1, Math.log10(1 + Math.abs(number(t) || 0)) / 20); // of a sum, the largest
       if (this.k[q] === "whole" || this.k[q] === "fed") s += 1;
@@ -1159,7 +1159,7 @@ function nodeKind(k) {
 
 // Decimal('1.50') as 1.50
 const plain = (text) => (text.startsWith("Decimal('") ? text.slice(9, -2) : text);
-const number = (text) => Number(plain(text) || "x");
+const number = (text) => (text === "True" ? 1 : text === "False" ? 0 : Number(plain(text) || "x")); // True counts as 1 in a sum
 
 function lineStarts(t) {
   const out = [0];

@@ -696,10 +696,11 @@ def lst(o):
     return s
 
 
-def put(ev, F, v, e):
+def put(ev, F, v, e, one=True):
+    """An event for an element that a call puts into a container. `one` if it is what the call was given, and not one of many."""
     at = ev[P][0] if ev[P] else None
     at = at[P][1:] if at is not None and at[K] == "sub" else None  # in groups[k].append(v), it is k that decided where v went
-    return [ev[N], "put", (None, e), e, snap(v), F.ctl, None, tick(), None, at or None]
+    return [ev[N], "put", (None, e) if one else (e,), e, snap(v), F.ctl, None, tick(), None, at or None]
 
 
 def grew(s, ev, F, es):
@@ -737,7 +738,7 @@ def l_extend(F, ev, o, a, k, aevs, kevs, oe):
         s = lst(o)
         if len(s.vals) != n:  # it was looked at in the meantime, and brought up to date
             del s.vals[n:], s.evs[n:]
-    es = [put(ev, F, v, e) for v, e in zip(vals, es)]
+    es = [put(ev, F, v, e, False) for v, e in zip(vals, es)]
     s.vals += vals
     s.evs += es
     if len(s.vals) != len(o):
@@ -755,6 +756,8 @@ def l_insert(F, ev, o, a, k, aevs, kevs, oe):
     s.vals.insert(a[0], a[1])
     s.evs.insert(a[0], e)
     grew(s, ev, F, (e, aevs[0]))
+    if a[0] == 0:
+        s.moved = s.cur
 
 
 def l_pop(F, ev, o, a, k, aevs, kevs, oe):
@@ -768,6 +771,8 @@ def l_pop(F, ev, o, a, k, aevs, kevs, oe):
         s.vals, s.evs = list(o), [None] * len(o)
     ev[W] = (s.cur,)
     grew(s, ev, F, (aevs[0],) if aevs else ())
+    if i == 0:
+        s.moved = s.cur
     return r
 
 
@@ -779,6 +784,7 @@ def l_popleft(F, ev, o, a, k, aevs, kevs, oe):
     del s.vals[0], s.evs[0]
     ev[W] = (s.cur,)
     grew(s, ev, F, ())
+    s.moved = s.cur
     return r
 
 
@@ -792,6 +798,7 @@ def l_appendleft(F, ev, o, a, k, aevs, kevs, oe):
         s.vals.pop()
         s.evs.pop()
     grew(s, ev, F, (e,))
+    s.moved = s.cur
 
 
 def l_change(name):
@@ -805,7 +812,7 @@ def l_change(name):
             o.reverse(*a, **k)
             s.vals.reverse()
             s.evs.reverse()
-            grew(s, ev, F, ())
+            rt.reordered(s, ev, F)
             return
         if name == "rotate":
             by = a[0] if a else 1
@@ -814,7 +821,7 @@ def l_change(name):
                 by %= n
                 s.vals = s.vals[n - by :] + s.vals[: n - by]
                 s.evs = s.evs[n - by :] + s.evs[: n - by]
-            grew(s, ev, F, aevs)
+            rt.reordered(s, ev, F, aevs)
             return
         if name == "remove":
             old = list(o)
@@ -861,6 +868,10 @@ def l_ask(name):
         r = invoke(ev, getattr(o, name), a, k, aevs, kevs)
         ev[S] = None
         ev[W] = (w,)
+        if r and name == "count" and type(a[0]) in ATOM and len(o) <= 2000:
+            same = [e for v, e in zip(o, all_elems(o, oe)) if type(v) in ATOM and v == a[0]]
+            if len(same) == r:
+                ev[X] = ("el", same)
         return r
 
     return m
@@ -989,7 +1000,7 @@ def d_update(F, ev, o, a, k, aevs, kevs, oe):
     for x, v, e, ke in dict_items(F, ev, a, k, aevs, kevs):
         n = len(o)
         o[x] = v
-        rt.put_dict(o, x, v, put(ev, F, v, e), ke, len(o) != n, ev[N], F.ctl)
+        rt.put_dict(o, x, v, put(ev, F, v, e, False), ke, len(o) != n, ev[N], F.ctl)
 
 
 def d_view(name):
@@ -1111,7 +1122,7 @@ def s_update(F, ev, o, a, k, aevs, kevs, oe):
         vals, es, error = fill(o.add, x, xe, F, ev)
         for v, e in zip(vals, es):
             if hk(v) not in s.evs:
-                s.evs[hk(v)] = p = put(ev, F, v, e)
+                s.evs[hk(v)] = p = put(ev, F, v, e, False)
                 new.append(p)
         if error is not None:
             raise error
@@ -1285,6 +1296,15 @@ def m_asdict(F, ev, func, a, k, aevs, kevs):
 # -- heaps -------------------------------------------------------------------
 
 
+@model(heapq.heapify)
+def m_heapify(F, ev, func, a, k, aevs, kevs):
+    s = lst(a[0]) if len(a) == 1 and type(a[0]) is list else None
+    r = invoke(ev, func, a, k, aevs, kevs)
+    if s is not None:
+        sync(s, a[0])
+    return r
+
+
 @model(heapq.heappush)
 def m_heappush(F, ev, func, a, k, aevs, kevs):
     h, x = a
@@ -1329,6 +1349,8 @@ def settle_path(s, h, path, old):
 def m_heappop(F, ev, func, a, k, aevs, kevs):
     h = a[0]
     s = lst(h)
+    if h and s.vals[0] is not h[0]:
+        sync(s, h)
     outer = ST.opq
     ST.opq = Call(ev, a, k, aevs, kevs)
     try:

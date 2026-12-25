@@ -35,6 +35,8 @@ def plain(text):
 
 
 def number(text):
+    if text in ("True", "False"):  # True counts as 1 in a sum
+        return float(text == "True")
     try:
         x = float(plain(text))
         return x if math.isfinite(x) else 0.0
@@ -43,6 +45,8 @@ def number(text):
 
 
 def zero(text):
+    if text == "False":
+        return True
     try:
         return float(plain(text)) == 0
     except ValueError:
@@ -280,7 +284,7 @@ class Tale:
                     s -= 6
             if self.same_loop(e, q):
                 s -= 3
-            if NUMBER.match(plain(self.text(e))) and NUMBER2.match(plain(t)) or i == 99 and sign == "sum":
+            if NUMBER.match(plain(self.text(e))) and NUMBER2.match(plain(t)) or i == 99 and sign in ("sum", "count"):
                 s += 2
             if nothing and zero(t):
                 s += 20  # times zero is zero, whatever the rest was

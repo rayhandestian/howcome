@@ -1319,18 +1319,14 @@ class Rewriter:
                 start += [self.stmt_call("wt", self.num(n, s), at=s)] + self.store(t)
         self.stmt = 0
         if len(s.items) > 1:
-            # Later items can use earlier names, so each item gets a with of its own.
-            return self.split_with(s, start)
-        s.body = start + self.block(s.body)
-        return [s]
+            # The names are bound inside the block; an item that uses a name bound by an earlier one sees it as
+            # unknown. Keep evaluation order native.
+            start.insert(0, self.stmt_call("wr", self.num(len(s.items), s), at=s))
+        end = self.place(ast.Assign([ast.Attribute(ast.Name(self.scope.var, ast.Load()), "wok", ast.Store())], ast.Constant(1)), head(s))
+        s.body = start + self.block(s.body) + [end]
+        return [s, self.stmt_call("wx", self.num(self.depth, s), at=head(s))]
 
     s_AsyncWith = s_With
-
-    def split_with(self, s, start):
-        # The events of the names are bound inside the innermost block; an item that uses a name
-        # bound by an earlier one sees it as unknown. Keep evaluation order native.
-        s.body = [self.stmt_call("wr", self.num(len(s.items), s), at=s)] + start + self.block(s.body)
-        return [s]
 
     def s_Try(self, s):
         self.depth += 1

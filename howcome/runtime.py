@@ -126,7 +126,7 @@ class Source:
 
 
 class Shadow:
-    __slots__ = ("obj", "vals", "evs", "cur", "hint", "gone")
+    __slots__ = ("obj", "vals", "evs", "cur", "hint", "gone", "moved")
 
     def __init__(self, obj, vals, evs, cur):
         self.obj = obj
@@ -135,6 +135,7 @@ class Shadow:
         self.cur = cur  # the event of the last change in length
         self.hint = None
         self.gone = None  # what is no longer in it, and the event that took it out
+        self.moved = None  # the last time that something was added or taken away at the front
 
     def took(self, *keys):
         """The last change took these out. They are given as hk() has them."""
@@ -1017,6 +1018,21 @@ def fields_from_args(ev, r, t, names, c):
         if n not in d and e is not None:
             v = getattr(r, n, None)
             d[n] = (v, [ev[N], "field", (e,), e, snap(v), ev[C], None, tick(), None, None])
+    if hasattr(t, "__dataclass_fields__"):
+        for n in names:
+            e = None if n in d or n in evs else default_of(t, n)
+            if e is not None:
+                v = getattr(r, n, None)
+                d[n] = (v, [e[N], "field", (), None, snap(v), None, None, tick(), None, None])
+
+
+def default_of(t, name):
+    """The event of the default_factory of a field."""
+    for c in t.__mro__:
+        a = attrs_of(c)
+        if a and ("default", name) in a:
+            return a["default", name][1]
+    return None
 
 
 # -- iteration ---------------------------------------------------------------
@@ -1265,10 +1281,10 @@ def it_view(o, ev, F, nid, it):
     for x in it:
         e = None
         if d is not None:
-            if kind == "dict_items":
+            if kind[-5:] == "items":  # those of an OrderedDict are called odict_items
                 k, v = x
                 e = [nid, "tuple", (), None, snap(x), F.ctl, None, tick(), (key_event(d, k), dict_get(d, k, v)), (ev,)]
-            elif kind == "dict_keys":
+            elif kind[-4:] == "keys":
                 e = key_event(d, x)
             else:
                 e = dict_value_event(s, d, i, x)
@@ -1336,9 +1352,7 @@ PAIRS = {
     Counter: it_dict,
     set: it_set,
     frozenset: it_set,
-    type({}.keys()): it_view,
-    type({}.values()): it_view,
-    type({}.items()): it_view,
+    **{type(getattr(d, name)()): it_view for d in ({}, OrderedDict()) for name in ("keys", "values", "items")},
 }
 
 
@@ -1521,6 +1535,7 @@ class Frame:
         "q",  # values waiting to be assigned: (value, event)
         "w",  # events of the context managers just entered
         "wv",  # and what they gave, if that goes to more than a name
+        "wok",  # whether the body of the last with ran to its end
         "gs",  # frames of comprehensions being evaluated
         "cvs",  # middle values of chained comparisons
         "lx",
@@ -1552,6 +1567,8 @@ class Frame:
         if name == "wv":
             self.wv = {}
             return self.wv
+        if name == "wok":
+            return 0
         raise AttributeError(name)
 
     # Operands. A node's kids(frame) gives their events; see nodes.fetcher.
@@ -1777,7 +1794,13 @@ class Frame:
                     if es is not None:
                         src = es[t._fields.index(name)]
         rt = type(r)
-        v = r if rt in ATOM else snap(r) if rt in PLAIN else glance(r)
+        if rt in ATOM:
+            v = r
+        elif rt in PLAIN:
+            v = snap(r)
+            src = grown(src, r, v)
+        else:
+            v = glance(r)
         ev = [nid, "attr", evs, src, v, self.ctl, None, tick(), None, None]
         if rt is dict and name == "__dict__":
             as_dict(o, r, ev)
@@ -1793,7 +1816,9 @@ class Frame:
                 evs = (e, *evs[1:])
         ev = [nid, "sub", evs, None, None, self.ctl, None, tick(), None, None]
         r = getitem(ev, o, k, evs)
-        ev[V] = snap(r)
+        ev[V] = v = snap(r)
+        if type(r) in PLAIN and type(r) not in ATOM:
+            ev[S] = grown(ev[S], r, v)
         self.s.append(ev)
         return r
 
@@ -2398,6 +2423,7 @@ class Frame:
         self.q.append((self.lx, self.ctl))
 
     def wi(self, nid, v):
+        self.wok = 0
         evs = NODES[nid].kids(self)
         self.w.append((v, evs[0]))
         return v
@@ -2415,6 +2441,13 @@ class Frame:
         ST.lr = ST.ly = None
         src = e if o is v else lr[1] if lr is not None and lr[0] is v else None
         owner.v[NODES[nid].info] = [nid, "set", (e,), src, snap(v), self.ctl, None, tick(), None, None]
+
+    def wx(self, d):
+        """After a with. If its body was left by an exception, that was held back: what comes now runs in any case."""
+        if self.wok:
+            self.wok = 0
+        else:
+            self.ctl = self.cs[d]
 
     def wt(self, i):
         o, e = self.w.pop()
@@ -2498,7 +2531,8 @@ class Frame:
                 try:
                     d[n] = (cls.__dict__[n], e)
                 except (KeyError, AttributeError):
-                    pass
+                    if hasattr(cls, "__dataclass_fields__"):  # field(default_factory=...) does not stay there
+                        d["default", n] = (None, e)
         if d and isinstance(cls, type):
             attrs_of(cls, True).update(d)
 
@@ -2929,6 +2963,8 @@ def call(F, ev, func, a, k, aevs, kevs):
             r = invoke(ev, func, a, k, aevs, kevs, o, None)
             if type(r) in STARTED:
                 started(r, ev, a, k, aevs, kevs, o)
+            if func.__name__ == "shuffle" and isinstance(o, random.Random):
+                shuffled(ev, a, F)
             if o is RANDOM:
                 if func.__name__ == "seed":
                     ST.seeded = ev
@@ -3112,6 +3148,8 @@ def call_method(F, ev, o, name, a, k, aevs, kevs, oe, fn=None):
             started(r, ev, a, k, aevs, kevs, f.__self__, oe)
         if w is not oe and w is not None:
             ev[W] = (ev[W] or ()) + (w,)
+        if name == "shuffle" and isinstance(o, random.Random):
+            shuffled(ev, a, F)
         if t not in PLAIN and (r is None or name.startswith(CHANGES)):
             changed(o, ev, (None, *aevs, *kevs.values()))
         return r
@@ -3157,6 +3195,22 @@ PROPERTY = (property, functools.cached_property, types.DynamicClassAttribute)
 LRU = type(functools.lru_cache(lambda: 0))
 
 
+def reordered(s, ev, F, why=()):
+    """All that is in a list has been moved about: notes it with each element, as for sorting."""
+    why = tuple([e for e in why if e is not None]) or None
+    if len(s.evs) <= 2000:
+        s.evs = [
+            [ev[N], "sorted", (e,), e, e[V], F.ctl, i, tick(), None, why] if e is not None else None for i, e in enumerate(s.evs)
+        ]
+
+
+def shuffled(ev, a, F):
+    if a and type(a[0]) is list:
+        s = shadow_list(a[0])
+        sync(s, a[0])
+        reordered(s, ev, F)
+
+
 def put_dict(o, k, v, ev, ke, new, nid, ctl):
     s = SH.get(id(o))
     if s is None or s.obj is not o:
@@ -3181,6 +3235,8 @@ def delete(o, k, ev, evs):
         if len(s.evs) != len(s.vals):
             s.evs = [None] * len(s.vals)
         s.cur = ev
+        if k == 0:
+            s.moved = ev
     elif t in DICTS:
         del o[k]
         s = SH.get(id(o))
@@ -3202,9 +3258,13 @@ def getitem(ev, o, k, evs):
             if not hasattr(type(k), "__index__"):
                 return r
             k = operator.index(k)
-        ev[S] = elem(o, k + len(o) if k < 0 else k, r, evs[0])
-        if ev[S] is None and t is not tuple:
-            ev[W] = (current(o),)
+        ev[S] = e = elem(o, k + len(o) if k < 0 else k, r, evs[0])
+        if t is not tuple:
+            s = SH.get(id(o))
+            if e is None:
+                ev[W] = (current(o),)
+            elif s is not None and s.moved is not None and s.moved[T] > e[T] and k >= 0:
+                ev[W] = (s.moved,)
         return r
     if t is str:
         r = o[k]
@@ -3389,7 +3449,7 @@ def found(a, b, e):
     return None
 
 
-VIEWS = {type({}.keys()), type({}.items())}
+VIEWS = {type({}.keys()), type({}.items()), type(OrderedDict().keys()), type(OrderedDict().items())}
 SETS = VIEWS | {set, frozenset}
 
 
