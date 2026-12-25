@@ -1,6 +1,8 @@
 """Compares every .py file under a folder: native run against recorded run.
 
     python tests/corpus/compare.py FOLDER [substring of the path] [-j N]
+
+EVERY=5 in the environment takes every fifth program.
 """
 
 import concurrent.futures as cf
@@ -66,6 +68,7 @@ def main():
             if f.endswith(".py") and only in p and not any(s in p for s in SKIP):
                 paths.append(p)
     paths.sort()
+    paths = paths[int(os.environ.get("FROM", "0")) :: int(os.environ.get("EVERY", "1"))]
     tally, rows = {}, []
     with cf.ThreadPoolExecutor(jobs) as ex:
         for path, verdict, ta, tc, d in ex.map(lambda p: check(p, root), paths):
