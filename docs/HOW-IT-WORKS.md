@@ -1,0 +1,68 @@
+# How it works
+
+## Every value leaves an event
+
+`howcome shop.py` parses the program, rewrites it, and runs the result. The program's own operations stay in place and in order. Each one now goes through a small object that performs it, notes what it was made from, and hands the value back.
+
+```python
+total += price * qty
+```
+
+becomes, roughly,
+
+```python
+total = F.ax(9, total, F.bo(8, price, qty), F)
+```
+
+`F` is the recorder's side of the current function call, and 8 and 9 are the numbers of two places in the source. `F.bo` multiplies and notes an *event*: the place, the events of `price` and `qty`, the result, and the condition or loop round it happened under.
+
+The values themselves are untouched. They are ordinary ints, strings and lists, never wrapped, so `type(x)`, `x is y` and C code see what they always see. The events travel beside them: on a stack that mirrors Python's own while an expression is evaluated, and in a table of the function's variables after that.
+
+An event points at its causes and nothing points the other way. When a value is dropped, its history is freed by Python's reference counting like anything else. That is why a long loop does not fill the memory unless its result really does depend on every round.
+
+## Text is followed character by character
+
+A piece of text knows its parts: *characters 0 to 7 are characters 3 to 10 of that other text, the rest is this number written out*. Slicing, splitting, stripping, joining, replacing, f-strings, `%` and `str.format`, regular expressions, `csv` and `json` all pass this on. So a click on one character of the output can go through all of that and come out at one character of a file.
+
+A file is read a second time when it is opened, to have its text at hand, and each `read` or `readline` is matched to its position in it.
+
+## Lists change, so they get shadows
+
+A list can be changed from anywhere, including C code that the recorder cannot see. Next to each list, dict, set and object there is a *shadow*: for every element, the element itself and its event. Before an element's event is used, the shadow checks that the element is still the very same object. If `random.shuffle` moved things around, the shadow notices, and matches elements up again by identity. If it cannot tell, the answer falls back to "somewhere from this list" rather than to a wrong place.
+
+## Functions it cannot see into
+
+About 250 builtins, methods and library functions have a *model* that says which operand the result came from: `max` returns one of its arguments, `sorted` returns all of them in another order. For everything else, such as `math.hypot` or a compiled extension, the result is taken to depend on all that went in. When such a function returns one of the objects it was given, or a string that is part of a string it was given, that is recognised too.
+
+Files beside the program are recorded, and installed packages are not.
+
+## Conditions, and things that did not happen
+
+Every event knows the test, loop round or call it happened under. That is the pink "only because" in an answer.
+
+Some values are what they are because something did *not* happen:
+
+```python
+found = False
+for name in names:
+    if name == wanted:
+        found = True
+print(found)
+```
+
+A plain trace of `False` leads to line 1 and says nothing. So whenever a branch is not taken, every variable that it would have assigned gets a note: *kept, because this test was false*. The trail for `False` goes through the comparisons. `break`, `continue` and the end of a loop leave the same kind of note.
+
+## Which way the trail goes
+
+The full set of causes of a value is a graph, often a large one. The page lights up all of it, and the numbered trail is one walk through it. At a copy there is only one way to go. At a computation the walk picks one operand:
+
+* a value over a literal,
+* what was added over the total so far, unless nothing was added,
+* the divisor in a division by zero, the key in a `KeyError`,
+* for a count, the thing that was counted.
+
+When it arrives at a literal, it goes on through whatever chose that literal: the condition, the index, the exception that was caught. These are guesses about what you want to know. Every other value in a step can be clicked, and the trail goes that way instead.
+
+## Memory
+
+An event takes about 250 bytes. When recording reaches its limit (`--memory`, 2000 MB unless you say otherwise), it first lets go of the weaker causes of everything so far, such as the values that `max` passed over. That usually frees most of the memory. Only if it does not, recording stops, and the program runs on.

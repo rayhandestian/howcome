@@ -60,7 +60,7 @@ function mount(root, data, options = {}) {
     outTabs.textContent = "";
     if (T.outs.length > 1)
       T.outs.forEach((o, i) =>
-        outTabs.append(h("button", { role: "tab", "aria-selected": String(i === S.out), onclick: () => ((S.out = i), drawOut(), paint()) }, outName(o.name))),
+        outTabs.append(h("button", { role: "tab", class: o.name === "error" ? "bad" : null, "aria-selected": String(i === S.out), onclick: () => ((S.out = i), drawOut(), paint()) }, outName(o.name))),
       );
     const o = T.outs[S.out];
     paper.textContent = "";
@@ -543,7 +543,8 @@ function mount(root, data, options = {}) {
       li.append(h("code", { class: "vals" }, `${name} = `, chip(e, "on", () => {}, T.show(e, 70))));
     } else if (k === "exc") {
       const w = v.any ? v.el : h("code", { class: "vals" }, T.source(nd));
-      w.append(h("i", {}, " raised "), h("mark", { class: "why" }, T.show(step.root, 200)));
+      // Right after "ran because X was caught", X need not be said again.
+      if (!S.steps[i - 1]?.because) w.append(h("i", {}, " raised "), h("mark", { class: "why" }, T.show(step.root, 200)));
       li.append(w);
     } else if (nd.kind === "sub" || nd.kind === "attr") {
       const e = step.path[0].e;

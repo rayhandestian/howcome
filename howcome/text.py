@@ -65,15 +65,17 @@ def repr_of(v, ev, F, nid, depth=0):
             s = SH.get(id(v))
             known = s.evs if s is not None and s.obj is v else {}
             items = [(x, known.get(rt.hk(x))) for x in v]
-        out, parts, n = [left], [], len(left)
-        parts.append((0, n, ev, -1))
+        # Brackets and commas come from the container, and say how much is in it.
+        es = [e for it in items for e in it[1::2]] if len(items) <= 2000 else ()
+        cur = rt.current(v)
+        shape = [nid, "shape", (ev,), ev, None, F.ctl, None, tick(), None, (*es, cur)]
+        out, parts, n = [left], [(0, len(left), shape, -1)], len(left)
         for i, it in enumerate(items):
-            if i:
-                out.append(", ")
-                n += 2
             for j in range(0, len(it), 2):
-                if j:
-                    out.append(": ")
+                mark = ": " if j else ", " if i else ""
+                if mark:
+                    out.append(mark)
+                    parts.append((n, n + 2, shape, -1))
                     n += 2
                 if it[j] is v:
                     return repr(v), [(0, len(repr(v)), ev, -1)]
@@ -82,7 +84,7 @@ def repr_of(v, ev, F, nid, depth=0):
                 parts += shift(ps, n)
                 n += len(r)
         out.append(right)
-        parts.append((n, n + len(right), ev, -1))
+        parts.append((n, n + len(right), shape, -1))
         return "".join(out), parts
     e = [nid, "str", (ev,), None, None, F.ctl, None, tick(), None, None]
     r = invoke(e, repr, (v,), NOKW, (ev,), NOKW, v, ev)
@@ -106,9 +108,6 @@ def text_of(v, ev, F, nid):
         e[X] = [(0, len(r), ev, -1)]
     elif t in (list, tuple, set, frozenset, dict):
         r, e[X] = repr_of(v, ev, F, nid)
-        cur = rt.current(v)
-        if cur is not None:
-            e[rt.W] = (cur,)
     else:
         r = invoke(e, str, (v,), NOKW, (ev,), NOKW, v, ev)
         if e[S] is None:

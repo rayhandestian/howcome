@@ -178,6 +178,7 @@ CASES = {
     "namedtuple": (L + "from collections import namedtuple\nP = namedtuple('P', 'n s')\nprint(P(1, s=ls[1]).s)", "a\n«b»", "b"),
     "NamedTuple unpack": (L + "from typing import NamedTuple\nclass P(NamedTuple):\n    n: int\n    s: str\na, b = P(1, ls[1])\nprint(b)", "a\n«b»", "b"),
     "enum": (L + "from enum import Enum\nclass E(Enum):\n    A = 1\nd = {E.A: ls[1]}\nprint(d[E.A])", "a\n«b»", "b"),
+    "enum value": ("from enum import Enum\nt = open('data.txt').read()\nclass E(Enum):\n    A = t\nprint(E.A.value)", "«abc»", "abc"),
     "decorator": (L + "import functools\ndef d(f):\n    @functools.wraps(f)\n    def g(*a, **k):\n        return f(*a, **k)\n    return g\n@d\ndef f(x):\n    return x\nprint(f(ls[1]))", "a\n«b»", "b"),
     "lru_cache": (L + "import functools\n@functools.lru_cache\ndef f(x):\n    return int(x) + 0\nf(ls[1])\nprint(f(ls[1]))", "1\n«2»", "2"),
     "reduce": (L + "from functools import reduce\nprint(reduce(lambda a, b: b, ls))", "a\n«b»", "b"),

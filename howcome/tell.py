@@ -6,7 +6,7 @@ tests/test_agree.py checks that the two agree.
 
 import re
 
-COPIES = {"set", "param", "ret", "iter", "put", "sorted", "kept", "field", "yield", "caught", "default", "await"}
+COPIES = {"shape", "set", "param", "ret", "iter", "put", "sorted", "kept", "field", "yield", "caught", "default", "await"}
 INLINE = {"op", "bool", "format", "fstring", "ifexp", "tuple", "list", "set", "dict", "str"}
 WHOLE = {"aug", "set", "ret", "iter", "test"}
 ALIGNED = {
@@ -253,7 +253,9 @@ class Tale:
                 cur = (by, 0, INF, False)
                 continue
             if n:
-                carried = k in ("aug", "op") and self.parts(e) is not None and self.same_loop(e, n[0])
+                carried = self.parts(e) is not None and (
+                    k == "aug" and n[0] == self.p[e][0] or k == "op" and self.same_loop(e, n[0])
+                )
                 out.append((e, a, b, False, because, carried))
                 cur = (*n, False)
                 continue
@@ -516,7 +518,9 @@ class Tale:
             if self.k[s["root"]] == "iter" or self.k[e0] == "iter":
                 res.append(f"{pad}{self.node(e0).label or nd.label} = {paint(self.show(e0), '33')}")
             elif self.k[e0] == "exc":
-                res.append(f"{pad}{self.filled(e0, paint) or self.source(nd)} raised {paint(self.show(e0, 200), '35')}")
+                what = self.filled(e0, paint) or self.source(nd)
+                again = i > 1 and steps[i - 2]["because"]  # it was just said what was caught
+                res.append(f"{pad}{what}" + ("" if again else f" raised {paint(self.show(e0, 200), '35')}"))
             else:
                 filled = self.filled(s["root"], paint)
                 gave = nd.kind in ("sub", "attr") or nd.id != nd.stmt and self.k[s["root"]] == "call"

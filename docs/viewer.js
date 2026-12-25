@@ -217,7 +217,8 @@ class Trace {
       push(this.c[q], 0, Infinity);
       all(this.w[q]);
       const x = this.x[q];
-      if (this.k[q] !== "input" && !Array.isArray(x)) all(this.p[q]);
+      // Finding a cell in a file does depend on the rest of the file, but to say so would mark all of it.
+      if (!["input", "parsed", "row"].includes(this.k[q]) && !Array.isArray(x)) all(this.p[q]);
       if (x && x.el) all(x.el);
     };
     for (const [q] of later) rest(q);
@@ -369,7 +370,7 @@ class Trace {
           guard = this.c[cur.e];
           left = true;
         }
-      } else if (k !== "const" && k !== "iter") {
+      } else if (k !== "const" && k !== "iter" && !(left && COPIES.has(k))) {
         guard = this.isCondition(this.c[cur.e]) ? this.c[cur.e] : -1;
         left = false;
       }
@@ -582,7 +583,7 @@ class Trace {
     const out = [];
     let c = this.c[e];
     while (c >= 0 && out.length < max) {
-      if (out.length && this.n[out[out.length - 1]] === this.n[c] && this.k[c] !== "call") {
+      if (out.length && this.n[out[out.length - 1]] === this.n[c] && this.k[c] !== "called") {
         c = this.c[c];
         continue;
       }
@@ -690,12 +691,16 @@ class Trace {
     return out;
   }
 
-  // Events whose statement starts on a line, in the order they happened.
+  // Each time a line ran, as the event of its statement, in the order they happened.
   onLine(file, line) {
     const out = [];
     for (let i = 0; i < this.size; i++) {
       const nd = this.node(i);
-      if (nd.file === file && nd.l0 && this.nodes[nd.stmt].l0 === line && STATEMENTS.has(this.k[i]) && nodeKind(nd.kind) === this.k[i]) out.push(i);
+      if (nd.file !== file || !nd.l0) continue;
+      const st = this.nodes[nd.stmt];
+      if (st.l0 !== line) continue;
+      const whole = nd.id === st.id ? nodeKind(nd.kind) === this.k[i] : st.kind === "expr" && st.ch[0] === nd.id && (this.k[i] === "call" || this.k[i] === "print");
+      if (whole) out.push(i);
     }
     return out;
   }
@@ -706,7 +711,6 @@ const ALIGNED = {
   tuple: "tuple", list: "list", set_: "set", dict: "dict", ifexp: "ifexp", raise: "raise", assert: "assert", exc: "call",
 };
 const INLINE = new Set(["op", "bool", "format", "fstring", "ifexp", "tuple", "list", "set", "dict", "str"]);
-const STATEMENTS = new Set(["set", "aug", "ret", "test", "iter", "print", "call"]);
 
 function nodeKind(k) {
   return { set: "set", aug: "aug", return: "ret", if: "test", while: "test", for: "iter", call: "call" }[k] ?? k;
@@ -817,7 +821,7 @@ function mount(root, data, options = {}) {
     outTabs.textContent = "";
     if (T.outs.length > 1)
       T.outs.forEach((o, i) =>
-        outTabs.append(h("button", { role: "tab", "aria-selected": String(i === S.out), onclick: () => ((S.out = i), drawOut(), paint()) }, outName(o.name))),
+        outTabs.append(h("button", { role: "tab", class: o.name === "error" ? "bad" : null, "aria-selected": String(i === S.out), onclick: () => ((S.out = i), drawOut(), paint()) }, outName(o.name))),
       );
     const o = T.outs[S.out];
     paper.textContent = "";
@@ -1183,7 +1187,7 @@ function mount(root, data, options = {}) {
     const out = [];
     for (const c of list) {
       const k = T.k[c];
-      if (k === "call") break;
+      if (k === "called") break;
       if (k === "iter") {
         if (T.node(c).l0 === T.node(step.root).l0) continue;
         if (T.round(c) !== null && !out.some((o) => o.round)) out.push({ round: T.round(c), line: T.node(c).l0 });
@@ -1283,7 +1287,7 @@ function mount(root, data, options = {}) {
     }
     if (step.kind === "param") {
       const call = T.c[step.path[0].e];
-      li.append(num, h("p", { class: "at" }, `${where(nd)} was given it as `, h("code", {}, nd.label), call >= 0 && T.k[call] === "call" && T.node(call).l0 ? `, by the call on line ${T.node(call).l0}` : ""));
+      li.append(num, h("p", { class: "at" }, `${where(nd)} was given it as `, h("code", {}, nd.label), call >= 0 && T.k[call] === "called" && T.node(call).l0 ? `, by the call on line ${T.node(call).l0}` : ""));
       li.append(h("code", { class: "vals" }, `${nd.label} = `, chip(step.path[0].e, "on", () => {}, T.show(step.path[0].e))));
       const { conds } = under(step, i);
       li.append(...conds);
@@ -1300,7 +1304,8 @@ function mount(root, data, options = {}) {
       li.append(h("code", { class: "vals" }, `${name} = `, chip(e, "on", () => {}, T.show(e, 70))));
     } else if (k === "exc") {
       const w = v.any ? v.el : h("code", { class: "vals" }, T.source(nd));
-      w.append(h("i", {}, " raised "), h("mark", { class: "why" }, T.show(step.root, 200)));
+      // Right after "ran because X was caught", X need not be said again.
+      if (!S.steps[i - 1]?.because) w.append(h("i", {}, " raised "), h("mark", { class: "why" }, T.show(step.root, 200)));
       li.append(w);
     } else if (nd.kind === "sub" || nd.kind === "attr") {
       const e = step.path[0].e;
@@ -1387,7 +1392,7 @@ function mount(root, data, options = {}) {
         h("p", {}, "You get the steps that made it, back to where it began. Every value in a step can be asked about too."),
         tips.length ? h("div", { class: "tips" }, h("p", {}, "Try"), tips.map((t) => h("button", { class: "chip", onclick: () => explain(t.out, t.a, true) }, T.outs[t.out].text.slice(t.a, t.b)))) : null,
         h("p", { class: "also" }, "It works from the other side as well: click a line of the program to see what it did, or a word in a file to see where it ended up."),
-        data.whole === false ? h("p", { class: "also" }, "This run was too long to keep in full. What is nearest to the output was kept.") : null,
+        data.lost ? h("p", { class: "also" }, "This run was too long to keep in full. Some trails will stop early.") : data.thin ? h("p", { class: "also" }, "This was a long run. Its main causes were kept, and some of the weaker ones were not.") : null,
       ),
     );
   }

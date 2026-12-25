@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "howcome"
+version = "1.0.0"
+description = "Click anything your Python program printed and see where it came from"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Claude" }]
+keywords = ["debugging", "provenance", "tracing", "dataflow", "program slicing", "whyline"]
+classifiers = [
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Education",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Debuggers",
+]
+
+[project.scripts]
+howcome = "howcome.cli:main"
+
+[project.urls]
+Homepage = "https://rayhandestian.github.io/howcome/"
+Source = "https://github.com/rayhandestian/howcome"
+
+[tool.setuptools]
+packages = ["howcome"]
+
+[tool.setuptools.package-data]
+howcome = ["viewer/*.js", "viewer/*.css", "viewer/fonts/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

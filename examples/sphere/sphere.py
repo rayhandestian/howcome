@@ -27,5 +27,5 @@ for row in range(RADIUS, -RADIUS - 1, -1):
         if normal is None:
             line += " "
         else:
-            line += SHADES[int(brightness(normal) * (len(SHADES) - 1))]
+            line += SHADES[round(brightness(normal) * (len(SHADES) - 1))]
     print(line.rstrip())

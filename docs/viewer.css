@@ -83,6 +83,7 @@
 .hc .tabs { display: flex; gap: 12px; overflow-x: auto; scrollbar-width: none; min-width: 0; }
 .hc .tabs button, .hc .tabs .only { color: var(--soft); white-space: nowrap; font-size: 13px; padding-bottom: 2px; }
 .hc .tabs button[aria-selected="true"] { color: var(--ink); box-shadow: inset 0 -2px 0 var(--ink); }
+.hc .tabs .bad { box-shadow: inset 0 -2px 0 var(--pink); }
 .hc .plain { color: var(--soft); margin-left: auto; text-decoration: underline; text-underline-offset: 3px; }
 .hc .plain:hover { color: var(--ink); }
 .hc .more { display: block; margin: 12px 0; padding: 4px 10px; color: var(--pen); text-decoration: underline; text-underline-offset: 3px; }

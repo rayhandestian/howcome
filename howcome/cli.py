@@ -53,6 +53,14 @@ class Nowhere:
 
 
 def main(argv=None):
+    try:
+        return ask(argv)
+    except BrokenPipeError:  # such as `howcome --why x y.py | head`
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
+
+
+def ask(argv):
     o = parser().parse_args(argv)
     from . import runtime
     from .report import page

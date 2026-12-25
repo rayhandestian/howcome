@@ -31,6 +31,7 @@ import sys
 import types
 import weakref
 from collections import Counter, OrderedDict, defaultdict, deque
+from enum import Enum
 
 from .nodes import FUNCS, LOST, NODES, lost_fetcher
 
@@ -261,7 +262,7 @@ def snapper(t):
             return lambda v, depth: Snap((name, -1, list(zip(t._fields, map(glance, v))) if depth else ()))
     small = Snap((name, -1, ()))
     get = object.__getattribute__
-    for c in getattr(t, "__mro__", ()):
+    for c in getattr(t, "__mro__", None) or ():
         if "__dict__" in c.__dict__ and type(c.__dict__["__dict__"]) is property:
             return lambda v, depth: small  # reading it would run the program's code
 
@@ -499,7 +500,7 @@ def attr_event(obj, name, v):
                 return t[1]
     t = obj if isinstance(obj, type) else type(obj)
     if t.__module__ != "builtins":
-        for c in t.__mro__:
+        for c in t.__mro__ or ():
             a = ATTR.get(id(c))
             if a is not None:
                 t = a[1].get(name)
@@ -1227,6 +1228,12 @@ class Frame:
         if name in props:
             ev = [nid, "attr", evs, None, None, self.ctl, None, tick(), None, None]
             r = invoke(ev, getattr, (o, name), NOKW, (), NOKW, o, evs[0])
+            if ev[S] is None and is_a(o, Enum) and name == "value":
+                # The value is what the class body gave the member.
+                a = attrs_of(t)
+                member = a and a.get(getattr(o, "_name_", None))
+                if member:
+                    ev[S] = member[1]
             ev[V] = snap(r)
             self.s.append(ev)
             return r
@@ -1988,10 +1995,11 @@ class Frame:
         return v
 
     def hm(self, o, name):
-        """Looks a method up before its arguments are evaluated, so that a missing one is reported in order."""
+        """Looks a method up before its arguments are evaluated, as Python does."""
         if type(o) in PLAIN:
             getattr(o, name)
-        return o
+            return o
+        return Bound(o, getattr(o, name))
 
     def c(self, nid, func, /, *a, **k):
         nd = NODES[nid]
@@ -2027,7 +2035,10 @@ class Frame:
                 kevs = NOKW
         else:
             aevs, kevs = spread(ev, evs, n, names)
-        r = call_method(self, ev, o, name, a, k, aevs, kevs, evs[0])
+        fn = None
+        if type(o) is Bound:
+            o, fn = o.obj, o.fn
+        r = call_method(self, ev, o, name, a, k, aevs, kevs, evs[0], fn)
         if ev[V] is None:
             ev[V] = snap(r)
         self.s.append(ev)
@@ -2282,7 +2293,7 @@ PROPS = {}  # type -> names of its attributes that run code when read
 def properties(t):
     out = set()
     if isinstance(t, type) and t.__module__ != "builtins":
-        for c in t.__mro__:
+        for c in t.__mro__ or ():
             for n, v in c.__dict__.items():
                 if isinstance(v, PROPERTY):
                     out.add(n)
@@ -2349,16 +2360,24 @@ def opaque(F, ev, func, a, k, aevs, kevs, self_=None, sev=None):
     return r
 
 
-def call_method(F, ev, o, name, a, k, aevs, kevs, oe):
+class Bound:
+    """An object, and the method of it that is about to be called."""
+
+    __slots__ = ("obj", "fn")
+
+    def __init__(self, obj, fn):
+        self.obj = obj
+        self.fn = fn
+
+
+def call_method(F, ev, o, name, a, k, aevs, kevs, oe, fn=None):
     t = type(o)
     m = method_model(t, name)
     if m is not None:
         return m(F, ev, o, a, k, aevs, kevs, oe)
     if t is MODULE:
-        return call(F, ev, getattr(o, name), a, k, aevs, kevs)
-    if type(o) is not type(o):
-        t = type(o)
-    f = getattr(o, name)
+        return call(F, ev, fn or getattr(o, name), a, k, aevs, kevs)
+    f = getattr(o, name) if fn is None else fn
     ft = type(f)
     if ft is METHOD:
         r = invoke(ev, f, a, k, aevs, kevs, f.__self__, oe)
@@ -2385,7 +2404,7 @@ def method_model(t, name):
         if t in TM:
             d = TM[t]
         else:
-            for base in t.__mro__ if isinstance(t, type) else ():
+            for base in (t.__mro__ or ()) if isinstance(t, type) else ():
                 if base in TM:
                     for n, m in TM[base].items():
                         if getattr(t, n, None) is getattr(base, n, None):
@@ -2397,7 +2416,7 @@ def method_model(t, name):
 MODELS = {}  # function or class -> model; models.py fills it
 import functools  # noqa: E402
 
-PROPERTY = (property, functools.cached_property)
+PROPERTY = (property, functools.cached_property, types.DynamicClassAttribute)
 LRU = type(functools.lru_cache(lambda: 0))
 
 

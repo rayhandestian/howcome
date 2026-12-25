@@ -1,0 +1,31 @@
+# The trace format
+
+`howcome --json trace.json shop.py` writes what was recorded as one JSON object. The report page holds the same object, compressed.
+
+| key | |
+|---|---|
+| `howcome` | version of this format, 1 |
+| `title`, `code` | name of the program, its exit code |
+| `count` | how many events were made; only those that some output can be traced back to are in the file |
+| `lost`, `thin` | whether recording stopped for lack of memory; whether weaker causes were left out |
+| `files` | the recorded source files: `name`, `text`, and where Python can tell (3.12 and later) `cold`, the lines that never ran, and `guards`, what decides whether a range of lines runs |
+| `sources` | the texts that were read: files, standard input, command line arguments |
+| `outs` | what was written: `stdout`, `stderr`, `error` for a traceback, and files by name. `chunks` is a list of `[text, event]`, event being -1 where the origin is not known |
+| `nodes` | places in the source: `[file, kind, line, column, end line, end column, label, operands, statement, operator]`; operands and statement are indexes of other nodes |
+| `texts` | a pool of strings that the values refer to |
+| `kinds` | names of the kinds of events |
+| `events` | the events, as columns of equal length |
+
+The columns of `events`, by letter. An event is referred to by its index, -1 meaning none, and is always listed after its causes.
+
+| column | |
+|---|---|
+| `n` | node: where in the source it happened |
+| `k` | kind, an index into `kinds` |
+| `p` | the events of the operands, in the order of the node's operands |
+| `s` | the event that this value was copied from unchanged, or -1 |
+| `v`, `t` | the value, an index into `texts`; `t` is 1 if it is a string, and 0 if the text is the value written out |
+| `c` | the event it happened under: a test, a loop round, a call |
+| `x` | for text, its parts `[start, end, event, offset]`, with offset -1 where a value was written out as a whole. For something read, `{"in": [source, start, end]}`. For a loop round, `{"i": number}`. For `sum` and the like, `{"el": events}` |
+| `e` | for tuples, the events of the elements |
+| `w` | events that mattered in a weaker sense |

@@ -1,7 +1,7 @@
 // Reads a recorded trace (see docs/FORMAT.md) and answers questions about it.
 // No drawing happens here, so this file also runs under Node for the tests.
 
-const COPIES = new Set(["set", "param", "ret", "iter", "put", "sorted", "kept", "field", "yield", "caught", "default", "await"]);
+const COPIES = new Set(["shape", "set", "param", "ret", "iter", "put", "sorted", "kept", "field", "yield", "caught", "default", "await"]);
 const NOT_CODE = new Set(["def", "import", "lost", "const"]);
 
 class Trace {
@@ -216,7 +216,8 @@ class Trace {
       push(this.c[q], 0, Infinity);
       all(this.w[q]);
       const x = this.x[q];
-      if (this.k[q] !== "input" && !Array.isArray(x)) all(this.p[q]);
+      // Finding a cell in a file does depend on the rest of the file, but to say so would mark all of it.
+      if (!["input", "parsed", "row"].includes(this.k[q]) && !Array.isArray(x)) all(this.p[q]);
       if (x && x.el) all(x.el);
     };
     for (const [q] of later) rest(q);
@@ -382,7 +383,7 @@ class Trace {
       }
       if (nxt) {
         // Text that was already there when something was added after it.
-        const carried = (k === "aug" || k === "op") && this.parts(cur.e) && this.sameLoop(cur.e, nxt.e);
+        const carried = this.parts(cur.e) && ((k === "aug" && nxt.e === this.p[cur.e][0]) || (k === "op" && this.sameLoop(cur.e, nxt.e)));
         out.push({ ...cur, made: false, carried });
         cur = { ...nxt };
         continue;
@@ -689,12 +690,16 @@ class Trace {
     return out;
   }
 
-  // Events whose statement starts on a line, in the order they happened.
+  // Each time a line ran, as the event of its statement, in the order they happened.
   onLine(file, line) {
     const out = [];
     for (let i = 0; i < this.size; i++) {
       const nd = this.node(i);
-      if (nd.file === file && nd.l0 && this.nodes[nd.stmt].l0 === line && STATEMENTS.has(this.k[i]) && nodeKind(nd.kind) === this.k[i]) out.push(i);
+      if (nd.file !== file || !nd.l0) continue;
+      const st = this.nodes[nd.stmt];
+      if (st.l0 !== line) continue;
+      const whole = nd.id === st.id ? nodeKind(nd.kind) === this.k[i] : st.kind === "expr" && st.ch[0] === nd.id && (this.k[i] === "call" || this.k[i] === "print");
+      if (whole) out.push(i);
     }
     return out;
   }
@@ -705,7 +710,6 @@ const ALIGNED = {
   tuple: "tuple", list: "list", set_: "set", dict: "dict", ifexp: "ifexp", raise: "raise", assert: "assert", exc: "call",
 };
 const INLINE = new Set(["op", "bool", "format", "fstring", "ifexp", "tuple", "list", "set", "dict", "str"]);
-const STATEMENTS = new Set(["set", "aug", "ret", "test", "iter", "print", "call"]);
 
 function nodeKind(k) {
   return { set: "set", aug: "aug", return: "ret", if: "test", while: "test", for: "iter", call: "call" }[k] ?? k;

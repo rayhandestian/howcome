@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import contextlib
+import difflib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", ".."))
@@ -30,7 +31,8 @@ def native(source, path, timeout=10):
     boot = (
         "import sys,random,os;random.seed(1);p=sys.argv[1];s=open(sys.argv[2],encoding='utf-8').read();"
         "sys.argv=[p];sys.path[0]=os.path.dirname(p);"
-        "g={'__name__':'__main__','__file__':p};exec(compile(s,p,'exec',dont_inherit=True),g)"
+        "import types;m=types.ModuleType('__main__');m.__file__=p;sys.modules['__main__']=m;"
+        "exec(compile(s,p,'exec',dont_inherit=True),m.__dict__)"
     )
     with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8") as f:
         f.write(source)
@@ -207,6 +209,10 @@ def test(path, tries=12, verbose=False, seed=0):
     from howcome.runtime import K, N
 
     source = open(path, encoding="utf-8").read()
+    try:
+        ast.parse(source)
+    except SyntaxError:
+        return {"path": path, "skip": "needs a newer Python"}
     random.seed(seed)
     lits = literals(source)
     random.shuffle(lits)
@@ -232,7 +238,7 @@ def test(path, tries=12, verbose=False, seed=0):
             memo[i, strong] = (c, l)
         return memo[i, strong]
 
-    hit = miss = strong_hit = tested = 0
+    hit = miss = strong_hit = tested = outside = 0
     misses = []
     for n, new in lits:
         if tested >= tries:
@@ -243,12 +249,22 @@ def test(path, tries=12, verbose=False, seed=0):
         a, b = [w[0] for w in words], WORD.findall(m[0])
         if len(a) == len(b):
             changed = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        elif len(a) > 6000 or len(b) > 6000:
+            continue
         else:
-            changed = [next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None)]
+            # Words were added or lost. Added ones are no part of the output that was asked about, so
+            # only the first word that was replaced or lost is counted.
+            ops = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+            op = next(o for o in ops if o[0] != "equal")
+            changed = [op[1]] if op[0] != "insert" else []
         changed = [i for i in changed if i is not None]
         if not changed:
             continue
         tested += 1
+        # Words that library code printed by itself, such as the reports of doctest, are counted apart.
+        inside = [i for i in changed if words[i][2] and any(e[K] != "written" for e, _, _ in words[i][2])]
+        outside += len(changed) > len(inside)
+        changed = inside
         random.shuffle(changed)
         place = (n.lineno, len(source.split("\n")[n.lineno - 1].encode()[: n.start].decode()))
         for i in changed[:6]:
@@ -264,7 +280,7 @@ def test(path, tries=12, verbose=False, seed=0):
     ran = {NODES[x].pos[0] for x in range(len(NODES)) if NODES[x].pos[0]}
     sample = random.sample(range(len(words)), min(8, len(words)))
     return {
-        "path": path, "literals": tested, "hit": hit, "miss": miss, "strong_hit": strong_hit, "misses": misses[:6],
+        "path": path, "literals": tested, "hit": hit, "miss": miss, "strong_hit": strong_hit, "outside": outside, "misses": misses[:6],
         "events": r.events, "code_lines": len(ran),
         "all_lines": [len(lines_and_consts(i, False)[1]) for i in sample],
         "main_lines": [len(lines_and_consts(i, True)[1]) for i in sample],
@@ -297,7 +313,7 @@ def main():
             if f.endswith(".py") and "web_programming" not in p and (len(sys.argv) < 4 or sys.argv[3] in p):
                 paths.append(p)
     paths.sort()
-    tot = {"programs": 0, "literals": 0, "hit": 0, "miss": 0, "strong_hit": 0}
+    tot = {"programs": 0, "literals": 0, "hit": 0, "miss": 0, "strong_hit": 0, "outside": 0}
     skips = {}
     with cf.ThreadPoolExecutor(int(os.environ.get("JOBS", "2"))) as ex, open(os.environ.get("OUT", "/tmp/truth.jsonl"), "w") as log:
         for r in ex.map(child, paths):
@@ -309,7 +325,7 @@ def main():
                     print("--", r, flush=True)
                 continue
             tot["programs"] += 1
-            for k in ("literals", "hit", "miss", "strong_hit"):
+            for k in ("literals", "hit", "miss", "strong_hit", "outside"):
                 tot[k] += r[k]
             for m in r["misses"]:
                 print("MISS", m, flush=True)
