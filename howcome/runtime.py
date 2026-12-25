@@ -259,7 +259,10 @@ def snap_set(v, depth):
 
 
 def snap_repr(v, depth):
-    return Snap(("=", 0, repr(v)))
+    try:
+        return Snap(("=", 0, repr(v)))
+    except ValueError:  # it has a number in it that is too long to be written out
+        return Snap((type(v).__name__, -1, ()))
 
 
 def snap_class(v, depth):
@@ -332,7 +335,7 @@ SNAPS = {
 
 def describe_exception(e):
     if type(type(e).__str__) is FUNCTION:  # the program's own; calling it is not ours to do
-        text = ", ".join([str(a) for a in e.args if type(a) in ATOM])
+        text = ", ".join([digits(a) for a in e.args if type(a) in ATOM])
     else:
         try:
             text = str(e)
@@ -762,6 +765,14 @@ def woven(r, args, aevs, at=0):
     return None
 
 
+def digits(n):
+    """A number as text, or nothing if it is longer than Python writes out."""
+    try:
+        return str(n)
+    except ValueError:
+        return ""
+
+
 def text_made_of(r, args, aevs):
     """The other way round: finds text arguments, and numbers written out, inside a result."""
     known = []
@@ -772,7 +783,7 @@ def text_made_of(r, args, aevs):
             if len(a) > 1 or r.count(a) == 1:
                 known.append((a, e, 0))
         elif type(a) in NUM and type(a) is not bool:
-            t = str(a)
+            t = digits(a)
             if len(t) > 1 or r.count(t) == 1:
                 known.append((t, e, -1))
     parts = []
@@ -2247,6 +2258,10 @@ class Frame:
             return It(pairs(v, evs[0], self, nid), type(v))
         return v
 
+    def wa(self, nid, v):
+        self.s.append(NODES[nid].kids(self)[0])
+        return v
+
     def aw(self, nid, v):
         e = self.s.pop()
         lr = ST.lr
@@ -2518,6 +2533,8 @@ def match(fn, params, c):
 def call(F, ev, func, a, k, aevs, kevs):
     t = type(func)
     if t is FUNCTION or t is BUILTIN or t is type or t is METHOD:
+        if t is type and len(a) == 3 and issubclass(func, type):
+            return invoke(ev, at_home(func), a, k, aevs, kevs, None, None, True)
         m = MODELS.get(func) if t is not METHOD else None
         if m is not None:
             return m(F, ev, func, a, k, aevs, kevs)
@@ -2550,6 +2567,14 @@ def call(F, ev, func, a, k, aevs, kevs):
     return opaque(F, ev, func, a, k, aevs, kevs, func)
 
 
+def at_home(func):
+    """func, to be called from the module of the program that calls it now: a new class asks for its name."""
+    f = next(user_frames(getframe()), None)
+    carry = types.FunctionType(CARRY, f.f_globals if f is not None else globals())
+    return lambda *a, **k: carry(func, a, k)
+
+
+CARRY = (lambda func, a, k: func(*a, **k)).__code__
 STARTED = frozenset((types.GeneratorType, types.CoroutineType, types.AsyncGeneratorType))
 
 

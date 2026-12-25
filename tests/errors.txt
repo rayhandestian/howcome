@@ -228,3 +228,158 @@ class T(int):
     def __index__(self): return True
 print(range(3)[T(1)], "abc"[T(1)])
 raise UserWarning("not a warning")
+---
+from collections import Counter
+c = Counter(a=2, b=None)
+print(c, repr(c), [c])
+import itertools
+try: itertools.batched(None, 0)
+except Exception as e: print(type(e), e)
+print([x for x in 5])
+---
+class B:
+    def __iter__(self): raise ValueError("no")
+print({x: x for x in B()})
+---
+class B:
+    def __iter__(self): return self
+    def __next__(self): raise ValueError("no")
+print(sum(x for x in B()))
+---
+class B:
+    def __iter__(self): raise ValueError("no")
+print([x for x in B() if x])
+---
+class B:
+    def __iter__(self): raise ValueError("no")
+print(sum(x for x in B() if x))
+---
+print(sum(x for x in 5))
+---
+import asyncio
+async def f():
+    await 5
+asyncio.run(f())
+---
+import asyncio
+async def f():
+    x = [1]
+    y = await x
+asyncio.run(f())
+---
+import asyncio
+class A:
+    def __await__(self): return 5
+async def f():
+    await A()
+asyncio.run(f())
+---
+import re
+re.split("a", "bab", 1, maxsplit=1)
+---
+import re
+re.sub("a", "b", "c", 1, count=1)
+---
+import re
+re.match("a", "b", 0, flags=2)
+---
+import re
+re.findall("a")
+---
+from fractions import Fraction
+f = Fraction(10**5000, 3)
+r = range(10**5000)
+print(f > 1, len(r[:3]), [f] == [f])
+print(f)
+---
+x = 10**5000
+print(f"{x}")
+---
+x = 10**5000
+y = [x, 1]
+z = {"a": x}
+print(len(y), z["a"] > 1)
+print(str(y))
+---
+class D:
+    def __init__(self, n): self.n = n
+    def __del__(self): print("del", self.n)
+a = D(1)
+del a
+print("after")
+b = [D(2)]
+b.clear()
+print("after 2")
+def f():
+    c = D(3)
+    print("in f")
+f()
+print("after 3")
+d = D(4)
+d = D(5)
+print("after 4")
+e = {"k": D(6)}
+del e["k"]
+print("after 6")
+s = [D(7), D(8)]
+s.pop()
+print("after 8")
+D(9)
+print("after 9")
+t = (D(10),)
+del t
+print("after 10")
+for i in range(2):
+    q = D(100 + i)
+print("end")
+s.clear(); del d, q
+---
+import weakref
+class A: pass
+a = A()
+r = weakref.ref(a)
+print(r() is a)
+del a
+print(r())
+a = A(); a.b = A(); r = weakref.ref(a.b)
+a.b = None
+print(r())
+w = weakref.WeakValueDictionary()
+x = A(); w["x"] = x; print(len(w)); del x; print(len(w))
+---
+A = type("A", (), {"x": 1})
+print(A, A.__module__)
+class M(type): pass
+B = M("B", (), {})
+print(B, B.__module__)
+import types
+print(types.new_class("C"))
+import dataclasses, collections, enum
+print(dataclasses.make_dataclass("D", ["x"]), collections.namedtuple("N", "a"), enum.Enum("E", "a b"))
+---
+d = {1: 2, "a": 3}
+for k in ("²", "--1", " a", 10**5000, 2.5, "1"):
+    try: d[k]
+    except KeyError as e:
+        try: print(e)
+        except ValueError as x: print(x)
+---
+import importlib, sys, warnings
+open("oldmod.py", "w").write("import warnings\nwarnings.warn('gone soon', UserWarning, stacklevel=2)\nX = type('X', (), {})\nclass M(type): pass\nY = M('Y', (), {})\n")
+sys.dont_write_bytecode = True
+import oldmod
+importlib.import_module("oldmod")
+del sys.modules["oldmod"]
+importlib.import_module("oldmod")
+print(oldmod.X, oldmod.Y)
+def lib():
+    warnings.warn("deep", stacklevel=99)
+    warnings.warn("two", stacklevel=2)
+    warnings.warn("none", UserWarning, 0)
+lib()
+---
+import reprlib
+print(reprlib.repr(10**4300)[:40])
+x = 10**5000
+print(x > 3)
+print(x)

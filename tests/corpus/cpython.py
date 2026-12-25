@@ -40,7 +40,7 @@ if mode == "recorded":
     sys.path.insert(0, {repo!r})
     import types
     from howcome import run, rewrite, runtime
-    from howcome.run import Finder, Lines, LINES, hide_recorder
+    from howcome.run import Finder, Lines, LINES, hide_from_callers, hide_recorder
     lose = os.environ.get("LOSE")  # recording runs out of memory after this many events
     runtime.EVERY = int(lose or runtime.EVERY)
     run.reset()
@@ -54,7 +54,7 @@ if mode == "recorded":
     f.mine = mine
     sys.meta_path.insert(0, f)
     hide_recorder()
-    import gc
+    hide_from_callers()
     sys.setrecursionlimit(3000)
 s = unittest.defaultTestLoader.loadTestsFromName("test." + name)
 r = unittest.TextTestRunner(verbosity=0).run(s)

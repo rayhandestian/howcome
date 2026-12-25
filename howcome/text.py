@@ -120,7 +120,12 @@ def spelled(v, ev, depth=0):
         return None
     pairs_, name = None, t.__name__
     if t is OrderedDict or t is Counter or t is defaultdict:
-        items = v.most_common() if t is Counter else list(v.items())
+        items = list(v.items())
+        if t is Counter:
+            try:
+                items = v.most_common()
+            except TypeError:  # counts that cannot be compared
+                pass
         if not v and t is not defaultdict:
             return [name + "()"]
         out = [f"defaultdict({v.default_factory!r}, {{" if t is defaultdict else name + ("([" if t is OrderedDict and OLD else "({")]

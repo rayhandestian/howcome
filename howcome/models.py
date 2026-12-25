@@ -868,10 +868,10 @@ def like(o, k):
     if t is str:
         s = k.strip()
         others = [s, s.lower(), s.upper(), s.capitalize(), s.title(), s.casefold()]
-        if s.lstrip("-").isdigit():
+        if s.removeprefix("-").isdecimal() and len(s) < 1000:
             others.append(int(s))
     elif t is int or t is float:
-        others = [str(k)]
+        others = [rt.digits(k)]
     else:
         return None
     return next((repr(x) for x in others if x != k and x in o), None)
@@ -2220,7 +2220,8 @@ TM[PATTERN] = {
 def module_re(name):
     @model(getattr(re, name))
     def m(F, ev, func, a, k, aevs, kevs):
-        if len(a) < 2:
+        names = {"sub": ("repl", "string", "count", "flags"), "split": ("string", "maxsplit", "flags")}.get(name, ("string", "flags"))
+        if len(a) < 2 or len(a) > len(names) + 1 or not k.keys().isdisjoint(("pattern", *names[: len(a) - 1])):
             return func(*a, **k)
         k = dict(k)
         flags = k.pop("flags", 0)
@@ -2457,7 +2458,8 @@ for _n in ("pairwise", "batched"):
 
         @model(getattr(itertools, _n))
         def m_groups(F, ev, func, a, k, aevs, kevs):
-            if not a:
+            size = a[1] if len(a) > 1 else k.get("n", 1)
+            if not a or type(size) is not int or size < 1:
                 return rt.opaque(F, ev, func, a, k, aevs, kevs)
             return ours(F, ev, func, tuples(ev, F, func(pairs(a[0], aevs[0], F, ev[N]), *a[1:], **k)))
 

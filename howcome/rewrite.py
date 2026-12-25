@@ -507,7 +507,7 @@ class Rewriter:
     def x_Await(self, e):
         nd = self.node(e, "await")
         v = self.operands(nd, [e.value])[0]
-        y = ast.copy_location(ast.Await(self.F("yi", self.num(nd.id, e), v, at=e)), e)
+        y = ast.copy_location(ast.Await(self.F("wa", self.num(nd.id, e), v, at=e)), e)
         return nd, self.F("aw", self.num(nd.id, e), y, at=e)
 
     def x_Call(self, e):
@@ -722,7 +722,7 @@ class Rewriter:
         outer_push = self.push(e.generators[0].iter)
         self.in_iterable -= 1
         first_ch = self.last
-        sub = self.F("sub", self.num(nd.id, e), outer_push, at=e)
+        sub = self.F("sub", self.num(nd.id, e), outer_push, at=e.generators[0].iter if ITERABLE else e)
         saved = (self.scope, self.depth)
         self.scope = self.scopes[e]
         self.depth = 0

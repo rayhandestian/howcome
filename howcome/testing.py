@@ -99,8 +99,8 @@ def written(known, nid):
 def find_all(text, vals):
     """Every place where one of the values is written: [(start, end, event, offset)]."""
     out = []
-    for v, q in sorted(vals, key=lambda x: -len(str(x[0]))):
-        t, how = (v, 0) if type(v) is str else (str(v), -1)
+    for v, q in sorted(vals, key=lambda x: -len(x[0] if type(x[0]) is str else rt.digits(x[0]))):
+        t, how = (v, 0) if type(v) is str else (rt.digits(v), -1)
         i = text.find(t) if t else -1
         while i >= 0:
             j = i + len(t)

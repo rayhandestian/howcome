@@ -152,7 +152,14 @@ def hide_from_callers():
     warn = warnings.warn
 
     def our_warn(message, category=None, stacklevel=1, source=None, **more):
-        f = seen(max(0, stacklevel - 1)) if type(stacklevel) is int and not more else None
+        f = seen(0)
+        if type(stacklevel) is not int or more:
+            f = None
+        inside = f is None or is_import(f)
+        while f is not None and stacklevel > 1:
+            f = f.f_back
+            if f is None or not f.f_code.co_filename.startswith(rt.HERE) and (inside or not is_import(f)):
+                stacklevel -= 1
         skip = more.get("skip_file_prefixes")
         if type(skip) is tuple and skip and type(stacklevel) is int and all(type(p) is str for p in skip):
             who = seen(0)
@@ -194,6 +201,12 @@ def hide_from_callers():
             sys._getframemodulename = name_of
 
     return undo
+
+
+def is_import(f):
+    """Whether this frame belongs to Python's import machinery, which warnings do not count."""
+    name = f.f_code.co_filename
+    return "importlib" in name and "_bootstrap" in name
 
 
 def redirect_warnings(seen):
