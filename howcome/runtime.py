@@ -1420,12 +1420,15 @@ def native_at(tb):
     code, at = tb.tb_frame.f_code, tb.tb_lasti
     key = code, at, "native"
     if key not in NAMES_AT:
-        NAMES_AT[key] = found = 0
+        found, here = 0, (0, 0, 0, 0)
         if hasattr(code, "co_positions"):
-            a, c, b, d = next(itertools.islice(code.co_positions(), at // 2, None), (0, 0, 0, 0))
-            for n in NODES:
-                if n.pos == (a, b, c, d) and n.kind in ("call", "opaque") and FILES[n.file][0] == code.co_filename:
-                    found = n.id
+            a, c, b, d = next(itertools.islice(code.co_positions(), at // 2, None), here)
+            here = a, b, c, d
+        for n in NODES:
+            if n.kind not in ("call", "opaque") or FILES[n.file][0] != code.co_filename:
+                continue
+            if n.pos == here or not here[0] and n.label in ("eval", "exec") and n.pos[0] == tb.tb_lineno:
+                found = n.id
         NAMES_AT[key] = found
     return NAMES_AT[key]
 

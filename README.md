@@ -11,7 +11,7 @@ pip install git+https://github.com/rayhandestian/howcome
 howcome bill.py
 ```
 
-The program runs as it always does. Then its output opens in the browser, and you can ask about any piece of it: a number, a word, one character, an error message, a cell on a drawn board. There is nothing to add to the code, and nothing else to install.
+The program runs as it always does. Then its output opens in the browser, and you can ask about any piece of it: a number, a word, one character, an error message, a cell on a drawn board. There is nothing to add to the code, and nothing to install but Python 3.10 or later. The bill is in [`examples/bill`](examples/bill).
 
 **[Try it in the browser](https://rayhandestian.github.io/howcome/)**, on the examples or on a program of your own.
 
@@ -67,7 +67,7 @@ More ways to use it:
 
 ## Ask a failing test
 
-`howcome -m pytest` runs your tests as usual, and then you can ask about what pytest printed. Here a cart with two mugs costs too much, but only when another test ran before it:
+`howcome -m pytest` runs your tests as usual, and then you can ask about what pytest printed. Here a cart with two mugs costs too much, but only when another test ran before it ([`examples/test`](examples/test)):
 
 ```
 $ howcome -q --why 20.2 -m pytest test_cart.py
@@ -96,7 +96,7 @@ When a branch is not taken, howcome notes which variables it would have changed.
      nothing got through, because `x > 5` was False, 2 times
 ```
 
-Lines that never ran are grey. Click one, and it says why not.
+In the same way, you hear of a function that came to its end without a `return`, and of the line that took a key out of a dictionary before you looked for it. Lines that never ran are grey. Click one, and it says why not.
 
 This is Conway's Game of Life. The marked cell of the last board is dead, and a plain trace of its dot would end at the `"."` in the code. The lit cells are the ones that decided it, three and six generations earlier.
 
@@ -112,7 +112,7 @@ An explanation that is sometimes wrong is worse than none, so a large part of th
 
 Then the test suites of 14 libraries, among them Jinja, attrs, cachetools and boltons, with the library and its tests both recorded. Of 8,562 tests, 11 come out differently: 7 measure time or memory, and 4 look at who still refers to an object. CPYTHON_SENTENCE
 
-163 small programs in [`tests/errors.txt`](tests/errors.txt), most of them with a mistake in them, have to give the same output and the same traceback as without howcome, down to the carets, on Python 3.10 to 3.14.
+163 small programs in [`tests/errors.txt`](tests/errors.txt), most of them with a mistake in them, have to give the same output and the same traceback as without howcome, down to the carets, on Python 3.10 to 3.14. (Where an error passes through the standard library on its way, as from `re.sub` into your function and back, the lines about the library itself can be missing.)
 
 **Are the answers true?** There is a way to find out without trusting howcome. Change one literal in a program, run it with plain Python, and see which words of the output changed. For each of those, howcome's answer, recorded before the change, has to name that literal. This was done with every fifth program of the same collection, parts of which had been used during development. 557 literals were changed, 986 words came out different, and the answers named the literal for 984 of them. The other two were an element that a slice had moved, which is fixed, and a value whose place in a stream depended on the ones before it, which is not.
 
@@ -124,8 +124,8 @@ Then the test suites of 14 libraries, among them Jinja, attrs, cachetools and bo
 
 ## What it cannot do
 
-- **It is slow.** A recorded program takes 30 to 250 times as long, simple loops being at the lower end. A few million steps are fine, training a network is not.
-- **It needs memory:** about 250 MB for every million steps that some output depends on. At 2 GB (`--memory`) it starts to forget weaker causes.
+- **It is slow.** A recorded program takes 25 to 350 times as long, simple loops being at the lower end and small recursive functions at the upper. Some hundred thousand rounds of a loop are fine, training a network is not.
+- **It needs memory:** about 250 MB for every million operations that some output depends on. At 2 GB (`--memory`) it lets go of the weaker causes, and when that is not enough, of everything that comes after. A report holds up to 600,000 of them, and of a longer run the main causes come first.
 - **It sees only your code.** Files beside the program are recorded. Installed packages and C code are not, so a result of `numpy` is said to come from all that went in. About 250 builtins, methods and library functions are modelled exactly.
 - **Text that a library prints by itself** is linked to the call that printed it, and no further.
 - **The numbered trail is one path among many.** Where a value has several causes, howcome guesses which one you want ([how](docs/HOW-IT-WORKS.md#which-way-the-trail-goes)). All the others are underlined, one click away.
