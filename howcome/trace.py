@@ -133,6 +133,28 @@ def lines_of(tb_exc):
     return "".join(tb_exc.format())
 
 
+def error_chunks(e):
+    """The traceback cut up so that every error in a chain of them can be asked about."""
+    text = error_text(e).replace(os.getcwd() + os.sep, "")
+    chain, x = [], e
+    while x is not None and len(chain) < 20:
+        chain.append(x)
+        x = x.__cause__ if x.__cause__ is not None else None if x.__suppress_context__ else x.__context__
+    chunks, at = [], 0
+    for x in reversed(chain):
+        line = rt.describe_exception(x).split("\n")[0]
+        i = text.find("\n" + line, at) + 1
+        ev = getattr(x, "__hc__", None)
+        if i <= 0 or ev is None:
+            continue
+        end = text.find("\nDuring handling of", i)
+        end2 = text.find("\nThe above exception", i)
+        end = min([j for j in (end, end2) if j > 0], default=len(text))
+        chunks += [(text[at:i], None), (text[i:end], ev)]
+        at = end
+    return chunks + [(text[at:], None)]
+
+
 def error_text(e):
     """The traceback as Python prints it."""
     t = traceback.TracebackException(type(e), e, e.__traceback__)
@@ -168,14 +190,7 @@ def pack(result, title=None):
         if chunks or name not in ("stdout", "stderr"):
             outs[name] = chunks
     if result.error is not None:
-        e, ev = result.error
-        text = error_text(e)
-        last = rt.describe_exception(e)
-        head, tail = text, ""
-        i = text.rfind(last.split("\n")[0])
-        if i >= 0:
-            head, tail = text[:i], text[i:]
-        outs["error"] = [(head, None), (tail, ev)]
+        outs["error"] = error_chunks(result.error[0])
     roots = [ev for chunks in outs.values() for _, ev in chunks]
     seen, whole = reachable(roots)
     events = sorted(seen.values(), key=lambda e: e[T])

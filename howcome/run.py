@@ -1,5 +1,6 @@
 """Runs a program with recording on."""
 
+import builtins
 import gc
 import importlib.abc
 import importlib.machinery
@@ -56,6 +57,8 @@ def install(module):
     """Gives a module the frame its rewritten code refers to."""
     f = Frame()
     module.__dict__["__hc0__"] = f
+    for n in ("__name__", "__file__", "__doc__"):
+        f.v[n] = [0, "python", (), None, module.__dict__.get(n), None, None, rt.tick(), None, None]
     MODF[id(module)] = f
     KEEP.append(module)
     return f
@@ -184,6 +187,7 @@ class Result:
         self.error = None  # (exception, its event)
         self.code = 0
         self.exited = False  # by sys.exit()
+        self.reported = False  # whether an excepthook of the program has dealt with the error
         self.events = 0
         self.lost_at = None
         self.thin = False
@@ -220,27 +224,29 @@ def run(source, path, argv=(), name="__main__", roots=None, package=None):
     """Runs source as a program. Output goes to the real sys.stdout as usual, and is recorded."""
     reset()
     first = rt.tick()
+    where = os.path.abspath(path)  # as python itself has it, for __file__ and tracebacks
     result = Result()
     stdout, stderr, old_argv, old_main = sys.stdout, sys.stderr, sys.argv, sys.modules.get("__main__")
     limit = sys.getrecursionlimit()
     finder = Finder(roots or [os.path.dirname(os.path.abspath(path))])
     lines = LINES[0] = Lines()
-    lines.ran[path] = set()
+    lines.ran[where] = set()
     module = types.ModuleType(name)
-    module.__file__ = path
-    module.__builtins__ = __builtins__
+    module.__file__ = where
+    module.__builtins__ = builtins
     module.__package__ = package
     result.module = module
     sys.argv = [path, *argv]
     setup_argv(sys.argv)
     try:
-        code, _ = rewrite.rewrite(source, path)
+        code, _ = rewrite.rewrite(source, where)
     except SyntaxError as e:
         sys.argv = old_argv
+        e.__traceback__ = None  # it is about the program, not about how it was read
         result.error = (e, None)
         result.code = 1
         return result
-    f = install(module)
+    f = rt.MAIN = install(module)
     sys.stdout, sys.stderr = Tee(stdout, "stdout"), Tee(stderr, "stderr")
     OUTF.clear()
     if sys.stdin is not None and sys.stdin is sys.__stdin__:
@@ -275,6 +281,10 @@ def run(source, path, argv=(), name="__main__", roots=None, package=None):
             e.__traceback__ = e.__traceback__.tb_next
         result.error = (e, ev)
         result.code = 1
+        if sys.excepthook is not sys.__excepthook__:
+            # The program wants to report errors its own way.
+            result.reported = True
+            sys.excepthook(type(e), e, e.__traceback__)
     finally:
         lines.stop()
         if collecting:

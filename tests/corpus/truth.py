@@ -264,6 +264,7 @@ def test(path, tries=12, verbose=False, seed=0):
         # Words that library code printed by itself, such as the reports of doctest, are counted apart.
         inside = [i for i in changed if words[i][2] and any(e[K] != "written" for e, _, _ in words[i][2])]
         outside += len(changed) > len(inside)
+        tested -= not inside
         changed = inside
         random.shuffle(changed)
         place = (n.lineno, len(source.split("\n")[n.lineno - 1].encode()[: n.start].decode()))

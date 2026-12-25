@@ -46,7 +46,7 @@ def repr_of(v, ev, F, nid, depth=0):
     if t is str:
         r = repr(v)
         if len(r) == len(v) + 2:
-            return r, [(1, len(r) - 1, ev, 0)]
+            return r, [(0, 1, ev, -1), (1, len(r) - 1, ev, 0), (len(r) - 1, len(r), ev, -1)]
         return r, [(0, len(r), ev, -1)]
     if t in ATOM:
         r = repr(v)
@@ -108,6 +108,10 @@ def text_of(v, ev, F, nid):
         e[X] = [(0, len(r), ev, -1)]
     elif t in (list, tuple, set, frozenset, dict):
         r, e[X] = repr_of(v, ev, F, nid)
+    elif isinstance(v, BaseException) and t.__str__ is BaseException.__str__ and len(v.args) == 1 and type(v.args[0]) is str:
+        r = v.args[0]
+        x = rt.attr_event(v, "args", v.args)
+        e[X] = [(0, len(r), x[rt.E][0], 0) if x is not None and x[rt.E] and x[rt.E][0] is not None else (0, len(r), ev, -1)]
     else:
         r = invoke(e, str, (v,), NOKW, (ev,), NOKW, v, ev)
         if e[S] is None:

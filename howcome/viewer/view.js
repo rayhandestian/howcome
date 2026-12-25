@@ -415,6 +415,7 @@ function mount(root, data, options = {}) {
     // How a test is put into words.
     const nd = T.node(c);
     if (T.k[c] === "caught") return { text: T.show(c, 90), tail: `was caught on line ${nd.l0}` };
+    if (T.k[c] === "end") return { text: T.source(nd).replace(/\s+/g, " "), tail: T.text(c) === "0" ? "had nothing to go through" : `came to its end after ${plural(T.text(c), "round")}` };
     if (nd.kind === "case") return { text: "case " + T.source(nd), tail: "matched" };
     return { text: T.source(nd).replace(/\s+/g, " "), tail: `was ${T.text(c)}` };
   }
@@ -444,6 +445,7 @@ function mount(root, data, options = {}) {
   function rounds(step, i) {
     const e = step.path.find((p) => ["aug", "set"].includes(T.k[p.e]) && T.node(p.e).stmt === step.stmt)?.e;
     if (e === undefined) return null;
+    if (S.steps.slice(0, i).some((s) => s.path.some((p) => T.k[p.e] === T.k[e] && T.n[p.e] === T.n[e]))) return null; // told above
     const rs = T.rounds(e);
     if (rs.length < 2) return null;
     const name = T.node(e).label;
@@ -479,7 +481,7 @@ function mount(root, data, options = {}) {
       const nd = T.node(k);
       const { text, tail } = condition(g);
       const name = nd.label ? h("code", {}, nd.label) : "it";
-      return h("p", { class: "because" }, `Line ${nd.l0} could have changed `, name, " after this, but ", chip(g, "why", () => turn(i, g, true), text), ` ${tail}${n > 1 ? `, ${n} times` : ""}`);
+      return h("p", { class: "because" }, `${where(nd)} could have changed `, name, " after this, but ", chip(g, "why", () => turn(i, g, true), text), ` ${tail}${n > 1 ? `, ${n} times` : ""}`);
     });
   }
 
@@ -512,13 +514,14 @@ function mount(root, data, options = {}) {
     if (step.because) {
       const c = step.path[0].e;
       const { text, tail } = condition(c);
-      const before = S.steps[i - 1];
-      const ran = before && before.kind !== "input" ? T.node(before.root) : null;
-      li.append(num, h("p", { class: "at" }, step.path[0].left ? "It was left at that because" : ran ? `${where(ran)} ran because` : "That happened because"));
+      const { how, of } = T.reason(step);
+      const about = of >= 0 ? T.node(step.left ? step.of : of) : null;
+      const head = { left: about && [where(about), " did not change it, because"], again: about && [where(about), " did not change it again, because"], out: ["The loop was left there, because"], end: ["Nothing ended it early, because"], picked: ["It was picked because"], ran: about && [where(about), " ran because"] }[how];
+      li.append(num, h("p", { class: "at" }, head ?? "That happened because"));
       if (T.k[c] === "caught") li.append(h("p", { class: "cond" }, h("mark", { class: "why" }, text), " " + tail));
       else {
-        const n = step.path[0].left ? (before?.kept ?? []).filter((q) => T.n[T.c[q]] === T.n[c]).length : 0;
-        li.append(h("p", { class: "cond" }, h("code", {}, text), " ", h("mark", { class: "why" }, tail), n > 1 ? `, ${n} times` : "", ` on line ${nd.l0}`));
+        const n = step.left ? (S.steps[i - 1]?.kept ?? []).filter((q) => T.n[T.c[q]] === T.n[c]).length : how === "end" ? T.times(c) : 1;
+        li.append(h("p", { class: "cond" }, h("code", {}, text), " ", h("mark", { class: "why" }, tail), n > 1 ? `, ${n} times` : "", ` on ${where(nd).replace(/^Line/, "line")}`));
         const v = values(step, i);
         if (v.any) li.append(v.el);
       }
@@ -526,7 +529,7 @@ function mount(root, data, options = {}) {
     }
     if (step.kind === "param") {
       const call = T.c[step.path[0].e];
-      li.append(num, h("p", { class: "at" }, `${where(nd)} was given it as `, h("code", {}, nd.label), call >= 0 && T.k[call] === "called" && T.node(call).l0 ? `, by the call on line ${T.node(call).l0}` : ""));
+      li.append(num, h("p", { class: "at" }, `${where(nd)} was given it as `, h("code", {}, nd.label), call >= 0 && T.k[call] === "called" && T.node(call).l0 ? `, by the call on ${where(T.node(call)).replace(/^Line/, "line")}` : ""));
       li.append(h("code", { class: "vals" }, `${nd.label} = `, chip(step.path[0].e, "on", () => {}, T.show(step.path[0].e))));
       const { conds } = under(step, i);
       li.append(...conds);
@@ -534,13 +537,14 @@ function mount(root, data, options = {}) {
     }
     const v = values(step, i);
     const u = under(step, i);
-    const src = T.source(st).replace(/\s*\n\s*/g, " ");
-    const code = src.length > 160 ? src.slice(0, 158) + " …" : src;
+    const code = T.brief(st);
     li.append(num, h("p", { class: "at" }, where(nd), u.round ? h("span", { class: "round" }, `, ${u.round}`) : k === "iter" || T.k[step.root] === "iter" ? h("span", { class: "round" }, `, round ${T.round(step.root)}`) : ""), h("code", { class: "stmt" }, code));
     if (T.k[step.root] === "iter" || k === "iter") {
       const e = step.path[0].e;
       const name = T.k[e] === "iter" ? T.node(e).label : T.node(e).label || T.node(step.root).label;
       li.append(h("code", { class: "vals" }, `${name} = `, chip(e, "on", () => {}, T.show(e, 70))));
+    } else if (T.k[step.root] === "raise") {
+      if (v.any) li.append(v.el);
     } else if (k === "exc") {
       const w = v.any ? v.el : h("code", { class: "vals" }, T.source(nd));
       // Right after "ran because X was caught", X need not be said again.
@@ -557,6 +561,12 @@ function mount(root, data, options = {}) {
       const t = T.source(nd).replace(/\s+/g, " ");
       if (t !== code && t.length < 90) li.append(h("code", { class: "vals" }, t, h("i", {}, " gave "), chip(e, "on", () => {}, T.show(e, 60))));
     }
+    if (T.k[step.root] === "mut") {
+      const { n, lines } = T.fills(step.root);
+      if (n > 1) li.append(h("p", { class: "note" }, `The last of ${n} changes to it by then, on ${lines.size > 1 ? "lines" : "line"} ${[...lines.keys()].sort((a, b) => a - b).join(", ")}.`));
+    }
+    const part = T.excerpt(step);
+    if (part) li.append(h("code", { class: "vals" }, part[0], h("mark", { class: "came" }, part[1]), part[2]));
     const kept = keptNote(step, i);
     if (kept) li.append(...kept);
     const r = rounds(step, i);
@@ -618,7 +628,7 @@ function mount(root, data, options = {}) {
     const e = last.path.at(-1).e;
     if (T.k[e] === "const") return h("p", { class: "end" }, h("code", {}, T.show(e, 40)), ` is written in the program, on line ${T.node(e).l0}.`);
     if (T.k[e] === "argv") return h("p", { class: "end" }, "That came from the command line.");
-    if (T.k[e] === "call") return h("p", { class: "end" }, "The trail ends at ", h("code", {}, (T.node(e).label || "a call") + "()"), ", which runs outside the recorded files.");
+    if (T.k[e] === "call" && T.isOpaque(e)) return h("p", { class: "end" }, "The trail ends here: howcome does not see inside ", h("code", {}, (T.node(e).label || "the call") + "()"), ".");
     return null;
   }
 
@@ -1000,11 +1010,8 @@ function mount(root, data, options = {}) {
     state: S,
     // Explains the last place where the output says `text`.
     find(text) {
-      for (let oi = 0; oi < T.outs.length; oi++) {
-        const i = T.outs[oi].text.lastIndexOf(text);
-        if (i >= 0 && explain(oi, i, true)) return true;
-      }
-      return false;
+      const at = T.find(text);
+      return at ? explain(at.out, at.pos, true) : false;
     },
     destroy() {
       seen.disconnect();

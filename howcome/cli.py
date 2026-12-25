@@ -61,13 +61,23 @@ def main(argv=None):
 
 
 def ask(argv):
-    o = parser().parse_args(argv)
+    p = parser()
+    o = p.parse_args(argv)
     from . import runtime
     from .report import page
     from .run import run
     from .tell import Tale
     from .trace import error_text, pack
 
+    place = None
+    if o.at is not None:
+        try:
+            line, _, col = o.at.partition(":")
+            place = (int(line), int(col) if col else None)
+        except ValueError:
+            p.error("--at takes a line, or a line and a column, such as 3 or 3:17")
+    if o.why is not None and not o.why.strip():
+        p.error("--why needs some text to look for in the output")
     if o.memory:
         runtime.ST.budget = o.memory * 20_000
     say = lambda s: print(s, file=sys.stderr)
@@ -98,10 +108,12 @@ def ask(argv):
         result = run(source, path, o.args, roots=roots, package=package)
     finally:
         sys.stdout, sys.stderr = keep
-    if result.error is not None and not o.quiet:
-        sys.stderr.write(error_text(result.error[0]))
-    if result.error is not None and result.error[1] is None and isinstance(result.error[0], SyntaxError):
-        return 1
+    if result.error is not None:
+        broken = result.error[1] is None and isinstance(result.error[0], SyntaxError)
+        if broken or not o.quiet and not result.reported:
+            sys.stderr.write(error_text(result.error[0]))
+        if broken:
+            return 1
 
     trace = pack(result, None)
     if o.json:
@@ -113,16 +125,15 @@ def ask(argv):
         say("howcome: this was a long run; its main causes were kept, and some of the weaker ones were not")
     if o.why or o.at:
         tale = Tale(trace)
-        if o.at:
-            line, _, col = o.at.partition(":")
-            found = tale.find(line=int(line), col=int(col) if col else None)
-        else:
-            found = tale.find(o.why)
+        found = tale.find(line=place[0], col=place[1]) if place else tale.find(o.why)
         if not o.quiet:
             print(flush=True)
-        if found is None:
-            said = f"“{o.why}”" if o.why else f"anything to explain at {o.at}"
-            say(f"howcome: the output does not have {said}")
+        if not found:
+            what = f"“{o.why}”" if o.why else f"anything at {o.at}"
+            if found is None:
+                say(f"howcome: the output does not have {what}")
+            else:
+                say(f"howcome: the output does have {what}, but where it came from was not recorded")
             return 3
         print(tale.tell(found, color=sys.stdout.isatty() and "NO_COLOR" not in os.environ))
         if not o.output:

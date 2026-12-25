@@ -2,7 +2,7 @@
 // Reads a recorded trace (see docs/FORMAT.md) and answers questions about it.
 // No drawing happens here, so this file also runs under Node for the tests.
 
-const COPIES = new Set(["set", "param", "ret", "iter", "put", "sorted", "kept", "field", "yield", "caught", "default", "await"]);
+const COPIES = new Set(["shape", "set", "param", "ret", "iter", "put", "sorted", "kept", "field", "yield", "caught", "default", "await"]);
 const NOT_CODE = new Set(["def", "import", "lost", "const"]);
 
 class Trace {
@@ -384,7 +384,7 @@ class Trace {
       }
       if (nxt) {
         // Text that was already there when something was added after it.
-        const carried = (k === "aug" || k === "op") && this.parts(cur.e) && this.sameLoop(cur.e, nxt.e);
+        const carried = this.parts(cur.e) && ((k === "aug" && nxt.e === this.p[cur.e][0]) || (k === "op" && this.sameLoop(cur.e, nxt.e)));
         out.push({ ...cur, made: false, carried });
         cur = { ...nxt };
         continue;

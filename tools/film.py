@@ -1,4 +1,4 @@
-"""Films the page for the README: docs/img/howcome.gif, and docs/img/card.png for link previews.
+"""Films the page for the README: docs/img/howcome.gif, and takes docs/img/life.png and card.png.
 
     python tools/film.py          needs Playwright, Chrome and ffmpeg
 
@@ -133,6 +133,16 @@ def main():
         page.evaluate("document.querySelector('nav').style.display = 'none'")
         page.wait_for_timeout(300)
         page.screenshot(path=str(DOCS / "img" / "card.png"))
+        page.close()
+
+        page = b.new_page(viewport={"width": 1240, "height": 1190}, device_scale_factor=1.5)
+        page.goto(url + "#life")
+        page.wait_for_function("document.querySelector('.paper')?.textContent.includes('generation 6')")
+        page.evaluate("view.explain(0, view.trace.outs[0].text.lastIndexOf('#'), true)")
+        page.wait_for_timeout(2500)
+        page.evaluate("document.querySelector('.out .scroll').scrollTop = 0")
+        page.wait_for_timeout(400)
+        page.locator(".out .scroll").screenshot(path=str(DOCS / "img" / "life.png"))
         page.close()
 
         page = b.new_page(viewport={"width": W, "height": H})

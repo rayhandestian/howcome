@@ -1,6 +1,6 @@
 """Conway's Game of Life. Ask about a cell in a late generation to see everything that could have reached it."""
 
-SIZE = 18
+SIZE = 14
 START = """
 .#.
 ..#

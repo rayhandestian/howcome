@@ -9,6 +9,7 @@ import builtins
 import collections
 import copy
 import csv
+import dataclasses
 import heapq
 import io
 import itertools
@@ -16,8 +17,10 @@ import json
 import operator
 import os
 import pathlib
+import queue
 import re
 import sys
+import types
 import typing
 import warnings
 import weakref
@@ -143,6 +146,16 @@ def m_len(F, ev, func, a, k, aevs, kevs):
         return len(o)
     r = invoke(ev, len, a, k, aevs, kevs, o, aevs[0] if aevs else None)
     return r
+
+
+@model(bool)
+def m_bool(F, ev, func, a, k, aevs, kevs):
+    if len(a) == 1 and not k:
+        if type(a[0]) in rt.PLAIN:
+            ev[W] = (current(a[0]),)
+        else:
+            return invoke(ev, bool, a, k, aevs, kevs, a[0], aevs[0])
+    return bool(*a, **k)
 
 
 @model(str)
@@ -1091,6 +1104,58 @@ def m_copy(F, ev, func, a, k, aevs, kevs):
     return r
 
 
+# -- dataclasses -------------------------------------------------------------
+
+
+@model(dataclasses.replace)
+def m_replace(F, ev, func, a, k, aevs, kevs):
+    r = invoke(ev, func, a, k, aevs, kevs)
+    if a and not ev[S]:
+        d = rt.attrs_of(r, True)
+        for f in dataclasses.fields(r):
+            n = f.name
+            v = getattr(r, n, None)
+            e = kevs.get(n) if n in k else rt.attr_event(a[0], n, v)
+            if n not in d and e is not None:
+                d[n] = (v, [ev[N], "field", (e,), e, snap(v), ev[C], None, tick(), None, None])
+    return r
+
+
+def plain_of(o, r, ev):
+    """Links what asdict() or astuple() made of o: r is a dictionary or a tuple with the same values."""
+    if dataclasses.is_dataclass(o) and not isinstance(o, type):
+        names = [f.name for f in dataclasses.fields(o)]
+        items = list(zip(names, r.values())) if type(r) is dict else list(zip(names, r))
+        evs = []
+        for n, y in items:
+            v = getattr(o, n, None)
+            e = rt.attr_event(o, n, v)
+            sub = plain_of(v, y, ev) if type(y) not in ATOM else None
+            evs.append(sub or e)
+        if type(r) is dict:
+            rt.new_dict(r, {n: (y, e, None) for (n, y), e in zip(items, evs)}, ev)
+            return None
+        return [ev[N], "tuple", tuple(e for e in evs if e is not None), None, snap(r), ev[C], None, tick(), tuple(evs), None]
+    if type(o) is type(r) and type(o) in (list, dict) and len(o) == len(r):
+        copy_shadow(o, r, ev, False)
+        for x, y in zip(o.values(), r.values()) if type(o) is dict else zip(o, r):
+            if type(y) not in ATOM:
+                plain_of(x, y, ev)
+    return None
+
+
+@model(dataclasses.asdict, dataclasses.astuple)
+def m_asdict(F, ev, func, a, k, aevs, kevs):
+    r = func(*a, **k)
+    ST.lr = None
+    if a and not k:
+        e = plain_of(a[0], r, ev)
+        if e is not None:
+            ev[E] = e[E]
+        ev[W] = (whole(a[0], aevs[0], ev[N], ev[C]),)
+    return r
+
+
 # -- heaps -------------------------------------------------------------------
 
 
@@ -1188,6 +1253,28 @@ def emit(name, t, e):
     ST.outs.setdefault(name, []).append((t, e))
 
 
+LOGGERS = frozenset("debug info warning warn error critical exception log".split())
+
+
+def logged(args, aevs, c):
+    """logging.info("%s of %d", a, b): works out the message, so that its parts can be found in the output."""
+    i = 1 if type(args[0]) is int else 0
+    if type(args[i]) is not str:
+        return
+    rest = tuple(args[i + 1 :])
+    vals = rest[0] if len(rest) == 1 and is_a(rest[0], dict) and rest[0] else rest
+    try:
+        r = args[i] % vals
+    except (TypeError, ValueError, KeyError):
+        return
+    es = tuple(aevs[i + 1 :])
+    t = [c.ev[N], "tuple", es, None, None, None, None, tick(), es, None] if vals is rest else es[0]
+    e = [c.ev[N], "str", (aevs[i], *es), None, r, c.ev[C], None, tick(), None, None]
+    text.percent(e, args[i], vals, (aevs[i], t), r, rt.MAIN)
+    args.append(r)
+    aevs.append(e)
+
+
 class Tee(io.TextIOBase):
     """Stands in for sys.stdout and sys.stderr, for writes the recorder does not see coming."""
 
@@ -1201,8 +1288,11 @@ class Tee(io.TextIOBase):
             e = None
             if c is not None:
                 w = tuple([x for x in c.aevs if x is not None])
-                e = [c.ev[N], "written", w, None, s, c.ev[C], text.LIMIT and None, tick(), None, None]
-                parts = rt.text_parts(s.strip("\n"), c.args, c.aevs)
+                e = [c.ev[N], "written", w, None, s, c.ev[C], None, tick(), None, None]
+                args, aevs = list(c.args), list(c.aevs)
+                if len(args) > 1 and rt.NODES[c.ev[N]].label in LOGGERS:
+                    logged(args, aevs, c)
+                parts = rt.text_parts(s.strip("\n"), args, aevs) or rt.text_made_of(s, args, aevs)
                 if parts:
                     e[X] = parts
             emit(self._name, s, e)
@@ -1851,7 +1941,7 @@ def m_json_load(F, ev, func, a, k, aevs, kevs):
     return r
 
 
-def json_parts(o, e, tree, F, nid):
+def json_parts(o, e, tree, F, nid, sort=False):
     """Parts of a JSON text that was made from o."""
     a, b, sub = tree
     if sub is None:
@@ -1860,13 +1950,13 @@ def json_parts(o, e, tree, F, nid):
         return [(a, b, e, -1)]
     out = [(a, a + 1, e, -1)]
     if is_a(o, dict) and len(o) == len(sub):
-        for (k, v), ((ka, kb, _), s) in zip(o.items(), sub):
+        for (k, v), ((ka, kb, _), s) in zip(sorted(o.items(), key=lambda x: x[0]) if sort else o.items(), sub):
             ke = key_event(o, k)
             out.append((ka + 1, kb - 1, ke if ke is not None else e, 0 if type(k) is str and ke is not None else -1))
-            out += json_parts(v, dict_get(o, k, v) or e, s, F, nid)
+            out += json_parts(v, dict_get(o, k, v) or e, s, F, nid, sort)
     elif is_a(o, (list, tuple)) and len(o) == len(sub):
         for v, ve, s in zip(o, all_elems(o, e), sub):
-            out += json_parts(v, ve or e, s, F, nid)
+            out += json_parts(v, ve or e, s, F, nid, sort)
     out.append((b - 1, b, e, -1))
     return out
 
@@ -1875,11 +1965,11 @@ def json_parts(o, e, tree, F, nid):
 def m_json_dumps(F, ev, func, a, k, aevs, kevs):
     r = invoke(ev, func, a, k, aevs, kevs)
     ev[S] = None
-    if a and not k.get("sort_keys"):
+    if a:
         try:
-            ev[X] = json_parts(a[0], aevs[0], json_tree(r), F, ev[N])
+            ev[X] = json_parts(a[0], aevs[0], json_tree(r), F, ev[N], bool(k.get("sort_keys")))
             return r
-        except (AttributeError, ValueError, RecursionError):
+        except (AttributeError, ValueError, RecursionError, TypeError):
             pass
     w = whole(a[0], aevs[0], ev[N], F.ctl) if a else None
     ev[X] = [(0, len(r), w, -1)] if w is not None else None
@@ -2141,6 +2231,37 @@ def getitem(ev, o, k, evs):
 
 
 rt.getitem = getitem
+
+
+# -- queues and generators ---------------------------------------------------
+
+
+def q_put(name):
+    def m(F, ev, o, a, k, aevs, kevs, oe):
+        if a:
+            rt.hand_over(a[0], put(ev, F, a[0], aevs[0]))
+        r = getattr(o, name)(*a, **k)
+        ST.lr = None
+        return r
+
+    return m
+
+
+for _t in (queue.Queue, queue.LifoQueue, queue.PriorityQueue, queue.SimpleQueue):
+    TM[_t] = {"put": q_put("put"), "put_nowait": q_put("put_nowait")}
+
+
+def g_send(F, ev, o, a, k, aevs, kevs, oe):
+    ST.sent = (a[0], aevs[0]) if a else None
+    ST.ly = None
+    r = o.send(*a, **k)
+    if ST.ly is not None and ST.ly[0] is r:
+        ev[S] = ST.ly[1]
+    ST.lr = None
+    return r
+
+
+TM[types.GeneratorType] = {"send": g_send}
 
 
 # -- itertools ---------------------------------------------------------------

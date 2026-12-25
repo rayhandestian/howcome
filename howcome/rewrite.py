@@ -112,13 +112,14 @@ def body_walk(stmts, into_loops=True):
             todo.extend(c.body)
 
 
-def escapes(stmts, loop_only=False):
+def escapes(stmts, loop_only=False, raising=True):
     """Whether control can leave these statements early (break, continue, return, raise).
 
-    With loop_only, only what ends the surrounding loop for good counts.
+    With loop_only, only what ends the surrounding loop for good counts. Without raising, raise does not:
+    what comes after a try statement goes on whether something was raised in it or not.
     """
     for s in body_walk(stmts):
-        if isinstance(s, (ast.Return, ast.Raise)):
+        if isinstance(s, ast.Return) or (raising and isinstance(s, ast.Raise)):
             return True
     for s in body_walk(stmts, into_loops=False):
         if isinstance(s, ast.Break) or (isinstance(s, ast.Continue) and not loop_only):
@@ -1087,7 +1088,7 @@ class Rewriter:
         self.changes_memo[id(stmts[0])] = (len(stmts), (names, attrs))
         return names, attrs
 
-    def skip(self, taken, instead, at):
+    def skip(self, taken, instead, at, kind="kept"):
         """A call that notes: these variables could have been changed here, but were not."""
         names, attrs = taken
         if instead is not None:
@@ -1097,12 +1098,12 @@ class Rewriter:
         for name, s in names.items():
             k = self.key(name)
             if k is not None:
-                info.append((k, self.node(s, "kept", name).id))
+                info.append((k, self.node(s, kind, name).id))
         objs, ainfo = [], []
         params = self.scope.params if self.scope.kind == "function" else ()
         for (obj, attr), s in attrs.items():
             if obj in params and self.key(obj) is not None:
-                ainfo.append((self.mangle(attr), self.node(s, "kept", attr).id))
+                ainfo.append((self.mangle(attr), self.node(s, kind, attr).id))
                 objs.append(self.name(obj, at))
         if not info and not ainfo:
             return []
@@ -1160,7 +1161,7 @@ class Rewriter:
         s.orelse = self.block(s.orelse)
         self.later = later
         self.depth -= 1
-        return [s] + self.skip(changed, None, s) + self.settle(d, jumps, s)
+        return [s] + self.skip(changed, None, s, "after") + self.settle(d, jumps, s)
 
     def s_For(self, s):
         nd = self.node(s, "for", self.target_name(s.target))
@@ -1190,7 +1191,7 @@ class Rewriter:
         s.orelse = self.block(s.orelse)
         self.later = later
         self.depth -= 1
-        return [s] + self.skip(changed, None, s) + self.settle(d, jumps, s)
+        return [s] + self.skip(changed, None, s, "after") + self.settle(d, jumps, s)
 
     s_AsyncFor = s_For
 
@@ -1238,7 +1239,7 @@ class Rewriter:
         self.depth += 1
         d = self.depth
         changed = self.changes(s.body)
-        jumps = escapes(s.body) or any(escapes(h.body) for h in s.handlers) or escapes(s.orelse)
+        jumps = escapes(s.body, raising=not s.handlers) or any(escapes(h.body) for h in s.handlers) or escapes(s.orelse)
         self.depth -= 1
         s.body = self.block(s.body)
         self.depth += 1

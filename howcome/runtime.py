@@ -30,6 +30,7 @@ import operator
 import sys
 import types
 import weakref
+from threading import get_ident
 from collections import Counter, OrderedDict, defaultdict, deque
 from enum import Enum
 
@@ -66,6 +67,8 @@ class State:
         self.outs = {}  # what was written: name -> list of (text, event)
         self.lost_at = None
         self.thin = False
+        self.thread = get_ident()
+        self.sent = None  # what was just given to generator.send
         self.gave = {}  # id of a value -> (value, event of the coroutine's return)
 
 
@@ -253,6 +256,8 @@ def snapper(t):
         return snap_repr
     if t is It:
         return lambda v, depth: Snap((v._cls.__name__, -1, ()))
+    if isinstance(t, type) and issubclass(t, Enum):
+        return lambda v, depth: Snap(("=", 0, f"{name}.{getattr(v, '_name_', '?')}"))
     if isinstance(t, type):
         if issubclass(t, type):
             return snap_class
@@ -552,6 +557,39 @@ def whole(o, ev, nid, ctl, depth=3):
     return [nid, "whole", tuple(es), None, snap(o), ctl, None, tick(), None, (ev, cur) if cur is not None else (ev,)]
 
 
+def fresh(e, o):
+    """e, or if the object it stands for has changed since, a note of what it looks like now."""
+    if e is None or type(o) in ATOM or type(e[V]) is not Snap:
+        return e
+    if type(o) not in PLAIN:
+        d = attrs_of(o)
+        if d and "*" in d:
+            return whole(o, e, e[N], None)
+    v, cur, t = snap(o), current(o), e
+    while t[K] == "kept":  # that it was not replaced does not mean it stayed the same
+        t = t[S]
+    if cur is not None and cur[K] == "mut" and cur[T] > t[T]:
+        return [e[N], "now", (), e, v, None, None, tick(), None, (cur,)]
+    if v == e[V] or v[0] == "=":
+        return e
+    return [e[N], "now", (), e, v, None, None, tick(), e[E], None]
+
+
+def fresh_all(evs, vals, first=0):
+    """evs, with every operand from `first` on as it is now."""
+    out = None
+    for i, o in enumerate(vals, first):
+        if type(o) not in ATOM and i < len(evs):
+            e = evs[i]
+            if e is not None and type(e) is list:
+                f = fresh(e, o)
+                if f is not e:
+                    if out is None:
+                        out = list(evs)
+                    out[i] = f
+    return evs if out is None else tuple(out)
+
+
 class Star:
     """The events that *xs or **d put into a call or a display."""
 
@@ -647,10 +685,50 @@ def text_parts(r, args, aevs):
     return None
 
 
+def text_made_of(r, args, aevs):
+    """The other way round: finds text arguments, and numbers written out, inside a result."""
+    known = []
+    for a, e in zip(args, aevs):
+        if e is None:
+            continue
+        if type(a) is str:
+            if len(a) > 1 or r.count(a) == 1:
+                known.append((a, e, 0))
+        elif type(a) in NUM and type(a) is not bool:
+            t = str(a)
+            if len(t) > 1 or r.count(t) == 1:
+                known.append((t, e, -1))
+    parts = []
+    for t, e, how in sorted(known, key=lambda x: -len(x[0])):
+        i = r.find(t) if t else -1
+        if i >= 0 and all(i >= b or i + len(t) <= a for a, b, _, _ in parts):
+            parts.append((i, i + len(t), e, how))
+    return sorted(parts, key=lambda p: p[0]) or None
+
+
+HANDED = frozenset("result get get_nowait gather wait_for run map as_completed".split())
+
+
+def gave(ev, r):
+    """The event of a value that came by way of another thread, a coroutine or a queue."""
+    if not ST.gave or NODES[ev[N]].label not in HANDED:
+        return None
+    g = ST.gave.get(id(r))
+    return g[1] if g is not None and g[0] is r else None
+
+
+def hand_over(v, e):
+    if len(ST.gave) > 1000:
+        ST.gave.clear()
+    ST.gave[id(v)] = (v, e)
+
+
 def enrich(ev, r, c):
     """What can still be said about the result of a function we cannot see into."""
     t = type(r)
     if t in NUM or r is None:
+        if r is not None and ST.gave:
+            ev[S] = gave(ev, r)
         return
     args, aevs = c.args, c.aevs
     if t is str:
@@ -660,11 +738,23 @@ def enrich(ev, r, c):
                 return
         ev[X] = text_parts(r, args, aevs)
         if ev[X] is None:
-            e = c.find(r)
+            e = c.find(r) or gave(ev, r)
             if e is not None:
                 ev[S] = e
+            elif len(r) < 10_000:
+                parts = text_made_of(r, args, aevs)
+                if parts:
+                    at = 0
+                    ev[X] = []
+                    for p in parts:
+                        if p[0] > at:
+                            ev[X].append((at, p[0], None, -1))
+                        ev[X].append(p)
+                        at = p[1]
+                    if at < len(r):
+                        ev[X].append((at, len(r), None, -1))
         return
-    e = c.find(r)
+    e = c.find(r) or gave(ev, r)
     if e is not None:
         ev[S] = e
         return
@@ -690,6 +780,9 @@ def enrich(ev, r, c):
                 new_list(r, evs, ev)
             else:
                 ev[E] = tuple(evs)
+        return
+    if is_a(r, BaseException):
+        message(r, args, aevs, ev)
         return
     f = getattr(t, "__dataclass_fields__", None)
     if f is None:
@@ -1137,7 +1230,7 @@ class Frame:
             self.s.append([nid, "op", e, None, r, self.ctl, None, tick(), None, None])
             return r
         nd = NODES[nid]
-        evs = nd.kids(self)
+        evs = fresh_all(nd.kids(self), (a, b))
         ev = [nid, "op", evs, None, None, self.ctl, None, tick(), None, None]
         r = binary(ev, nd.fn, nd.label, a, b, evs, self)
         ev[V] = snap(r)
@@ -1378,6 +1471,8 @@ class Frame:
     def fv(self, nid, v, spec=None):
         nd = NODES[nid]
         evs = nd.kids(self)
+        if type(v) not in ATOM:
+            evs = (fresh(evs[0], v),) + evs[1:]
         conv, fixed = nd.info
         ev = [nid, "format", evs, None, None, self.ctl, None, tick(), None, None]
         r = formatted(ev, v, conv, fixed if fixed is not None else (spec if spec is not None else ""), evs[0], self)
@@ -1418,12 +1513,16 @@ class Frame:
     def a(self, nid, v):
         nd = NODES[nid]
         evs = nd.kids(self)
+        if type(v) not in ATOM:
+            evs = (fresh(evs[0], v),)
         self.v[nd.info] = [nid, "set", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
         return v
 
     def ao(self, nid, v, owner):
         nd = NODES[nid]
         evs = nd.kids(self)
+        if type(v) not in ATOM:
+            evs = (fresh(evs[0], v),)
         owner.v[nd.info] = [nid, "set", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
         return v
 
@@ -1542,6 +1641,8 @@ class Frame:
         self.set_attr(nid, v, o, nd.label, evs)
 
     def set_attr(self, nid, v, o, name, evs):
+        if type(v) not in ATOM:
+            evs = (fresh(evs[0], v), *evs[1:])
         ev = [nid, "set", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
         if type(o) is MODULE:
             setattr(o, name, v)
@@ -1563,6 +1664,8 @@ class Frame:
         self.set_item(nid, v, o, k, NODES[nid].kids(self))
 
     def set_item(self, nid, v, o, k, evs):
+        if type(v) not in ATOM:
+            evs = (fresh(evs[0], v), *evs[1:])
         ev = [nid, "set", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
         t = type(o)
         if t is list or t is deque:
@@ -1585,6 +1688,7 @@ class Frame:
         else:
             invoke(ev, operator.setitem, (o, k, v), NOKW, (evs[1], evs[2], evs[0]), NOKW, o, evs[1])
             ev[S] = evs[0]
+            changed(o, ev, evs)
             if is_a(o, dict):
                 put_dict(o, k, v, ev, evs[2], False, nid, self.ctl)
             elif is_a(o, list) and type(k) is int:
@@ -1746,11 +1850,13 @@ class Frame:
         else:
             w = None
         n = tick()
-        c = self.ctl if nd.info else self.cs[d - 1]
+        c = self.cs[d - 1]
+        if nd.info and self.ctl is not c:  # a loop that can end early: earlier rounds did not end it
+            w = (w or ()) + (self.ctl,)
         if n > ST.check:
             housekeep(n)
         if ST.full:
-            c = None
+            c = w = None
         self.cs[d] = self.ctl = [nid, "test", evs, None, v, c, None, n, None, w]
         return v
 
@@ -1765,9 +1871,8 @@ class Frame:
             self.lq = e
             yield self.lx
             i += 1
-        if nd.info[1]:
-            c = self.ctl
-        self.ctl = [nid, "end", (e,), None, i, c, None, tick(), None, (current(o),)]
+        w = (current(o),) if self.ctl is c else (current(o), self.ctl)
+        self.ctl = [nid, "end", (e,), None, i, c, None, tick(), None, w]
 
     def ia(self, nid, o):
         self.lq = NODES[nid].kids(self)[0]
@@ -1781,12 +1886,13 @@ class Frame:
         shape, brk = nd.info
         x, e = self.lx, self.le
         n = tick()
-        c = self.ctl if brk else self.cs[d - 1]
+        c = self.cs[d - 1]
+        w = (self.ctl,) if brk and self.ctl is not c else None
         if n > ST.check:
             housekeep(n)
         if ST.full:
-            c = e = None
-        ev = [nid, "iter", (self.lq,), e, snap(x), c, self.li, n, None, None]
+            c = e = w = None
+        ev = [nid, "iter", (self.lq,), e, snap(x), c, self.li, n, None, w]
         if type(shape) is tuple:
             self.v[shape[0]] = ev
         elif type(shape) is list:
@@ -1925,8 +2031,11 @@ class Frame:
         if evs is None:
             c = c or ST.opq
             evs = []
+            if c is not None and fn.name == "__post_init__" and params:
+                fields_from_args(c.ev, params[0], type(params[0]), (), c)
             for p in params:
-                evs.append(c.find(p) if c is not None else None)
+                e = c.find(p) if c is not None else None
+                evs.append(getattr(p, "__hc__", None) if e is None and is_a(p, BaseException) else e)
             if c is not None:
                 if None in evs:
                     w = tuple([e for e in c.aevs if e is not None])
@@ -1951,12 +2060,13 @@ class Frame:
 
     def re(self, nid, v):
         evs = NODES[nid].kids(self)
+        if type(v) not in ATOM:
+            evs = (fresh(evs[0], v),)
         r = [nid, "ret", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
         ST.lr = (v, r)
-        if NODES[nid].info:  # a coroutine; what it gives may arrive in a list, by way of asyncio.gather
-            if len(ST.gave) > 1000:
-                ST.gave.clear()
-            ST.gave[id(v)] = (v, r)
+        if NODES[nid].info or get_ident() != ST.thread:
+            # A coroutine or another thread: the result may arrive by way of asyncio.gather or a future.
+            hand_over(v, r)
         return v
 
     def yv(self, nid, v):
@@ -1965,7 +2075,12 @@ class Frame:
         return v
 
     def yr(self, nid, v):
-        self.s.append([nid, "sent", (), None, snap(v), self.ctl, None, tick(), None, None])
+        src = None
+        if ST.sent is not None:
+            if ST.sent[0] is v:
+                src = ST.sent[1]
+            ST.sent = None
+        self.s.append([nid, "sent", (), src, snap(v), self.ctl, None, tick(), None, None])
         return v
 
     def yi(self, nid, v):
@@ -2004,16 +2119,19 @@ class Frame:
     def c(self, nid, func, /, *a, **k):
         nd = NODES[nid]
         evs = nd.kids(self)
-        ev = [nid, "call", evs, None, None, self.ctl, None, tick(), None, None]
         n, names, star = nd.info
         if not star:
+            evs = fresh_all(evs, a, 1)
             if names:
+                evs = fresh_all(evs, k.values(), 1 + n)
                 aevs = evs[1 : 1 + n]
                 kevs = dict(zip(names, evs[1 + n :]))
             else:
                 aevs = evs[1:]
                 kevs = NOKW
+            ev = [nid, "call", evs, None, None, self.ctl, None, tick(), None, None]
         else:
+            ev = [nid, "call", evs, None, None, self.ctl, None, tick(), None, None]
             aevs, kevs = spread(ev, evs, n, names)
         r = call(self, ev, func, a, k, aevs, kevs)
         if ev[V] is None:
@@ -2024,16 +2142,19 @@ class Frame:
     def cm(self, nid, o, name, /, *a, **k):
         nd = NODES[nid]
         evs = nd.kids(self)
-        ev = [nid, "call", evs, None, None, self.ctl, None, tick(), None, None]
         n, names, star = nd.info
         if not star:
+            evs = fresh_all(evs, (o.obj if type(o) is Bound else o, *a))
             if names:
+                evs = fresh_all(evs, k.values(), 1 + n)
                 aevs = evs[1 : 1 + n]
                 kevs = dict(zip(names, evs[1 + n :]))
             else:
                 aevs = evs[1:]
                 kevs = NOKW
+            ev = [nid, "call", evs, None, None, self.ctl, None, tick(), None, None]
         else:
+            ev = [nid, "call", evs, None, None, self.ctl, None, tick(), None, None]
             aevs, kevs = spread(ev, evs, n, names)
         fn = None
         if type(o) is Bound:
@@ -2145,6 +2266,7 @@ class Frame:
 MARK = ["mark"]
 new_frame = object.__new__
 GENS = {}
+MAIN = Frame()  # the frame of the program's main module; run.py puts it here
 GENERATOR = types.GeneratorType
 
 
@@ -2360,6 +2482,19 @@ def opaque(F, ev, func, a, k, aevs, kevs, self_=None, sev=None):
     return r
 
 
+CHANGES = tuple("set add put push insert update append extend execute read_ load write register feed remove delete fill sort".split())
+
+
+def changed(o, ev, evs):
+    """Notes a change to an object whose insides we do not know, such as an array or a database connection."""
+    if type(o) in PLAIN or is_a(o, (list, dict, set)):
+        return
+    d = attrs_of(o, True)
+    old = d.get("*")
+    e = [ev[N], "mut", tuple(evs), None, None, ev[C], None, tick(), None, (old[1],) if old else None]
+    d["*"] = (None, e)
+
+
 class Bound:
     """An object, and the method of it that is about to be called."""
 
@@ -2380,17 +2515,32 @@ def call_method(F, ev, o, name, a, k, aevs, kevs, oe, fn=None):
     f = getattr(o, name) if fn is None else fn
     ft = type(f)
     if ft is METHOD:
-        r = invoke(ev, f, a, k, aevs, kevs, f.__self__, oe)
-        if type(r) in STARTED:
-            started(r, ev, a, k, aevs, kevs, f.__self__, oe)
-        return r
-    if ft is BUILTIN:
+        if "__hc0__" in getattr(f.__func__, "__globals__", ()):
+            r = invoke(ev, f, a, k, aevs, kevs, f.__self__, oe)
+            if type(r) in STARTED:
+                started(r, ev, a, k, aevs, kevs, f.__self__, oe)
+            return r
+    if ft is BUILTIN or ft is METHOD:
         w = whole(o, oe, ev[N], F.ctl)
         r = opaque(F, ev, f, a, k, aevs, kevs, o, oe)
+        if type(r) in STARTED:
+            started(r, ev, a, k, aevs, kevs, f.__self__, oe)
         if w is not oe and w is not None:
             ev[W] = (ev[W] or ()) + (w,)
+        if t not in PLAIN and (r is None or name.startswith(CHANGES)):
+            changed(o, ev, (None, *aevs, *kevs.values()))
         return r
-    return call(F, ev, f, a, k, aevs, kevs)
+    r = call(F, ev, f, a, k, aevs, kevs)
+    if name == "__init__" and is_a(getattr(f, "__self__", None), BaseException):
+        message(f.__self__, a, aevs, ev)  # super().__init__("what went wrong")
+    return r
+
+
+def message(o, args, aevs, ev):
+    """Notes where the arguments of an exception came from."""
+    if args and len(o.args) == len(args) and all(x is y for x, y in zip(o.args, args)):
+        es = tuple(aevs)
+        attrs_of(o, True).setdefault("args", (o.args, [ev[N], "tuple", es, None, snap(o.args), ev[C], None, tick(), es, None]))
 
 
 TM = {}  # type -> {method name: model}, for the types themselves; models.py fills it
@@ -2403,6 +2553,8 @@ def method_model(t, name):
         d = {}
         if t in TM:
             d = TM[t]
+        elif t.__module__ == "asyncio.queues":  # not imported unless the program does
+            d = next((m for x, m in TM.items() if x.__module__ == "queue"), d)
         else:
             for base in (t.__mro__ or ()) if isinstance(t, type) else ():
                 if base in TM:
@@ -2495,7 +2647,16 @@ def getitem(ev, o, k, evs):
             ev[S] = elem(o, k + len(o) if k < 0 else k, r, evs[0])
         elif is_a(o, list) and type(k) is int:
             ev[S] = elem(o, k + len(o) if k < 0 else k, r, evs[0])
+        else:
+            unknown(ev, o, evs[0])
     return r
+
+
+def unknown(ev, o, e):
+    """What was read out of an object we know nothing about depends on what was done to it."""
+    d = attrs_of(o)
+    if d and "*" in d:
+        ev[W] = (ev[W] or ()) + (whole(o, e, ev[N], ev[C]),)
 
 
 def getslice(ev, o, k, evs):
@@ -2522,7 +2683,10 @@ def getslice(ev, o, k, evs):
         return r
     if t in PLAIN:
         return o[k]
-    return invoke(ev, operator.getitem, (o, k), NOKW, (evs[0], None), NOKW, o, evs[0])
+    r = invoke(ev, operator.getitem, (o, k), NOKW, (evs[0], None), NOKW, o, evs[0])
+    if ev[S] is None and ev[X] is None:
+        unknown(ev, o, evs[0])
+    return r
 
 
 def binary(ev, fn, sym, a, b, evs, F, inplace=False):
@@ -2536,7 +2700,7 @@ def binary(ev, fn, sym, a, b, evs, F, inplace=False):
             wa, wb = whole(a, evs[0], ev[N], ev[C]), whole(b, evs[1], ev[N], ev[C])
             ev[W] = (wa, wb)
         return r
-    if ta is str:
+    if ta is str and (tb is str or sym not in TESTS):
         r = fn(a, b)
         if sym == "+":
             n = len(a)
