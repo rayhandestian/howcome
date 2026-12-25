@@ -35,6 +35,24 @@ def test_price(n, want):
 
 def test_error():
     int("4x")
+
+def test_lines():
+    word = "nut"
+    assert (
+        word.upper() ==
+        word.title()
+    ), (
+        "no " +
+        word.lower()
+    )
+
+def test_more_lines():
+    word = "nut"
+    assert(word
+        .upper()
+        .isupper() and price(
+            1, 2
+        ) == 3)
 """
 UNITTEST = """import unittest
 from shop import price

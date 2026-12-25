@@ -110,9 +110,11 @@ An explanation that is sometimes wrong is worse than none, so a large part of th
 
 **Does the program still do the same thing?** Half of [TheAlgorithms/Python](https://github.com/TheAlgorithms/Python) was run with and without howcome: 604 programs that print the same thing twice. 586 of them printed exactly the same when recorded. 16 were not done after two and a half minutes. The other 2 differ from run to run: one prints how long it took, one a set of objects.
 
-Then the test suites of 14 libraries, among them Jinja, attrs, cachetools and boltons, with the library and its tests both recorded. Of 8,562 tests, 11 come out differently: 7 measure time or memory, and 4 look at who still refers to an object. CPYTHON_SENTENCE Tracebacks are the same down to the carets, on Python 3.10 to 3.14.
+Then the test suites of 14 libraries, among them Jinja, attrs, cachetools and boltons, with the library and its tests both recorded. Of 8,562 tests, 11 come out differently: 7 measure time or memory, and 4 look at who still refers to an object. CPYTHON_SENTENCE
 
-**Are the answers true?** There is a way to find out without trusting howcome. Change one literal in a program, run it with plain Python, and see which words of the output changed. For each of those, howcome's answer, recorded before the change, has to name that literal. This was done with programs that had played no part in the development, every fifth one of the same collection. 557 literals were changed, 986 words came out different, and the answers named the literal for 984 of them. The other two were an element that a slice had moved, which is fixed, and a value whose place in a stream depended on earlier ones, which is not.
+163 small programs in [`tests/errors.txt`](tests/errors.txt), most of them with a mistake in them, have to give the same output and the same traceback as without howcome, down to the carets, on Python 3.10 to 3.14.
+
+**Are the answers true?** There is a way to find out without trusting howcome. Change one literal in a program, run it with plain Python, and see which words of the output changed. For each of those, howcome's answer, recorded before the change, has to name that literal. This was done with every fifth program of the same collection, parts of which had been used during development. 557 literals were changed, 986 words came out different, and the answers named the literal for 984 of them. The other two were an element that a slice had moved, which is fixed, and a value whose place in a stream depended on the ones before it, which is not.
 
 36 more programs in [`tests/programs`](tests/programs) go through the common parts of the standard library, and are checked the same way with every run of the tests. They have six known misses, such as a file name that comes back from `os.listdir`.
 
@@ -127,7 +129,7 @@ Then the test suites of 14 libraries, among them Jinja, attrs, cachetools and bo
 - **It sees only your code.** Files beside the program are recorded. Installed packages and C code are not, so a result of `numpy` is said to come from all that went in. About 250 builtins, methods and library functions are modelled exactly.
 - **Text that a library prints by itself** is linked to the call that printed it, and no further.
 - **The numbered trail is one path among many.** Where a value has several causes, howcome guesses which one you want ([how](docs/HOW-IT-WORKS.md#which-way-the-trail-goes)). All the others are underlined, one click away.
-- **Programs that look at themselves** can tell that they are recorded, for instance by reading their own bytecode or frames.
+- **Programs that look at themselves** can tell that they are recorded: by their own bytecode or frames, by how much memory they use, or by when exactly an object is freed.
 
 ## How it works
 

@@ -36,6 +36,10 @@ About 250 builtins, methods and library functions have a *model* that says which
 
 Files beside the program are recorded, and installed packages are not.
 
+## Threads
+
+`xs.append(x)` is a single step in Python: no other thread ever sees it half done. Recorded, it is a few dozen steps. So while a program is recorded, Python is told not to switch threads by itself. They take turns between two recorded operations, or when one of them waits for something.
+
 ## Conditions, and things that did not happen
 
 Every event knows the test, loop round or call it happened under. That is the pink "only because" in an answer.
@@ -59,6 +63,8 @@ It works for output too. If a loop looks for something, and `return -1` or an `e
 ## Errors and failing tests
 
 A traceback is printed by Python, not by your program, and what it says is only text by then. So howcome remembers where the message of every exception came from, and looks for that message in what gets printed.
+
+The recorder's own frames are taken out of every traceback. The generated code carries the positions of the original, so the lines and the little carets under them are the ones that plain Python shows.
 
 pytest needs one more step, because it rewrites `assert` statements itself, to be able to show both sides. howcome records what pytest made of the test. The 20.2 in `assert 20.2 == 17.0` is then the value that was compared, and not a piece of text.
 

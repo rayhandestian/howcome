@@ -143,9 +143,9 @@ def head(at):
 
 def from_name(e, attr):
     """Where Python sees e, a method call or attr itself: from the line on which the attribute's name is."""
-    if attr.end_lineno == e.lineno:
-        return e
     col = attr.end_col_offset - len(attr.attr)
+    if attr.end_lineno == e.lineno or col < 0:  # pytest gives all of an assert the position of its start
+        return e
     return ast.Pass(lineno=attr.end_lineno, col_offset=col, end_lineno=e.end_lineno, end_col_offset=e.end_col_offset)
 
 
