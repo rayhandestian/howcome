@@ -1,0 +1,10 @@
+html, body { margin: 0; height: 100%; }
+body { background: #cfd8d6; color: #17282d; }
+@media (prefers-color-scheme: dark) { body { background: #0e1719; color: #dde9e6; } }
+.top { display: flex; align-items: baseline; gap: 12px; padding: 12px 20px 10px; font: 400 14px/1.4 "Plex Sans", system-ui, sans-serif; }
+.top b { font: 600 17px/1 "Plex Mono", ui-monospace, monospace; letter-spacing: -0.02em; }
+.top a { color: inherit; text-decoration: none; }
+.top span { opacity: 0.75; }
+body { display: flex; flex-direction: column; }
+#hc { flex: 1; min-height: 0; padding: 0 20px 16px; container-type: size; }
+@media (max-width: 700px) { body, html { height: auto; } #hc { flex: none; container-type: normal; padding: 0 12px 24px; } .top { padding: 12px; } }

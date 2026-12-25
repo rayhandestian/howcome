@@ -1,0 +1,236 @@
+"""Runs a program with recording on."""
+
+import gc
+import importlib.abc
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import traceback
+import types
+
+from . import models, rewrite
+from . import runtime as rt
+from .models import FILES_IN, OUTF, StdinFile, Tee, stdin_source
+from .runtime import ATTR, MODF, SH, ST, Frame, Source
+
+SKIP = (os.sep + "site-packages" + os.sep, os.sep + "dist-packages" + os.sep, os.sep + "lib" + os.sep + "python")
+
+
+class Finder(importlib.abc.MetaPathFinder):
+    """Records modules that live beside the program, and leaves installed ones alone."""
+
+    def __init__(self, roots):
+        self.roots = [os.path.realpath(r) + os.sep for r in roots]
+        self.busy = False
+
+    def mine(self, path):
+        p = os.path.realpath(path)
+        return any(p.startswith(r) for r in self.roots) and not any(s in p for s in SKIP)
+
+    def find_spec(self, name, path, target=None):
+        if name.partition(".")[0] == "howcome":
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name, path, target)
+        if spec is None or not isinstance(spec.loader, importlib.machinery.SourceFileLoader):
+            return None
+        if not spec.origin or not self.mine(spec.origin):
+            return None
+        spec.loader = Loader(spec.loader.name, spec.loader.path)
+        return spec
+
+
+class Loader(importlib.machinery.SourceFileLoader):
+    def exec_module(self, module):
+        with open(self.path, "rb") as f:
+            source = importlib.util.decode_source(f.read())
+        code, _ = rewrite.rewrite(source, self.path)
+        LINES[0].ran.setdefault(self.path, set())
+        install(module)
+        exec(code, module.__dict__)
+
+
+def install(module):
+    """Gives a module the frame its rewritten code refers to."""
+    f = Frame()
+    module.__dict__["__hc0__"] = f
+    MODF[id(module)] = f
+    KEEP.append(module)
+    return f
+
+
+KEEP = []
+LINES = [None]
+
+
+def hide_recorder():
+    """Makes the traceback module leave out the recorder's frames, for programs that print tracebacks themselves."""
+    undo = []
+    for name in ("walk_tb", "_walk_tb_with_full_positions"):
+        old = getattr(traceback, name, None)
+        if old is None:
+            continue
+
+        def walk(tb, old=old):
+            for item in old(tb):
+                if not item[0].f_code.co_filename.startswith(rt.HERE):
+                    yield item
+
+        setattr(traceback, name, walk)
+        undo.append((name, old))
+    return lambda: [setattr(traceback, name, old) for name, old in undo]
+
+
+class Lines:
+    """Which lines ran. sys.monitoring reports each line once and is then as good as free (Python 3.12 and later)."""
+
+    TOOL = 4
+
+    def __init__(self):
+        self.ran = {}
+        self.on = False
+
+    def start(self):
+        m = getattr(sys, "monitoring", None)
+        if m is None or m.get_tool(self.TOOL) is not None:
+            return
+        m.use_tool_id(self.TOOL, "howcome")
+
+        def line(code, n):
+            if code.co_filename in self.ran:
+                self.ran[code.co_filename].add(n)
+            return m.DISABLE
+
+        m.register_callback(self.TOOL, m.events.LINE, line)
+        m.set_events(self.TOOL, m.events.LINE)
+        self.on = True
+
+    def stop(self):
+        if self.on:
+            m = sys.monitoring
+            m.set_events(self.TOOL, 0)
+            m.register_callback(self.TOOL, m.events.LINE, None)
+            m.free_tool_id(self.TOOL)
+            m.restart_events()
+
+
+class Result:
+    """What a recorded run left behind."""
+
+    def __init__(self):
+        self.outs = {}
+        self.srcs = []
+        self.error = None  # (exception, its event)
+        self.code = 0
+        self.exited = False  # by sys.exit()
+        self.events = 0
+        self.lost_at = None
+
+
+def reset():
+    from .nodes import reset as reset_nodes
+
+    reset_nodes()
+    rewrite.GUARDS.clear()
+    for d in (SH, ATTR, MODF, FILES_IN, OUTF, rt.STARTS, rt.CACHES, rt.GENS, models.BUFS, models.WR, models.SOURCES):
+        d.clear()
+    KEEP.clear()
+    models.Stdin.src = None
+    old = ST.budget
+    ST.__init__()
+    ST.budget = old
+    ST.check = rt.tick() + 50_000
+    ST.argv = None
+
+
+def setup_argv(argv):
+    es = []
+    for i, a in enumerate(argv):
+        src = Source("command line" if i else "program name", a)
+        if i:
+            src.name = f"argument {i}"
+        es.append([0, "input", (), None, a, None, ("in", src.id, 0, len(a)), rt.tick(), None, None])
+    ST.argv = [0, "argv", tuple(es), None, rt.snap(sys.argv), None, None, rt.tick(), None, None]
+    rt.new_list(sys.argv, es, ST.argv)
+
+
+def run(source, path, argv=(), name="__main__", roots=None, package=None):
+    """Runs source as a program. Output goes to the real sys.stdout as usual, and is recorded."""
+    reset()
+    first = rt.tick()
+    result = Result()
+    stdout, stderr, old_argv, old_main = sys.stdout, sys.stderr, sys.argv, sys.modules.get("__main__")
+    limit = sys.getrecursionlimit()
+    finder = Finder(roots or [os.path.dirname(os.path.abspath(path))])
+    lines = LINES[0] = Lines()
+    lines.ran[path] = set()
+    module = types.ModuleType(name)
+    module.__file__ = path
+    module.__builtins__ = __builtins__
+    module.__package__ = package
+    result.module = module
+    sys.argv = [path, *argv]
+    setup_argv(sys.argv)
+    try:
+        code, _ = rewrite.rewrite(source, path)
+    except SyntaxError as e:
+        sys.argv = old_argv
+        result.error = (e, None)
+        result.code = 1
+        return result
+    f = install(module)
+    sys.stdout, sys.stderr = Tee(stdout, "stdout"), Tee(stderr, "stderr")
+    OUTF.clear()
+    if sys.stdin is not None and sys.stdin is sys.__stdin__:
+        try:
+            FILES_IN[id(sys.stdin)] = StdinFile(sys.stdin, stdin_source())
+            stdin_source()
+        except TypeError:
+            pass
+    sys.modules["__main__"] = module
+    sys.meta_path.insert(0, finder)
+    show_recorder = hide_recorder()
+    sys.setrecursionlimit(max(limit * 3, 3000))
+    collecting = gc.isenabled()
+    gc.disable()
+    lines.start()
+    try:
+        exec(code, module.__dict__)
+    except SystemExit as e:
+        c = e.code
+        result.exited = True
+        result.code = c if isinstance(c, int) else 0 if c is None else 1
+        if c is not None and not isinstance(c, int):
+            text = str(c) + "\n"
+            ev = rt.exception_event(e)
+            stderr.write(text)
+            models.emit("stderr", text, ev)
+    except BaseException as e:
+        ev = rt.exception_event(e)
+        rt.clean_traceback(e)
+        if e.__traceback__ is not None and e.__traceback__.tb_frame.f_code.co_filename == __file__:
+            e.__traceback__ = e.__traceback__.tb_next
+        result.error = (e, ev)
+        result.code = 1
+    finally:
+        lines.stop()
+        if collecting:
+            gc.enable()
+        sys.setrecursionlimit(limit)
+        sys.meta_path.remove(finder)
+        show_recorder()
+        for g in (sys.stdout, sys.stderr):
+            try:
+                g.flush()
+            except (OSError, ValueError):
+                pass
+        sys.stdout, sys.stderr, sys.argv = stdout, stderr, old_argv
+        if old_main is not None:
+            sys.modules["__main__"] = old_main
+    result.frame = f
+    result.ran = lines.ran if lines.on else None
+    result.outs = ST.outs
+    result.srcs = ST.srcs
+    result.events = rt.tick() - first
+    result.lost_at = ST.lost_at
+    return result

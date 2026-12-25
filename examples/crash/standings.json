@@ -1,0 +1,9 @@
+{
+  "season": 2026,
+  "teams": [
+    {"name": "Otters", "won": 7, "lost": 3},
+    {"name": "Herons", "won": 5, "lost": 5},
+    {"name": "Newts", "won": 0, "lost": 0},
+    {"name": "Badgers", "won": 2, "lost": 8}
+  ]
+}

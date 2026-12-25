@@ -1,0 +1,2148 @@
+"""What the builtins and parts of the standard library do with the values they are given.
+
+A model does the real thing, usually by calling the real function, and notes on
+the call's event which operand the result came from. Functions without a model
+still work: their result then simply depends on everything that went in.
+"""
+
+import builtins
+import collections
+import copy
+import csv
+import heapq
+import io
+import itertools
+import json
+import operator
+import os
+import pathlib
+import re
+import sys
+import weakref
+from collections import Counter, OrderedDict, defaultdict, deque
+
+from . import runtime as rt
+from . import text
+from .runtime import (
+    ATOM,
+    C,
+    DICTS,
+    E,
+    FILES_IN,
+    MODELS,
+    N,
+    NOKW,
+    NUM,
+    P,
+    PLAIN,
+    S,
+    SH,
+    ST,
+    TM,
+    V,
+    W,
+    X,
+    Call,
+    FileIn,
+    It,
+    Shadow,
+    Source,
+    all_elems,
+    call,
+    current,
+    dict_get,
+    file_in,
+    hk,
+    invoke,
+    key_event,
+    new_dict,
+    new_list,
+    pairs,
+    snap,
+    sync,
+    tick,
+    whole,
+)
+
+def model(*fs):
+    def deco(m):
+        for f in fs:
+            MODELS[f] = m
+        return m
+
+    return deco
+
+
+def gather(o, e, F, ev):
+    """Everything an iterable gives: values and events."""
+    if o.__class__ is list or o.__class__ is tuple:
+        es = all_elems(o, e)
+        if None in es:
+            nid, ctl = ev[N], F.ctl
+            es = [
+                x if x is not None else [nid, "item", (e,), None, snap(v), ctl, i, tick(), None, None]
+                for i, (x, v) in enumerate(zip(es, o))
+            ]
+        return o, es
+    vals, es = [], []
+    for v, x in pairs(o, e, F, ev[N]):
+        vals.append(v)
+        es.append(x)
+    return vals, es
+
+
+def call_key(F, ev, key, vals, es):
+    """key(x) for every x: the results and their events."""
+    keys, kes = [], []
+    for v, e in zip(vals, es):
+        x = [ev[N], "callback", (None, e), None, None, F.ctl, None, tick(), None, None]
+        r = call(F, x, key, (v,), NOKW, (e,), NOKW)
+        x[V] = snap(r)
+        keys.append(r)
+        kes.append(x)
+    return keys, kes
+
+
+# -- plain functions ---------------------------------------------------------
+
+
+@model(
+    int, float, bool, complex, abs, round, ord, chr, hex, bin, oct, divmod, pow, hash, id, callable, isinstance, issubclass,
+    hasattr, type, ascii, memoryview, object, sys.exit, sys.getsizeof, sys.getrecursionlimit,
+)  # fmt: skip
+def m_plain(F, ev, func, a, k, aevs, kevs):
+    for x in a:
+        if x.__class__ not in ATOM:
+            if func is type and type(x) is It:
+                return x._cls
+            if func in (type, isinstance, id, callable, hasattr, issubclass, object):
+                r = func(*a, **k)
+                ST.lr = None
+                return r
+            return invoke(ev, func, a, k, aevs, kevs, a[0], aevs[0])
+    return func(*a, **k)
+
+
+@model(len)
+def m_len(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 1 or k:
+        return len(*a, **k)
+    o = a[0] if len(a) == 1 else None
+    if o.__class__ in rt.PLAIN:
+        ev[W] = (current(o),)
+        return len(o)
+    r = invoke(ev, len, a, k, aevs, kevs, o, aevs[0] if aevs else None)
+    return r
+
+
+@model(str)
+def m_str(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 1 or k:
+        return rt.opaque(F, ev, func, a, k, aevs, kevs)
+    r, e = text.text_of(a[0], aevs[0], F, ev[N])
+    if e is not None:
+        if a[0].__class__ is str:
+            ev[X] = [(0, len(r), e, 0)] if r else []
+        else:
+            ev[X], ev[S], ev[W] = e[X], e[S], e[W]
+    return r
+
+
+@model(repr)
+def m_repr(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 1 or k:
+        return repr(*a, **k)
+    r, ev[X] = text.repr_of(a[0], aevs[0], F, ev[N])
+    return r
+
+
+@model(format)
+def m_fmt(F, ev, func, a, k, aevs, kevs):
+    if not 0 < len(a) <= 2 or k:
+        return format(*a, **k)
+    return text.formatted(ev, a[0], -1, a[1] if len(a) > 1 else "", aevs[0], F)
+
+
+@model(getattr)
+def m_getattr(F, ev, func, a, k, aevs, kevs):
+    if len(a) < 2 or a[1].__class__ is not str:
+        return getattr(*a)
+    o, name = a[0], a[1]
+    ST.lr = None
+    r = getattr(*a)
+    lr = ST.lr
+    ST.lr = None
+    if lr is not None and lr[0] is r:
+        ev[S] = lr[1]
+    elif o.__class__ is rt.MODULE and id(o) in rt.MODF:
+        ev[S] = rt.MODF[id(o)].v.get(name)
+    else:
+        ev[S] = rt.attr_event(o, name, r)
+        if ev[S] is None and len(a) > 2 and r is a[2]:
+            ev[S] = aevs[2]
+    return r
+
+
+@model(setattr)
+def m_setattr(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 3 or a[1].__class__ is not str:
+        return setattr(*a)
+    F.set_attr(ev[N], a[2], a[0], a[1], (aevs[2], aevs[0]))
+
+
+@model(sum)
+def m_sum(F, ev, func, a, k, aevs, kevs):
+    if not a:
+        return sum(*a, **k)
+    vals, es = gather(a[0], aevs[0], F, ev)
+    start = a[1:] or ((k["start"],) if "start" in k else ())
+    ev[X] = ("el", es)
+    ev[W] = (current(a[0]),)
+    if all([v.__class__ in NUM for v in vals]):
+        return sum(vals, *start)
+    r = invoke(ev, sum, (vals,) + tuple(start), NOKW, aevs)
+    if r.__class__ is list:
+        flat = []
+        for v, e in zip(vals, es):
+            flat += all_elems(v, e) if v.__class__ is list else []
+        new_list(r, flat if len(flat) == len(r) else [None] * len(r), ev)
+    elif r.__class__ is tuple:
+        flat = []
+        for v, e in zip(vals, es):
+            flat += all_elems(v, e) if isinstance(v, tuple) else []
+        ev[E] = tuple(flat) if len(flat) == len(r) else None
+    return r
+
+
+@model(min, max)
+def m_extreme(F, ev, func, a, k, aevs, kevs):
+    if not a or not set(k) <= {"key", "default"}:
+        return func(*a, **k)
+    if len(a) == 1:
+        vals, es = gather(a[0], aevs[0], F, ev)
+        if not vals:
+            if "default" in k:
+                ev[S] = kevs.get("default")
+                ev[W] = (current(a[0]),)
+            return func([], **k)
+    else:
+        vals, es = a, aevs
+    key = k.get("key")
+    if key is not None:
+        keys, kes = call_key(F, ev, key, vals, es)
+    else:
+        keys, kes = vals, es
+    i = func(range(len(vals)), key=keys.__getitem__)
+    ST.lr = None
+    ev[S] = es[i]
+    ev[W] = tuple(kes)
+    return vals[i]
+
+
+@model(any, all)
+def m_any(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 1 or k:
+        return func(*a, **k)
+    stop = func is any
+    seen = []
+    for v, e in pairs(a[0], aevs[0], F, ev[N]):
+        seen.append(e)
+        if (True if v else False) is stop:
+            break
+    else:
+        stop = not stop
+    ST.lr = None
+    ev[X] = ("el", seen)
+    return stop
+
+
+def sort(F, ev, vals, es, k):
+    """The order that sorting gives, as (values, events)."""
+    key, reverse = k.get("key"), k.get("reverse", False)
+    if key is not None:
+        keys, kes = call_key(F, ev, key, vals, es)
+    else:
+        keys, kes = vals, es
+    n = len(vals)
+    outer = ST.opq
+    ST.opq = Call(ev, (vals,), NOKW, (None,), NOKW)
+    try:
+        order = sorted(range(n), key=keys.__getitem__, reverse=reverse)
+    finally:
+        ST.opq = outer
+        ST.lr = None
+    nid, ctl = ev[N], F.ctl
+    order_ev = [nid, "order", (), None, None, ctl, None, tick(), None, tuple(kes)]
+    out = [
+        [nid, "sorted", (es[i],), es[i], es[i][V] if es[i] is not None else snap(vals[i]), ctl, j, tick(), None, (order_ev,)]
+        for j, i in enumerate(order)
+    ]
+    ev[W] = (ev[W] or ()) + (order_ev,)
+    return [vals[i] for i in order], out
+
+
+@model(sorted)
+def m_sorted(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 1 or not set(k) <= {"key", "reverse"}:
+        return sorted(*a, **k)
+    vals, es = gather(a[0], aevs[0], F, ev)
+    ev[W] = (current(a[0]),)
+    r, es = sort(F, ev, vals, es, k)
+    new_list(r, es, ev)
+    return r
+
+
+@model(list)
+def m_list(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 1 or k:
+        r = list(*a, **k)
+        new_list(r, [], ev)
+        return r
+    vals, es = gather(a[0], aevs[0], F, ev)
+    r = list(vals)
+    ev[W] = (current(a[0]),)
+    new_list(r, es, ev)
+    return r
+
+
+@model(tuple)
+def m_tuple(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 1 or k:
+        return tuple(*a, **k)
+    vals, es = gather(a[0], aevs[0], F, ev)
+    ev[W] = (current(a[0]),)
+    if a[0].__class__ is tuple:
+        ev[S] = aevs[0]
+        return a[0]
+    ev[E] = tuple(es)
+    return tuple(vals)
+
+
+@model(set, frozenset)
+def m_set(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 1 or k:
+        r = func(*a, **k)
+        new_dict(r, {}, ev)
+        return r
+    vals, es = gather(a[0], aevs[0], F, ev)
+    r = func(vals)
+    ev[W] = (current(a[0]),)
+    d = {}
+    for v, e in zip(vals, es):
+        d.setdefault(hk(v), e)
+    new_dict(r, d, ev)
+    return r
+
+
+def dict_items(F, ev, a, k, aevs, kevs):
+    """The entries that dict(...) or .update(...) add: [(key, value, value event, key event)]."""
+    out = []
+    if a:
+        o, e = a[0], aevs[0]
+        if isinstance(o, dict):
+            for x, v in o.items():
+                out.append((x, v, dict_get(o, x, v), key_event(o, x)))
+        elif hasattr(o, "keys"):
+            for x in o.keys():
+                out.append((x, o[x], None, None))
+        else:
+            for pair, pe in pairs(o, e, F, ev[N]):
+                if pair.__class__ is not tuple and pair.__class__ is not list:
+                    es = [pe, pe]
+                    pair = tuple(pair)
+                else:
+                    es = all_elems(pair, pe)
+                if len(pair) != 2:
+                    raise ValueError(
+                        f"dictionary update sequence element #{len(out)} has length {len(pair)}; 2 is required"
+                    )
+                out.append((pair[0], pair[1], es[1] or pe, es[0] or pe))
+    for x, v in k.items():
+        out.append((x, v, kevs.get(x), None))
+    return out
+
+
+@model(dict, OrderedDict)
+def m_dict(F, ev, func, a, k, aevs, kevs):
+    if len(a) > 1:
+        return func(*a, **k)
+    items = dict_items(F, ev, a, k, aevs, kevs)
+    r = func([(x, v) for x, v, _, _ in items])
+    if a:
+        ev[W] = (current(a[0]),)
+    d = {}
+    for x, v, e, ke in items:
+        h = hk(x)
+        d[h] = (v, e, d[h][2] if h in d else ke)
+    new_dict(r, d, ev)
+    return r
+
+
+@model(defaultdict)
+def m_defaultdict(F, ev, func, a, k, aevs, kevs):
+    items = dict_items(F, ev, a[1:], k, aevs[1:], kevs)
+    r = func(a[0] if a else None, [(x, v) for x, v, _, _ in items])
+    new_dict(r, {hk(x): (v, e, ke) for x, v, e, ke in items}, ev)
+    return r
+
+
+@model(deque)
+def m_deque(F, ev, func, a, k, aevs, kevs):
+    if not a or not set(k) <= {"maxlen"} or len(a) > 2:
+        r = func(*a, **k)
+        new_list(r, [], ev)
+        return r
+    vals, es = gather(a[0], aevs[0], F, ev)
+    r = func(vals, *a[1:], **k)
+    new_list(r, es[len(es) - len(r) :] if len(r) else [], ev)
+    return r
+
+
+def counts(F, ev, r, vals, es, old=None):
+    """Events for the values of a Counter: each count goes back to everything that was counted."""
+    d = dict(old or {})
+    seen = {}
+    for v, e in zip(vals, es):
+        seen.setdefault(hk(v), (v, []))[1].append(e)
+    nid, ctl = ev[N], F.ctl
+    for h, (v, xs) in seen.items():
+        n = r[v]
+        was = d.get(h)
+        c = [nid, "counted", tuple(xs), None, n, ctl, None, tick(), None, (was[1],) if was else None]
+        d[h] = (n, c, was[2] if was else xs[0])
+    return d
+
+
+@model(Counter)
+def m_counter(F, ev, func, a, k, aevs, kevs):
+    if not a or isinstance(a[0], dict) or k:
+        r = func(*a, **k)
+        if a and isinstance(a[0], dict):
+            new_dict(r, dict(rt.known(a[0])), ev)
+        else:
+            new_dict(r, {}, ev)
+        return r
+    vals, es = gather(a[0], aevs[0], F, ev)
+    r = func(vals)
+    ev[W] = (current(a[0]),)
+    new_dict(r, counts(F, ev, r, vals, es), ev)
+    return r
+
+
+# -- iterators ---------------------------------------------------------------
+
+
+def ours(F, ev, cls, gen, native=None, size=None):
+    r = It(gen, cls)
+    r._size = size
+    r._native = native
+    ev[V] = rt.Snap((cls.__name__, -1, ()))
+    return r
+
+
+@model(enumerate)
+def m_enumerate(F, ev, func, a, k, aevs, kevs):
+    if not 0 < len(a) + len(k) <= 2 or not set(k) <= {"iterable", "start"} or (a and "iterable" in k):
+        return enumerate(*a, **k)
+    o = a[0] if a else k["iterable"]
+    oe = aevs[0] if a else kevs.get("iterable")
+    start = operator.index(a[1] if len(a) > 1 else k.get("start", 0))
+    inner = pairs(o, oe, F, ev[N])
+    se = aevs[1] if len(a) > 1 else kevs.get("start")
+
+    def gen():
+        i = start
+        nid = ev[N]
+        for v, e in inner:
+            c = [nid, "count", (se,), None, i, F.ctl, None, tick(), None, None]
+            t = (i, v)
+            yield t, [nid, "tuple", (c, e), None, snap(t), F.ctl, None, tick(), (c, e), None]
+            i += 1
+
+    return ours(F, ev, enumerate, gen())
+
+
+@model(zip)
+def m_zip(F, ev, func, a, k, aevs, kevs):
+    if not set(k) <= {"strict"}:
+        return zip(*a, **k)
+    its = [pairs(o, e, F, ev[N]) for o, e in zip(a, aevs)]
+    strict = k.get("strict", False)
+
+    def gen():
+        nid = ev[N]
+        if not its:
+            return
+        while True:
+            got = []
+            for i, it in enumerate(its):
+                x = next(it, None)
+                if x is None:
+                    if strict:
+                        if i:
+                            s = " " if i == 1 else "s 1-"
+                            raise ValueError(f"zip() argument {i + 1} is shorter than argument{s}{i}")
+                        for j, other in enumerate(its[1:], 1):
+                            if next(other, None) is not None:
+                                s = " " if j == 1 else "s 1-"
+                                raise ValueError(f"zip() argument {j + 1} is longer than argument{s}{j}")
+                    return
+                got.append(x)
+            t = tuple([x[0] for x in got])
+            es = tuple([x[1] for x in got])
+            yield t, [nid, "tuple", es, None, snap(t), F.ctl, None, tick(), es, None]
+
+    return ours(F, ev, zip, gen())
+
+
+@model(map)
+def m_map(F, ev, func, a, k, aevs, kevs):
+    if len(a) < 2 or k:
+        return map(*a, **k)
+    f = a[0]
+    its = [pairs(o, e, F, ev[N]) for o, e in zip(a[1:], aevs[1:])]
+
+    def gen():
+        nid = ev[N]
+        while True:
+            got = []
+            for it in its:
+                x = next(it, None)
+                if x is None:
+                    return
+                got.append(x)
+            es = tuple([x[1] for x in got])
+            e = [nid, "callback", (None,) + es, None, None, F.ctl, None, tick(), None, None]
+            r = call(F, e, f, tuple([x[0] for x in got]), NOKW, es, NOKW)
+            e[V] = snap(r)
+            yield r, e
+
+    return ours(F, ev, map, gen())
+
+
+@model(filter)
+def m_filter(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 2 or k:
+        return filter(*a, **k)
+    f, o = a
+    inner = pairs(o, aevs[1], F, ev[N])
+
+    def gen():
+        nid = ev[N]
+        for v, e in inner:
+            if f is None:
+                r, c = v, e
+            else:
+                c = [nid, "callback", (None, e), None, None, F.ctl, None, tick(), None, None]
+                r = call(F, c, f, (v,), NOKW, (e,), NOKW)
+                c[V] = snap(r)
+            t = [nid, "test", (c,), None, bool(r), F.ctl, None, tick(), None, None]
+            ST.lr = None
+            if t[V]:
+                yield v, [nid, "put", (e,), e, e[V] if e is not None else snap(v), t, None, tick(), None, None]
+            else:
+                ev[W] = (ev[W] or ()) + (t,) if len(ev[W] or ()) < 200 else ev[W]
+
+    return ours(F, ev, filter, gen())
+
+
+@model(reversed)
+def m_reversed(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 1 or k:
+        return reversed(*a, **k)
+    o = a[0]
+    if o.__class__ in (list, tuple, str, range, deque):
+        vals, es = gather(o, aevs[0], F, ev) if o.__class__ is not str else (o, [e for _, e in pairs(o, aevs[0], F, ev[N])])
+
+        def gen():
+            for i in range(len(vals) - 1, -1, -1):
+                yield vals[i], es[i]
+
+        return ours(F, ev, type(reversed(o)), gen(), size=len(vals))
+    if o.__class__ in rt.DICTS:
+
+        def gen():
+            for x in reversed(o):
+                yield x, key_event(o, x)
+
+        return ours(F, ev, type(reversed(o)), gen())
+    return rt.opaque(F, ev, func, a, k, aevs, kevs)
+
+
+@model(iter)
+def m_iter(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 1 or k:
+        return iter(*a, **k)
+    o = a[0]
+    if o.__class__ in rt.PAIRS:
+        native = iter(o)
+        size = len(o) if hasattr(o, "__len__") else None
+        return ours(F, ev, type(native), pairs(o, aevs[0], F, ev[N]), size=size)
+    if hasattr(o, "__next__"):
+        ev[S] = aevs[0]
+        return iter(o)
+    return invoke(ev, iter, a, k, aevs, kevs, o, aevs[0])
+
+
+@model(next)
+def m_next(F, ev, func, a, k, aevs, kevs):
+    if not 0 < len(a) <= 2 or k:
+        return next(*a, **k)
+    o = a[0]
+    f = file_in(o)
+    ST.ly = ST.lr = None
+    try:
+        r = next(o)
+    except StopIteration:
+        if len(a) > 1:
+            ev[S] = aevs[1]
+            return a[1]
+        raise
+    ly, lr = ST.ly, ST.lr
+    ST.lr = None
+    if f is not None:
+        ev[S] = f.take(r, ev[N], aevs[0], F.ctl)
+    elif ly is not None and ly[0] is r:
+        ev[S] = ly[1]
+    elif lr is not None and lr[0] is r:
+        ev[S] = lr[1]
+    elif isinstance(o, csv.DictReader) and ly is not None:
+        ev[S] = dict_row(o, r, ly, ev, F)
+    return r
+
+
+# -- list, dict, set and deque methods ---------------------------------------
+
+
+def lst(o):
+    """The shadow of a list if it is in step with it as far as one glance can tell; otherwise brought up to date."""
+    s = SH.get(id(o))
+    if s is None or s.obj is not o or len(s.vals) != len(o):
+        return rt.shadow_list(o)
+    return s
+
+
+def put(ev, F, v, e):
+    return [ev[N], "put", (None, e), e, snap(v), F.ctl, None, tick(), None, None]
+
+
+def grew(s, ev, F, es):
+    s.cur = [ev[N], "mut", tuple(es), None, None, F.ctl, None, tick(), None, (s.cur,)]
+
+
+def l_append(F, ev, o, a, k, aevs, kevs, oe):
+    if len(a) != 1:
+        return o.append(*a, **k)
+    s = lst(o)
+    o.append(a[0])
+    if len(o) == len(s.vals):  # a deque that was full
+        s = rt.shadow_list(o)
+        s.evs[-1] = put(ev, F, a[0], aevs[0])
+        return
+    e = put(ev, F, a[0], aevs[0])
+    s.vals.append(a[0])
+    s.evs.append(e)
+    grew(s, ev, F, (e,))
+
+
+def l_extend(F, ev, o, a, k, aevs, kevs, oe):
+    if len(a) != 1:
+        return o.extend(*a, **k)
+    vals, es = gather(a[0], aevs[0], F, ev)
+    vals = list(vals)
+    es = [put(ev, F, v, e) for v, e in zip(vals, es)]
+    s = lst(o)
+    o.extend(vals)
+    s.vals += vals
+    s.evs += es
+    if len(s.vals) != len(o):
+        s.vals, s.evs = s.vals[-len(o) :], s.evs[-len(o) :]
+    grew(s, ev, F, es)
+
+
+def l_insert(F, ev, o, a, k, aevs, kevs, oe):
+    s = lst(o)
+    o.insert(*a, **k)
+    e = put(ev, F, a[1], aevs[1])
+    s.vals.insert(a[0], a[1])
+    s.evs.insert(a[0], e)
+    grew(s, ev, F, (e, aevs[0]))
+
+
+def l_pop(F, ev, o, a, k, aevs, kevs, oe):
+    s = lst(o)
+    r = o.pop(*a, **k)
+    i = a[0] if a else -1
+    x = s.vals.pop(i)
+    e = s.evs.pop(i)
+    ev[S] = e if x is r else None
+    if x is not r:
+        s.vals, s.evs = list(o), [None] * len(o)
+    ev[W] = (s.cur,)
+    grew(s, ev, F, (aevs[0],) if aevs else ())
+    return r
+
+
+def l_popleft(F, ev, o, a, k, aevs, kevs, oe):
+    s = lst(o)
+    r = o.popleft(*a, **k)
+    if s.vals and s.vals[0] is r:
+        ev[S] = s.evs[0]
+    del s.vals[0], s.evs[0]
+    ev[W] = (s.cur,)
+    grew(s, ev, F, ())
+    return r
+
+
+def l_appendleft(F, ev, o, a, k, aevs, kevs, oe):
+    s = lst(o)
+    o.appendleft(*a)
+    e = put(ev, F, a[0], aevs[0])
+    s.vals.insert(0, a[0])
+    s.evs.insert(0, e)
+    if len(s.vals) != len(o):
+        s.vals.pop()
+        s.evs.pop()
+    grew(s, ev, F, (e,))
+
+
+def l_change(name):
+    """remove, reverse, clear, rotate: does it, then matches the elements up again."""
+
+    def m(F, ev, o, a, k, aevs, kevs, oe):
+        s = lst(o)
+        n = len(o)
+        w = whole(o, oe, ev[N], F.ctl, 1) if name == "remove" else None
+        if name == "reverse":
+            o.reverse(*a, **k)
+            s.vals.reverse()
+            s.evs.reverse()
+            return
+        if name == "rotate":
+            by = a[0] if a else 1
+            o.rotate(*a, **k)
+            if n:
+                by %= n
+                s.vals = s.vals[n - by :] + s.vals[: n - by]
+                s.evs = s.evs[n - by :] + s.evs[: n - by]
+            return
+        if name == "remove":
+            try:
+                i = o.index(*a)
+            except (ValueError, TypeError):
+                return o.remove(*a, **k)
+            o.remove(*a, **k)
+            del s.vals[i], s.evs[i]
+        else:
+            o.clear(*a, **k)
+            s.vals, s.evs = [], []
+        ST.lr = None
+        s.cur = [ev[N], "mut", aevs, None, None, F.ctl, None, tick(), None, (s.cur, w)]
+
+    return m
+
+
+def l_sort(F, ev, o, a, k, aevs, kevs, oe):
+    if a or not set(k) <= {"key", "reverse"}:
+        return o.sort(*a, **k)
+    s = lst(o)
+    sync(s, o)
+    es = [
+        e if e is not None else [ev[N], "item", (oe,), None, snap(v), F.ctl, i, tick(), None, None]
+        for i, (v, e) in enumerate(zip(o, s.evs))
+    ]
+    vals, es = sort(F, ev, list(o), es, k)
+    o[:] = vals
+    s.vals, s.evs = list(vals), es
+
+
+def l_copy(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.copy()
+    new_list(r, all_elems(o, oe), ev)
+    ev[W] = (current(o),)
+    return r
+
+
+def l_ask(name):
+    def m(F, ev, o, a, k, aevs, kevs, oe):
+        w = whole(o, oe, ev[N], F.ctl)
+        r = invoke(ev, getattr(o, name), a, k, aevs, kevs)
+        ev[S] = None
+        ev[W] = (w,)
+        return r
+
+    return m
+
+
+TM[list] = {
+    "append": l_append,
+    "extend": l_extend,
+    "insert": l_insert,
+    "pop": l_pop,
+    "sort": l_sort,
+    "copy": l_copy,
+    "remove": l_change("remove"),
+    "reverse": l_change("reverse"),
+    "clear": l_change("clear"),
+    "index": l_ask("index"),
+    "count": l_ask("count"),
+}
+TM[deque] = {
+    "append": l_append,
+    "extend": l_extend,
+    "pop": l_pop,
+    "popleft": l_popleft,
+    "appendleft": l_appendleft,
+    "remove": l_change("remove"),
+    "reverse": l_change("reverse"),
+    "clear": l_change("clear"),
+    "rotate": l_change("rotate"),
+    "index": l_ask("index"),
+    "count": l_ask("count"),
+}
+TM[tuple] = {"index": l_ask("index"), "count": l_ask("count")}
+
+
+def d_get(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.get(*a, **k)
+    if a and a[0] in o:
+        ev[S] = dict_get(o, a[0], r)
+        ev[W] = (key_event(o, a[0]),)
+    else:
+        if len(a) > 1:
+            ev[S] = aevs[1]
+        ev[W] = (current(o),)
+    ST.lr = None
+    return r
+
+
+def d_pop(F, ev, o, a, k, aevs, kevs, oe):
+    here = bool(a) and a[0] in o
+    e = dict_get(o, a[0], o[a[0]]) if here else aevs[1] if len(a) > 1 else None
+    r = o.pop(*a, **k)
+    ev[S] = e
+    ev[W] = (current(o),)
+    if here:
+        s = rt.shadow_dict(o)
+        s.evs.pop(hk(a[0]), None)
+        grew(s, ev, F, aevs[:1])
+    return r
+
+
+def d_popitem(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.popitem(*a, **k)
+    s = rt.shadow_dict(o)
+    x = s.evs.pop(hk(r[0]), None)
+    if x is not None:
+        ev[E] = (x[2], x[1])
+    grew(s, ev, F, ())
+    return r
+
+
+def d_setdefault(F, ev, o, a, k, aevs, kevs, oe):
+    n = len(o)
+    r = o.setdefault(*a, **k)
+    if len(o) != n:
+        e = put(ev, F, r, aevs[1] if len(a) > 1 else None)
+        rt.put_dict(o, a[0], r, e, aevs[0], True, ev[N], F.ctl)
+        ev[S] = e
+    else:
+        ev[S] = dict_get(o, a[0], r)
+        ev[W] = (key_event(o, a[0]),)
+    return r
+
+
+def d_update(F, ev, o, a, k, aevs, kevs, oe):
+    if len(a) > 1:
+        return o.update(*a, **k)
+    if a and a[0].__class__ not in PLAIN and not isinstance(a[0], It) and type(a[0]) is not It:
+        return rt.opaque(F, ev, o.update, a, k, aevs, kevs)
+    for x, v, e, ke in dict_items(F, ev, a, k, aevs, kevs):
+        n = len(o)
+        o[x] = v
+        rt.put_dict(o, x, v, put(ev, F, v, e), ke, len(o) != n, ev[N], F.ctl)
+
+
+def d_view(name):
+    f = getattr(dict, name)
+
+    def m(F, ev, o, a, k, aevs, kevs, oe):
+        r = f(o)
+        SH[id(r)] = Shadow(r, o, None, current(o))
+        ev[W] = (current(o),)
+        return r
+
+    return m
+
+
+def d_copy(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.copy()
+    new_dict(r, dict(rt.known(o)), ev)
+    ev[W] = (current(o),)
+    return r
+
+
+def d_clear(F, ev, o, a, k, aevs, kevs, oe):
+    o.clear()
+    s = rt.shadow_dict(o)
+    s.evs = {}
+    grew(s, ev, F, ())
+
+
+TM[dict] = {
+    "get": d_get,
+    "pop": d_pop,
+    "popitem": d_popitem,
+    "setdefault": d_setdefault,
+    "update": d_update,
+    "items": d_view("items"),
+    "keys": d_view("keys"),
+    "values": d_view("values"),
+    "copy": d_copy,
+    "clear": d_clear,
+}
+
+
+def c_update(F, ev, o, a, k, aevs, kevs, oe):
+    if not a or k or isinstance(a[0], dict):
+        return rt.opaque(F, ev, o.update, a, k, aevs, kevs)
+    vals, es = gather(a[0], aevs[0], F, ev)
+    vals = list(vals)
+    o.update(vals)
+    s = rt.shadow_dict(o)
+    s.evs = counts(F, ev, o, vals, es, s.evs)
+    grew(s, ev, F, ())
+
+
+def c_most_common(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.most_common(*a, **k)
+    s = rt.known(o)
+    order = [ev[N], "order", (), None, None, F.ctl, None, tick(), None, tuple([x[1] for x in s.values()])]
+    es = []
+    for x in r:
+        d = s.get(hk(x[0]))
+        t = (d[2], d[1]) if d is not None and d[0] == x[1] else (None, None)
+        es.append([ev[N], "tuple", t, None, snap(x), F.ctl, None, tick(), t, (order,)])
+    new_list(r, es, ev)
+    ev[W] = (order,)
+    return r
+
+
+TM[Counter] = {n: m for n, m in TM[dict].items() if n not in ("update", "copy")}
+TM[Counter].update(update=c_update, most_common=c_most_common, copy=d_copy)
+TM[OrderedDict] = dict(TM[dict])
+TM[defaultdict] = dict(TM[dict])
+
+
+def s_add(F, ev, o, a, k, aevs, kevs, oe):
+    n = len(o)
+    o.add(*a)
+    if len(o) != n:
+        s = rt.shadow_dict(o)
+        e = put(ev, F, a[0], aevs[0])
+        s.evs[hk(a[0])] = e
+        grew(s, ev, F, (e,))
+
+
+def s_update(F, ev, o, a, k, aevs, kevs, oe):
+    s = rt.shadow_dict(o)
+    new = []
+    for x, xe in zip(a, aevs):
+        vals, es = gather(x, xe, F, ev)
+        o.update(vals)
+        for v, e in zip(vals, es):
+            if hk(v) not in s.evs:
+                s.evs[hk(v)] = p = put(ev, F, v, e)
+                new.append(p)
+    grew(s, ev, F, new)
+
+
+def s_drop(name):
+    def m(F, ev, o, a, k, aevs, kevs, oe):
+        r = getattr(o, name)(*a, **k)
+        s = rt.shadow_dict(o)
+        if name == "pop":
+            ev[S] = s.evs.pop(hk(r), None)
+        elif name == "clear":
+            s.evs = {}
+        elif name in ("remove", "discard"):
+            s.evs.pop(hk(a[0]), None)
+        grew(s, ev, F, aevs)
+        return r
+
+    return m
+
+
+def s_combine(name):
+    def m(F, ev, o, a, k, aevs, kevs, oe):
+        merged = dict(rt.known(o))
+        args = []
+        for x, xe in zip(a, aevs):
+            vals, es = gather(x, xe, F, ev)
+            args.append(vals)
+            for v, e in zip(vals, es):
+                merged.setdefault(hk(v), e)
+        r = getattr(o, name)(*args)
+        if r.__class__ in (set, frozenset):
+            keep = {hk(x) for x in r}
+            new_dict(r, {h: e for h, e in merged.items() if h in keep}, ev)
+        ev[W] = tuple([whole(x, xe, ev[N], F.ctl, 1) for x, xe in zip((o,) + a, (oe,) + tuple(aevs))])
+        return r
+
+    return m
+
+
+TM[set] = {
+    "add": s_add,
+    "update": s_update,
+    "remove": s_drop("remove"),
+    "discard": s_drop("discard"),
+    "pop": s_drop("pop"),
+    "clear": s_drop("clear"),
+}
+TM[frozenset] = {}
+for _n in ("union", "intersection", "difference", "symmetric_difference", "issubset", "issuperset", "isdisjoint"):
+    TM[set][_n] = TM[frozenset][_n] = s_combine(_n)
+
+
+# -- copying -----------------------------------------------------------------
+
+
+def copy_shadow(o, r, ev, deep, seen=None):
+    seen = {} if seen is None else seen
+    if id(o) in seen or o.__class__ in ATOM or o is r:
+        return
+    seen[id(o)] = o
+    s = SH.get(id(o))
+    if s is not None and s.obj is o and s.obj.__class__ is r.__class__:
+        if s.evs.__class__ is list and len(o) == len(r):
+            sync(s, o)
+            new_list(r, list(s.evs), ev)
+            if deep:
+                for x, y in zip(o, r):
+                    copy_shadow(x, y, ev, True, seen)
+        elif isinstance(o, dict) and len(o) == len(r):
+            d = {}
+            for (kx, x), (ky, y) in zip(o.items(), r.items()):
+                t = s.evs.get(hk(kx))
+                if t is not None:
+                    d[hk(ky)] = (y, t[1], t[2])
+                if deep:
+                    copy_shadow(x, y, ev, True, seen)
+            new_dict(r, d, ev)
+        elif isinstance(o, (set, frozenset)):
+            new_dict(r, dict(s.evs), ev)
+    elif o.__class__ is tuple and deep:
+        for x, y in zip(o, r):
+            copy_shadow(x, y, ev, True, seen)
+    a = rt.attrs_of(o)
+    if a:
+        d = rt.attrs_of(r, True)
+        for n, (v, e) in a.items():
+            try:
+                y = object.__getattribute__(r, n)
+            except AttributeError:
+                continue
+            d[n] = (y, e)
+            if deep:
+                copy_shadow(v, y, ev, True, seen)
+
+
+@model(copy.copy, copy.deepcopy)
+def m_copy(F, ev, func, a, k, aevs, kevs):
+    r = func(*a, **k)
+    ST.lr = None
+    if r.__class__ in ATOM or r is a[0]:
+        ev[S] = aevs[0]
+    else:
+        copy_shadow(a[0], r, ev, func is copy.deepcopy)
+        if r.__class__ is tuple:
+            ev[S] = aevs[0]
+    ev[W] = (current(a[0]),)
+    return r
+
+
+# -- heaps -------------------------------------------------------------------
+
+
+@model(heapq.heappush)
+def m_heappush(F, ev, func, a, k, aevs, kevs):
+    h, x = a
+    s = lst(h)
+    e = put(ev, F, x, aevs[1])
+    outer = ST.opq
+    ST.opq = Call(ev, a, k, aevs, kevs)
+    try:
+        heapq.heappush(h, x)
+    finally:
+        ST.opq = outer
+    ST.lr = None
+    # Only the places on the way from the end to the root can have changed.
+    vals, evs = s.vals, s.evs
+    vals.append(x)
+    evs.append(e)
+    path = []
+    i = len(h) - 1
+    while True:
+        path.append(i)
+        if i == 0:
+            break
+        i = (i - 1) >> 1
+    old = [(vals[i], evs[i]) for i in path]
+    settle_path(s, h, path, old)
+    grew(s, ev, F, (e,))
+
+
+def settle_path(s, h, path, old):
+    for i in path:
+        for j, (v, e) in enumerate(old):
+            if v is h[i]:
+                s.vals[i], s.evs[i] = v, e
+                del old[j]
+                break
+        else:
+            sync(s, h)
+            return
+
+
+@model(heapq.heappop)
+def m_heappop(F, ev, func, a, k, aevs, kevs):
+    h = a[0]
+    s = lst(h)
+    outer = ST.opq
+    ST.opq = Call(ev, a, k, aevs, kevs)
+    try:
+        r = heapq.heappop(h)
+    finally:
+        ST.opq = outer
+    ST.lr = None
+    if s.vals and s.vals[0] is r:
+        ev[S] = s.evs[0]
+        last = (s.vals.pop(), s.evs.pop())
+        if s.vals:
+            # The last element went to the root and sank: follow the places that differ.
+            i, n = 0, len(h)
+            old = [last]
+            path = []
+            while i < n:
+                path.append(i)
+                old.append((s.vals[i], s.evs[i]))
+                nxt = n
+                for c in (2 * i + 1, 2 * i + 2):
+                    if c < n and h[c] is not s.vals[c]:
+                        nxt = c
+                i = nxt
+            del old[1]
+            settle_path(s, h, path, old)
+    else:
+        sync(s, h)
+    # Which item is smallest was decided by comparing: the others matter too, through the last change.
+    ev[W] = (s.cur,)
+    grew(s, ev, F, ())
+    return r
+
+
+# -- files and output --------------------------------------------------------
+
+OUTF = {}  # id of a file open for writing -> (weak reference, name)
+
+
+def out_name(f):
+    """What to file output under; None for a file object we know nothing about."""
+    if f.__class__ is Tee:
+        return f._name
+    r = OUTF.get(id(f))
+    return r[1] if r is not None and r[0]() is f else None
+
+
+def emit(name, t, e):
+    ST.outs.setdefault(name, []).append((t, e))
+
+
+class Tee(io.TextIOBase):
+    """Stands in for sys.stdout and sys.stderr, for writes the recorder does not see coming."""
+
+    def __init__(self, real, name):
+        self._real = real
+        self._name = name
+
+    def write(self, s):
+        if s.__class__ is str and not ST_MUTE:
+            c = ST.opq
+            e = None
+            if c is not None:
+                w = tuple([x for x in c.aevs if x is not None])
+                e = [c.ev[N], "written", w, None, s, c.ev[C], text.LIMIT and None, tick(), None, None]
+                parts = rt.text_parts(s.strip("\n"), c.args, c.aevs)
+                if parts:
+                    e[X] = parts
+            emit(self._name, s, e)
+        return self._real.write(s)
+
+    def writelines(self, lines):
+        for x in lines:
+            self.write(x)
+
+    def flush(self):
+        self._real.flush()
+
+    def __getattr__(self, n):
+        return getattr(self._real, n)
+
+    @property
+    def encoding(self):
+        return self._real.encoding
+
+    @property
+    def errors(self):
+        return self._real.errors
+
+    @property
+    def buffer(self):
+        return self._real.buffer
+
+    def fileno(self):
+        return self._real.fileno()
+
+    def isatty(self):
+        return self._real.isatty()
+
+    def writable(self):
+        return True
+
+    def reconfigure(self, **k):
+        return self._real.reconfigure(**k)
+
+
+ST_MUTE = []
+
+
+def real_write(f, t):
+    """Writes without noting it a second time."""
+    ST_MUTE.append(1)
+    try:
+        return f.write(t)
+    finally:
+        ST_MUTE.pop()
+
+
+@model(print)
+def m_print(F, ev, func, a, k, aevs, kevs):
+    f = k.get("file")
+    if f is None:
+        f = sys.stdout
+        if f is None:
+            return
+    name = out_name(f)
+    buf = BUFS.get(id(f))
+    if (name is None and buf is None) or not set(k) <= {"sep", "end", "file", "flush"}:
+        return rt.opaque(F, ev, func, a, k, aevs, kevs)
+    sep, end = k.get("sep"), k.get("end")
+    if (sep is not None and sep.__class__ is not str) or (end is not None and end.__class__ is not str):
+        return print(*a, **k)
+    sep = " " if sep is None else sep
+    end = "\n" if end is None else end
+    out, parts, n = [], [], 0
+    for i, (v, e) in enumerate(zip(a, aevs)):
+        if i and sep:
+            out.append(sep)
+            parts.append((n, n + len(sep), kevs.get("sep"), 0 if "sep" in kevs else -1))
+            n += len(sep)
+        t, e = text.text_of(v, e, F, ev[N])
+        out.append(t)
+        if t:
+            parts.append((n, n + len(t), e, 0))
+            n += len(t)
+    if end:
+        out.append(end)
+        parts.append((n, n + len(end), kevs.get("end"), 0 if "end" in kevs else -1))
+    t = "".join(out)
+    p = [ev[N], "print", (None,) + tuple(aevs) + tuple(kevs.values()), None, t, F.ctl, parts, tick(), None, None]
+    if name is not None:
+        emit(name, t, p)
+    else:
+        buf[1].append((t, p))
+    real_write(f, t)
+    if k.get("flush"):
+        f.flush()
+
+
+def f_write(F, ev, o, a, k, aevs, kevs, oe):
+    name = out_name(o)
+    if name is None or len(a) != 1 or a[0].__class__ is not str:
+        return o.write(*a, **k)
+    r = real_write(o, a[0])
+    emit(name, a[0], [ev[N], "print", (None,) + tuple(aevs), None, a[0], F.ctl, [(0, len(a[0]), aevs[0], 0)], tick(), None, None])
+    return r
+
+
+def f_writelines(F, ev, o, a, k, aevs, kevs, oe):
+    name = out_name(o)
+    vals, es = gather(a[0], aevs[0], F, ev)
+    for v, e in zip(vals, es):
+        if name is not None and v.__class__ is str:
+            emit(name, v, [ev[N], "print", (e,), None, v, F.ctl, [(0, len(v), e, 0)], tick(), None, None])
+        real_write(o, v)
+
+
+def f_read(name):
+    def m(F, ev, o, a, k, aevs, kevs, oe):
+        r = getattr(o, name)(*a, **k)
+        f = file_in(o)
+        if f is not None and r.__class__ is str:
+            ev[S] = f.take(r, ev[N], oe, F.ctl)
+        return r
+
+    return m
+
+
+def f_readlines(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.readlines(*a, **k)
+    f = file_in(o)
+    if f is not None:
+        new_list(r, [f.take(x, ev[N], oe, F.ctl) for x in r], ev)
+    return r
+
+
+def f_seek(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.seek(*a, **k)
+    f = file_in(o)
+    if f is not None:
+        f.pos = 0 if r == 0 else -1
+    return r
+
+
+FILE = {
+    "write": f_write,
+    "writelines": f_writelines,
+    "read": f_read("read"),
+    "readline": f_read("readline"),
+    "readlines": f_readlines,
+    "seek": f_seek,
+}
+TM[io.TextIOWrapper] = FILE
+TM[Tee] = FILE
+
+SOURCES = {}  # path -> Source, so that a file read twice is shown once
+
+
+def opened(f, path, F, ev, newline=None):
+    """Notes a file that was just opened: its text if it is read, its name if it is written."""
+    try:
+        name = os.fspath(path) if not isinstance(path, int) else None
+    except TypeError:
+        return
+    if name is None or f.__class__ is not io.TextIOWrapper:
+        return
+    if isinstance(name, bytes):
+        name = os.fsdecode(name)
+    if f.readable() and os.path.isfile(name) and os.path.getsize(name) < 8_000_000 and f.mode[:1] == "r":
+        try:
+            with io.open(name, encoding=f.encoding, errors=f.errors, newline=newline) as g:
+                t = g.read()
+        except (OSError, UnicodeError):
+            return
+        key = os.path.abspath(name)
+        src = SOURCES.get(key)
+        if src is None or src.text != t:
+            src = SOURCES[key] = Source(name, t)
+        FILES_IN[id(f)] = FileIn(f, src)
+        ev[X] = ("file", src.id)
+    elif f.writable():
+        OUTF[id(f)] = (weakref.ref(f, lambda _, i=id(f): OUTF.pop(i, None)), name)
+        if f.mode[:1] in "wx":
+            ST.outs[name] = []
+
+
+@model(open)
+def m_open(F, ev, func, a, k, aevs, kevs):
+    r = invoke(ev, func, a, k, aevs, kevs)
+    path = a[0] if a else k.get("file")
+    opened(r, path, F, ev, a[5] if len(a) > 5 else k.get("newline"))
+    return r
+
+
+def p_open(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.open(*a, **k)
+    opened(r, o, F, ev, k.get("newline"))
+    return r
+
+
+def p_read_text(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.read_text(*a, **k)
+    key = os.path.abspath(o)
+    src = SOURCES.get(key)
+    if src is None or src.text != r:
+        src = SOURCES[key] = Source(os.fspath(o), r)
+    ev[S] = [ev[N], "input", (oe,), None, r, F.ctl, ("in", src.id, 0, len(r)), tick(), None, None]
+    return r
+
+
+def p_write_text(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.write_text(*a, **k)
+    if a and a[0].__class__ is str:
+        name = os.fspath(o)
+        ST.outs[name] = []
+        emit(name, a[0], [ev[N], "print", (None,) + tuple(aevs), None, a[0], F.ctl, [(0, len(a[0]), aevs[0], 0)], tick(), None, None])
+    return r
+
+
+TM[pathlib.PosixPath] = TM[pathlib.WindowsPath] = {
+    "open": p_open,
+    "read_text": p_read_text,
+    "write_text": p_write_text,
+}
+
+
+class Stdin:
+    """What was read from standard input so far; the text grows as the program reads."""
+
+    src = None
+
+
+def stdin_source():
+    if Stdin.src is None:
+        Stdin.src = Source("standard input")
+    return Stdin.src
+
+
+class StdinFile(FileIn):
+    __slots__ = ()
+
+    def take(self, t, nid, ev, ctl):
+        self.src.text += t
+        return super().take(t, nid, ev, ctl)
+
+
+@model(input)
+def m_input(F, ev, func, a, k, aevs, kevs):
+    if a:
+        t, e = text.text_of(a[0], aevs[0], F, ev[N])
+        emit("stdout", t, [ev[N], "print", (e,), None, t, F.ctl, [(0, len(t), e, 0)] if t else [], tick(), None, None])
+    f = sys.stdin
+    ST_MUTE.append(1)
+    try:
+        r = input(*a)
+    finally:
+        ST_MUTE.pop()
+    s = stdin_source()
+    i = len(s.text)
+    s.text += r + "\n"
+    ev[S] = [ev[N], "input", (), None, r, F.ctl, ("in", s.id, i, i + len(r)), tick(), None, None]
+    if not f.isatty():
+        emit("stdout", "", None)
+    g = file_in(f)
+    if g is not None:
+        g.pos = len(s.text)
+    return r
+
+
+# io.StringIO: what is written to it can be read back with its origins.
+
+BUFS = {}  # id -> (weak reference, [(text, event)])
+
+
+@model(io.StringIO)
+def m_stringio(F, ev, func, a, k, aevs, kevs):
+    r = func(*a, **k)
+    if a and a[0].__class__ is str and a[0]:
+        FILES_IN[id(r)] = TextIn(r, a[0], aevs[0])
+    else:
+        BUFS[id(r)] = (weakref.ref(r, lambda _, i=id(r): BUFS.pop(i, None)), [])
+    return r
+
+
+class TextIn(FileIn):
+    """A StringIO made from a text that already has origins."""
+
+    __slots__ = ("text", "ev")
+
+    def __init__(self, f, t, ev):
+        super().__init__(f, None)
+        self.text = t
+        self.ev = ev
+
+    def take(self, t, nid, ev, ctl):
+        a, n = self.pos, len(t)
+        if a >= 0 and self.text[a : a + n] != t:
+            a = self.text.find(t, a) if n > 1 else -1
+        if a >= 0:
+            self.pos = a + n
+        return [nid, "str", (self.ev,), None, t, ctl, [(0, n, self.ev, a)] if n else [], tick(), None, None]
+
+
+def b_write(F, ev, o, a, k, aevs, kevs, oe):
+    b = BUFS.get(id(o))
+    if b is not None and a and a[0].__class__ is str:
+        b[1].append((a[0], aevs[0]))
+    return o.write(*a, **k)
+
+
+def b_getvalue(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.getvalue()
+    b = BUFS.get(id(o))
+    if b is not None and "".join([t for t, _ in b[1]]) == r:
+        parts, n = [], 0
+        for t, e in b[1]:
+            if t:
+                parts.append((n, n + len(t), e, 0))
+                n += len(t)
+        ev[X] = parts
+    return r
+
+
+TM[io.StringIO] = {
+    "write": b_write,
+    "getvalue": b_getvalue,
+    "read": f_read("read"),
+    "readline": f_read("readline"),
+    "readlines": f_readlines,
+    "seek": f_seek,
+}
+
+
+# -- csv ---------------------------------------------------------------------
+
+READER = type(csv.reader([]))
+WRITER = type(csv.writer(io.StringIO()))
+
+
+def fields(row, line, le, d, ev, F):
+    """Finds each field of a row in the line it was read from."""
+    nid, ctl = ev[N], F.ctl
+    q, sep = d.quotechar or "", d.delimiter
+    out, p = [], 0
+    for x in row:
+        e = None
+        if x.__class__ is str:
+            if d.skipinitialspace:
+                while line[p : p + 1] == " ":
+                    p += 1
+            if q and line[p : p + 1] == q:
+                i = p + 1
+                while True:
+                    i = line.find(q, i)
+                    if i < 0:
+                        break
+                    if line[i + 1 : i + 2] == q:
+                        i += 2
+                        continue
+                    break
+                if i >= 0:
+                    if line[p + 1 : i] == x:
+                        e = [(0, len(x), le, p + 1)] if x else []
+                    else:
+                        raw = [nid, "str", (le,), None, line[p:i + 1], ctl, [(0, i + 1 - p, le, p)], tick(), None, None]
+                        e = [(0, len(x), raw, -1)]
+                    j = line.find(sep, i)
+                    p = j + 1 if j >= 0 else len(line)
+            elif line.startswith(x, p):
+                e = [(0, len(x), le, p)] if x else []
+                p += len(x) + 1
+        if e is None:
+            out.append([nid, "item", (le,), None, snap(x), ctl, None, tick(), None, None])
+        else:
+            out.append([nid, "str", (le,), None, x, ctl, e, tick(), None, None])
+    return out
+
+
+def csv_rows(F, ev, f, fe, a, k):
+    """(native reader, generator of (row, event))."""
+    lines = []
+
+    def feed():
+        for t, e in inner:
+            lines.append((t, e))
+            yield t
+
+    inner = pairs(f, fe, F, ev[N])
+    native = csv.reader(feed(), *a, **k)
+
+    def gen():
+        nid = ev[N]
+        for row in native:
+            if len(lines) == 1:
+                line, le = lines[0]
+            else:
+                line = "".join([t for t, _ in lines])
+                parts, n = [], 0
+                for t, e in lines:
+                    parts.append((n, n + len(t), e, 0))
+                    n += len(t)
+                le = [nid, "str", tuple([e for _, e in lines]), None, line, F.ctl, parts, tick(), None, None]
+            lines.clear()
+            es = fields(row, line, le, native.dialect, ev, F)
+            r = [nid, "row", (le,), None, snap(row), F.ctl, None, tick(), None, None]
+            new_list(row, es, r)
+            yield row, r
+
+    return native, gen()
+
+
+@model(csv.reader)
+def m_csv_reader(F, ev, func, a, k, aevs, kevs):
+    native, gen = csv_rows(F, ev, a[0], aevs[0], a[1:], k)
+    return ours(F, ev, READER, gen, native)
+
+
+@model(csv.DictReader)
+def m_dict_reader(F, ev, func, a, k, aevs, kevs):
+    k = dict(k)
+    f = a[0] if a else k.pop("f")
+    fe = aevs[0] if a else kevs.get("f")
+    r = csv.DictReader([], *a[1:], **k)
+    k = {n: v for n, v in k.items() if n not in ("fieldnames", "restkey", "restval")}
+    rest = a[4:]
+    if len(a) > 4:
+        native, gen = csv_rows(F, ev, f, fe, rest, k)
+    else:
+        native, gen = csv_rows(F, ev, f, fe, (), k)
+    it = It(gen, READER)
+    it._native = native
+    r.reader = it
+    return r
+
+
+def dict_row(o, r, ly, ev, F):
+    """The event of a row of a DictReader, which has just been made from the list in ly."""
+    row, re_ = ly
+    if row.__class__ is not list:
+        return None
+    names = o.fieldnames or []
+    es = all_elems(row, re_)
+    ks = all_elems(names, None) if names.__class__ is list else [None] * len(names)
+    d = {}
+    for i, n in enumerate(names):
+        if i < len(row) and n in r and r[n] is row[i]:
+            d[hk(n)] = (r[n], es[i], ks[i])
+    e = [ev[N] if ev else 0, "row", (re_,), None, snap(r), F.ctl, None, tick(), None, None]
+    new_dict(r, d, e)
+    return e
+
+
+def it_dictreader(o, ev, F, nid, it):
+    x = [nid, "", (), None, None, F.ctl, None, 0, None, None]
+    while True:
+        ST.ly = None
+        try:
+            r = next(o)
+        except StopIteration:
+            return
+        e = dict_row(o, r, ST.ly, x, F) if ST.ly is not None else None
+        yield r, e if e is not None else [nid, "item", (ev,), None, snap(r), F.ctl, None, tick(), None, None]
+
+
+rt.PAIRS[csv.DictReader] = it_dictreader
+
+WR = {}  # id of a csv writer -> (writer, file)
+
+
+@model(csv.writer)
+def m_csv_writer(F, ev, func, a, k, aevs, kevs):
+    r = func(*a, **k)
+    WR[id(r)] = (r, a[0])
+    return r
+
+
+def write_row(F, ev, w, f, row, e):
+    b = io.StringIO()
+    csv.writer(b, w.dialect).writerow(row)
+    t = b.getvalue()
+    vals, es = gather(row, e, F, ev)
+    parts, p = [], 0
+    for v, x in zip(vals, es):
+        s = v if v.__class__ is str else "" if v is None else str(v)
+        i = t.find(s, p) if s else -1
+        if i >= 0:
+            parts.append((i, i + len(s), x, 0 if v.__class__ is str else -1))
+            p = i + len(s)
+    o = [ev[N], "print", tuple(es), None, t, F.ctl, parts, tick(), None, None]
+    name = out_name(f)
+    if name is not None:
+        emit(name, t, o)
+    b = BUFS.get(id(f))
+    if b is not None:
+        b[1].append((t, o))
+
+
+def w_writerow(F, ev, o, a, k, aevs, kevs, oe):
+    r = WR.get(id(o))
+    if r is not None:
+        if a[0].__class__ not in (list, tuple):
+            vals, es = gather(a[0], aevs[0], F, ev)
+            a = (list(vals),)
+            new_list(a[0], es, None)
+        write_row(F, ev, o, r[1], a[0], aevs[0])
+    ST_MUTE.append(1)
+    try:
+        return o.writerow(*a, **k)
+    finally:
+        ST_MUTE.pop()
+
+
+def w_writerows(F, ev, o, a, k, aevs, kevs, oe):
+    vals, es = gather(a[0], aevs[0], F, ev)
+    for v, e in zip(vals, es):
+        w_writerow(F, ev, o, (v,), NOKW, (e,), NOKW, oe)
+
+
+TM[WRITER] = {"writerow": w_writerow, "writerows": w_writerows}
+
+
+def dw(name):
+    def m(F, ev, o, a, k, aevs, kevs, oe):
+        r = WR.get(id(o.writer))
+        if r is None:
+            return getattr(o, name)(*a, **k)
+        if name == "writeheader":
+            rows = [(list(o.fieldnames), all_elems(o.fieldnames, None) if o.fieldnames.__class__ in (list, tuple) else [])]
+        else:
+            ds = [(a[0], aevs[0])] if name == "writerow" else list(zip(*gather(a[0], aevs[0], F, ev)))
+            rows = []
+            for d, _ in ds:
+                row = o._dict_to_list(d)
+                rows.append((list(row), [dict_get(d, n, d.get(n)) for n in o.fieldnames]))
+        for row, es in rows:
+            new_list(row, es if len(es) == len(row) else [None] * len(row), None)
+            w_writerow(F, ev, o.writer, (row,), NOKW, (None,), NOKW, oe)
+
+    return m
+
+
+@model(csv.DictWriter)
+def m_dict_writer(F, ev, func, a, k, aevs, kevs):
+    r = func(*a, **k)
+    WR[id(r.writer)] = (r.writer, a[0] if a else k.get("f"))
+    return r
+
+
+TM[csv.DictWriter] = {n: dw(n) for n in ("writerow", "writerows", "writeheader")}
+
+
+# -- json --------------------------------------------------------------------
+
+JSON_TOKEN = re.compile(
+    r'\s*(?:(")|([{\[])|([}\]])|([,:])|(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|true|false|null|NaN|-?Infinity))'
+)
+
+
+def json_tree(t):
+    """Where every value of a JSON text is: (start, end, [(key span, tree)] or [tree] or None)."""
+    from json.decoder import scanstring
+
+    i = 0
+
+    def value(m):
+        nonlocal i
+        if m.group(1):
+            a = m.start(1)
+            _, i = scanstring(t, a + 1)
+            return (a, i, None)
+        if m.group(2):
+            a = m.start(2)
+            i = m.end()
+            out = []
+            brace = m.group(2) == "{"
+            while True:
+                m = JSON_TOKEN.match(t, i)
+                if m.group(3):
+                    i = m.end()
+                    return (a, i, out)
+                if m.group(4):
+                    i = m.end()
+                    continue
+                if brace:
+                    k = value(m)
+                    i = JSON_TOKEN.match(t, i).end()
+                    out.append((k, value(JSON_TOKEN.match(t, i))))
+                else:
+                    out.append(value(m))
+        i = m.end()
+        return (m.start(5), i, None)
+
+    return value(JSON_TOKEN.match(t, 0))
+
+
+def json_events(o, tree, t, te, ev, F):
+    """Events for a value that was read from JSON text: every leaf points at its own characters."""
+    nid, ctl = ev[N], F.ctl
+
+    def piece(a, b):
+        return [nid, "str", (te,), None, t[a:b], ctl, [(0, b - a, te, a)], tick(), None, None]
+
+    def leaf(v, a, b):
+        if v.__class__ is str and t[a + 1 : b - 1] == v:
+            return [nid, "str", (te,), None, v, ctl, [(0, len(v), te, a + 1)] if v else [], tick(), None, None]
+        return [nid, "parsed", (piece(a, b),), None, snap(v), ctl, None, tick(), None, None]
+
+    def walk(v, tr):
+        a, b, sub = tr
+        if sub is None:
+            return leaf(v, a, b)
+        e = [nid, "parsed", (te,), None, snap(v), ctl, None, tick(), None, None]
+        if v.__class__ is list and len(v) == len(sub):
+            new_list(v, [walk(x, s) for x, s in zip(v, sub)], e)
+        elif v.__class__ is dict:
+            d = {}
+            for (ka, kb, _), s in sub:
+                k = t[ka + 1 : kb - 1]
+                if "\\" in k:
+                    k = json.loads(t[ka:kb])
+                if k in v:
+                    d[k] = (v[k], walk(v[k], s), leaf(k, ka, kb))
+            new_dict(v, d, e)
+        return e
+
+    return walk(o, tree)
+
+
+@model(json.loads)
+def m_json_loads(F, ev, func, a, k, aevs, kevs):
+    r = invoke(ev, func, a, k, aevs, kevs)
+    if a and a[0].__class__ is str and not k:
+        try:
+            ev[S] = json_events(r, json_tree(a[0]), a[0], aevs[0], ev, F)
+        except (AttributeError, ValueError, RecursionError):
+            pass
+    return r
+
+
+@model(json.load)
+def m_json_load(F, ev, func, a, k, aevs, kevs):
+    f = a[0]
+    fi = file_in(f)
+    if fi is None or k or len(a) > 1:
+        return invoke(ev, func, a, k, aevs, kevs)
+    t = f.read()
+    te = fi.take(t, ev[N], aevs[0], F.ctl)
+    r = json.loads(t)
+    ev[S] = json_events(r, json_tree(t), t, te, ev, F)
+    return r
+
+
+def json_parts(o, e, tree, F, nid):
+    """Parts of a JSON text that was made from o."""
+    a, b, sub = tree
+    if sub is None:
+        if o.__class__ is str and b - a == len(o) + 2:
+            return [(a + 1, b - 1, e, 0)]
+        return [(a, b, e, -1)]
+    out = [(a, a + 1, e, -1)]
+    if isinstance(o, dict) and len(o) == len(sub):
+        for (k, v), ((ka, kb, _), s) in zip(o.items(), sub):
+            ke = key_event(o, k)
+            out.append((ka + 1, kb - 1, ke if ke is not None else e, 0 if k.__class__ is str and ke is not None else -1))
+            out += json_parts(v, dict_get(o, k, v) or e, s, F, nid)
+    elif isinstance(o, (list, tuple)) and len(o) == len(sub):
+        for v, ve, s in zip(o, all_elems(o, e), sub):
+            out += json_parts(v, ve or e, s, F, nid)
+    out.append((b - 1, b, e, -1))
+    return out
+
+
+@model(json.dumps)
+def m_json_dumps(F, ev, func, a, k, aevs, kevs):
+    r = invoke(ev, func, a, k, aevs, kevs)
+    ev[S] = None
+    if a and not k.get("sort_keys"):
+        try:
+            ev[X] = json_parts(a[0], aevs[0], json_tree(r), F, ev[N])
+            return r
+        except (AttributeError, ValueError, RecursionError):
+            pass
+    w = whole(a[0], aevs[0], ev[N], F.ctl) if a else None
+    ev[X] = [(0, len(r), w, -1)] if w is not None else None
+    return r
+
+
+@model(json.dump)
+def m_json_dump(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 2 or (out_name(a[1]) is None and id(a[1]) not in BUFS):
+        return rt.opaque(F, ev, func, a, k, aevs, kevs)
+    t = m_json_dumps(F, ev, json.dumps, a[:1], k, aevs[:1], kevs)
+    e = [ev[N], "print", aevs[:1], None, t, F.ctl, ev[X], tick(), None, None]
+    name = out_name(a[1])
+    if name is not None:
+        emit(name, t, e)
+    else:
+        BUFS[id(a[1])][1].append((t, e))
+    ev[X] = None
+    real_write(a[1], t)
+
+
+# -- regular expressions -----------------------------------------------------
+
+PATTERN, MATCH = re.Pattern, re.Match
+
+
+def match_text(e):
+    """The event of the text that a match object was found in."""
+    for _ in range(40):
+        if e is None:
+            return None
+        x = e[X]
+        if x.__class__ is tuple and x[0] == "match":
+            return x[1]
+        e = e[S]
+    return None
+
+
+def span_event(ev, F, v, te, a):
+    if v is None:
+        return [ev[N], "item", (te,), None, None, F.ctl, None, tick(), None, None]
+    return [ev[N], "str", (te,), None, v, F.ctl, [(0, len(v), te, a)] if v else [], tick(), None, None]
+
+
+def r_match(name):
+    def m(F, ev, o, a, k, aevs, kevs, oe):
+        r = getattr(o, name)(*a, **k)
+        if r is not None and aevs:
+            ev[X] = ("match", aevs[0])
+        return r
+
+    return m
+
+
+def find_events(F, ev, o, t, te, args=()):
+    es = []
+    n = o.groups
+    for x in o.finditer(t, *args):
+        if n == 0:
+            es.append(span_event(ev, F, x.group(), te, x.start()))
+        elif n == 1:
+            es.append(span_event(ev, F, x.group(1) or "", te, x.start(1)))
+        else:
+            g = tuple([span_event(ev, F, x.group(i) or "", te, x.start(i)) for i in range(1, n + 1)])
+            es.append([ev[N], "tuple", g, None, snap(x.groups("")), F.ctl, None, tick(), g, None])
+    return es
+
+
+def r_findall(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.findall(*a, **k)
+    if a and a[0].__class__ is str and not k:
+        es = find_events(F, ev, o, a[0], aevs[0], a[1:])
+        if len(es) == len(r):
+            new_list(r, es, ev)
+    return r
+
+
+def r_finditer(F, ev, o, a, k, aevs, kevs, oe):
+    native = o.finditer(*a, **k)
+
+    def gen():
+        for x in native:
+            yield x, [ev[N], "call", (ev,), None, snap(x), F.ctl, ("match", aevs[0]), tick(), None, None]
+
+    return ours(F, ev, type(native), gen(), native)
+
+
+def r_split(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.split(*a, **k)
+    if a and a[0].__class__ is str:
+        t, te = a[0], aevs[0]
+        most = a[1] if len(a) > 1 else k.get("maxsplit", 0)
+        es, at = [], 0
+        for i, x in enumerate(o.finditer(t)):
+            if most and i >= most:
+                break
+            es.append(span_event(ev, F, t[at : x.start()], te, at))
+            for g in range(1, o.groups + 1):
+                es.append(span_event(ev, F, x.group(g), te, x.start(g)))
+            at = x.end()
+        es.append(span_event(ev, F, t[at:], te, at))
+        if len(es) == len(r):
+            new_list(r, es, ev)
+    return r
+
+
+TEMPLATE = re.compile(r"\\(?:g<([^>]+)>|(\d{1,2})|(.))", re.S)
+
+
+def expanded(x, repl, re_, te, ev, F):
+    """x.expand(repl), and where its parts came from: the template, and the groups of the match."""
+    out, parts, n, at = [], [], 0, 0
+
+    def add(t, e, i):
+        nonlocal n
+        if t:
+            out.append(t)
+            parts.append((n, n + len(t), e, i))
+            n += len(t)
+
+    for m in TEMPLATE.finditer(repl):
+        add(repl[at : m.start()], re_, at)
+        at = m.end()
+        if m.group(3):
+            add({"n": "\n", "t": "\t", "r": "\r", "\\": "\\"}.get(m.group(3), m.group()), re_, -1)
+        else:
+            g = m.group(1) or m.group(2)
+            g = int(g) if g.isdigit() else g
+            add(x.group(g) or "", te, x.start(g))
+    add(repl[at:], re_, at)
+    s = x.expand(repl)
+    if "".join(out) != s:
+        parts = [(0, len(s), te, -1)]
+    return s, [ev[N], "str", (re_, te), None, s, F.ctl, parts, tick(), None, None]
+
+
+def r_sub(name):
+    def m(F, ev, o, a, k, aevs, kevs, oe):
+        if len(a) < 2 or a[1].__class__ is not str:
+            return invoke(ev, getattr(o, name), a, k, aevs, kevs)
+        repl, t = a[0], a[1]
+        count = a[2] if len(a) > 2 else k.get("count", 0)
+        te = aevs[1]
+        out, parts, n, at, done = [], [], 0, 0, 0
+        fn = callable(repl)
+        for x in o.finditer(t):
+            if count and done >= count:
+                break
+            done += 1
+            if x.start() > at:
+                out.append(t[at : x.start()])
+                parts.append((n, n + x.start() - at, te, at))
+                n += x.start() - at
+            if fn:
+                me = [ev[N], "call", (te,), None, snap(x), F.ctl, ("match", te), tick(), None, None]
+                e = [ev[N], "callback", (None, me), None, None, F.ctl, None, tick(), None, None]
+                s = call(F, e, repl, (x,), NOKW, (me,), NOKW)
+                e[V] = s
+            else:
+                s, e = expanded(x, repl, aevs[0], te, ev, F) if "\\" in repl else (repl, aevs[0])
+            if s:
+                out.append(s)
+                parts.append((n, n + len(s), e, 0))
+                n += len(s)
+            at = x.end()
+        if at < len(t):
+            out.append(t[at:])
+            parts.append((n, n + len(t) - at, te, at))
+        r = "".join(out)
+        if not fn:
+            native = getattr(o, name)(*a, **k)
+            if (native if name == "sub" else native[0]) != r:
+                return native
+            r = native if name == "sub" else native[0]
+        ev[X] = parts
+        return r if name == "sub" else (r, done)
+
+    return m
+
+
+TM[PATTERN] = {
+    "match": r_match("match"),
+    "search": r_match("search"),
+    "fullmatch": r_match("fullmatch"),
+    "findall": r_findall,
+    "finditer": r_finditer,
+    "split": r_split,
+    "sub": r_sub("sub"),
+}
+
+
+def module_re(name):
+    @model(getattr(re, name))
+    def m(F, ev, func, a, k, aevs, kevs):
+        if len(a) < 2:
+            return func(*a, **k)
+        k = dict(k)
+        flags = k.pop("flags", 0)
+        most = {"sub": 4, "split": 3}.get(name, 2)
+        if len(a) > most:
+            flags = a[most]
+            a, aevs = a[:most], aevs[:most]
+        p = a[0] if isinstance(a[0], PATTERN) else re.compile(a[0], flags)
+        return TM[PATTERN][name](F, ev, p, a[1:], k, aevs[1:], kevs, aevs[0])
+
+
+for _n in ("match", "search", "fullmatch", "findall", "finditer", "split", "sub"):
+    module_re(_n)
+
+
+def g_group(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.group(*a)
+    te = match_text(oe)
+    if te is None or r.__class__ is bytes:
+        return r
+    if len(a) < 2:
+        if r is not None:
+            ev[X] = [(0, len(r), te, o.start(*a))] if r else []
+    else:
+        ev[E] = tuple([span_event(ev, F, x, te, o.start(g)) for x, g in zip(r, a)])
+    return r
+
+
+def g_groups(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.groups(*a, **k)
+    te = match_text(oe)
+    if te is not None:
+        ev[E] = tuple([span_event(ev, F, x, te, o.start(i)) for i, x in enumerate(r, 1)])
+    return r
+
+
+def g_groupdict(F, ev, o, a, k, aevs, kevs, oe):
+    r = o.groupdict(*a, **k)
+    te = match_text(oe)
+    if te is not None:
+        new_dict(r, {n: (x, span_event(ev, F, x, te, o.start(n)), None) for n, x in r.items()}, ev)
+    return r
+
+
+TM[MATCH] = {"group": g_group, "groups": g_groups, "groupdict": g_groupdict}
+
+_getitem = rt.getitem
+
+
+def getitem(ev, o, k, evs):
+    """match["name"] is match.group("name")."""
+    if o.__class__ is MATCH:
+        r = o[k]
+        te = match_text(evs[0])
+        if te is not None and r.__class__ is str:
+            ev[X] = [(0, len(r), te, o.start(k))] if r else []
+        return r
+    return _getitem(ev, o, k, evs)
+
+
+rt.getitem = getitem
+
+
+# -- itertools ---------------------------------------------------------------
+
+
+@model(itertools.chain)
+def m_chain(F, ev, func, a, k, aevs, kevs):
+    def gen():
+        for o, e in zip(a, aevs):
+            yield from pairs(o, e, F, ev[N])
+
+    return ours(F, ev, itertools.chain, gen())
+
+
+def m_combos(func):
+    @model(func)
+    def m(F, ev, f, a, k, aevs, kevs):
+        if func is itertools.product:
+            got = [gather(o, e, F, ev) for o, e in zip(a, aevs)]
+            native = func(*[list(range(len(v))) for v, _ in got], **k)
+            pools = got * k.get("repeat", 1)
+        else:
+            vals, es = gather(a[0], aevs[0], F, ev)
+            native = func(range(len(vals)), *a[1:], **k)
+            pools = None
+
+        def gen():
+            nid = ev[N]
+            for t in native:
+                ps = pools or [(vals, es)] * len(t)
+                v = tuple([p[0][i] for p, i in zip(ps, t)])
+                x = tuple([p[1][i] for p, i in zip(ps, t)])
+                yield v, [nid, "tuple", x, None, snap(v), F.ctl, None, tick(), x, (ev,)]
+
+        return ours(F, ev, func, gen())
+
+
+for _f in (itertools.product, itertools.permutations, itertools.combinations, itertools.combinations_with_replacement):
+    m_combos(_f)
+
+_ = (P, Shadow, builtins, collections)

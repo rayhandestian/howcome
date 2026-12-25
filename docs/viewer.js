@@ -1,0 +1,1770 @@
+/* Built by tools/build_site.py from howcome/viewer. */
+// Reads a recorded trace (see docs/FORMAT.md) and answers questions about it.
+// No drawing happens here, so this file also runs under Node for the tests.
+
+const COPIES = new Set(["set", "param", "ret", "iter", "put", "sorted", "kept", "field", "yield", "caught", "default", "await"]);
+const NOT_CODE = new Set(["def", "import", "lost", "const"]);
+
+class Trace {
+  constructor(d) {
+    this.d = d;
+    const c = d.events;
+    this.n = c.n;
+    this.p = c.p;
+    this.s = c.s;
+    this.c = c.c;
+    this.x = c.x;
+    this.e = c.e;
+    this.w = c.w;
+    this.t = c.t;
+    this.v = c.v;
+    this.k = c.k.map((i) => d.kinds[i]);
+    this.size = c.n.length;
+    this.nodes = d.nodes.map((a, id) => ({
+      id, file: a[0], kind: a[1], l0: a[2], c0: a[3], l1: a[4], c1: a[5], label: a[6] || "", ch: a[7], stmt: a[8], op: a[9] || "",
+    }));
+    this.files = d.files.map((f) => ({ ...f, lines: f.text.split("\n") }));
+    this.sources = d.sources.map((s) => ({ ...s, starts: lineStarts(s.text) }));
+    this.outs = d.outs.map((o) => {
+      const at = [];
+      let n = 0;
+      for (const [t] of o.chunks) {
+        at.push(n);
+        n += t.length;
+      }
+      const text = o.chunks.map((c) => c[0]).join("");
+      return { name: o.name, text, at, evs: o.chunks.map((c) => c[1]), starts: lineStarts(text) };
+    });
+  }
+
+  // -- values
+
+  text(e) {
+    return this.d.texts[this.v[e]] ?? "";
+  }
+
+  isText(e) {
+    return this.t[e] === 1;
+  }
+
+  // The value the way Python would write it.
+  show(e, max = 48) {
+    let s = this.text(e);
+    if (this.isText(e)) {
+      if (s.length > max) s = s.slice(0, max - 8) + "…" + s.slice(-6);
+      const q = s.includes("'") && !s.includes('"') ? '"' : "'";
+      s = q + s.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/\t/g, "\\t").replace(/\r/g, "\\r") + q;
+      return s;
+    }
+    return s.length > max ? s.slice(0, max - 1) + "…" : s;
+  }
+
+  node(e) {
+    return this.nodes[this.n[e]];
+  }
+
+  source(nd) {
+    return slice(this.files[nd.file]?.lines ?? [], nd);
+  }
+
+  parts(e) {
+    return Array.isArray(this.x[e]) ? this.x[e] : null;
+  }
+
+  input(e) {
+    const x = this.x[e];
+    return this.k[e] === "input" && x && x.in ? { src: x.in[0], a: x.in[1], b: x.in[2] } : null;
+  }
+
+  // -- finding what was clicked
+
+  chunk(out, pos) {
+    const at = out.at;
+    let lo = 0, hi = at.length - 1;
+    while (lo < hi) {
+      const m = (lo + hi + 1) >> 1;
+      if (at[m] <= pos) lo = m;
+      else hi = m - 1;
+    }
+    return lo;
+  }
+
+  // The run of characters around pos that belongs together: {a, b, e, at} or null where nothing is known.
+  token(oi, pos) {
+    const out = this.outs[oi];
+    if (!out || pos >= out.text.length || !out.evs.length) return null;
+    const c = this.chunk(out, pos);
+    const e0 = out.evs[c];
+    if (e0 < 0) return null;
+    const base = out.at[c];
+    const end = c + 1 < out.at.length ? out.at[c + 1] : out.text.length;
+    let a = base, b = end, e = e0, off = pos - base, literal = false;
+    for (let guard = 0; guard < 500; guard++) {
+      const ps = this.parts(e);
+      if (ps) {
+        const q = ps.find((q) => q[0] <= off && off < q[1]);
+        if (!q) {
+          if (this.k[e] === "print") return null;
+          break;
+        }
+        a = Math.max(a, pos - (off - q[0]));
+        b = Math.min(b, pos + (q[1] - off));
+        if (q[2] < 0) break;
+        if (q[3] < 0) return this.trim(out, oi, a, b, pos, e0, base);
+        off = q[3] + off - q[0];
+        e = q[2];
+        continue;
+      }
+      if (this.s[e] >= 0 && this.k[e] !== "input") {
+        e = this.s[e];
+        continue;
+      }
+      break;
+    }
+    literal = this.k[e] === "const" || this.k[e] === "exc";
+    if (!literal || (b - a > 60 && this.k[e] !== "exc")) {
+      // Text that was copied from somewhere: the word under the pointer is enough.
+      const word = /\S/.test(out.text[pos]) ? wordAt(out.text, pos, a, b) : null;
+      if (!word) return null;
+      [a, b] = word;
+    }
+    return this.trim(out, oi, a, b, pos, e0, base);
+  }
+
+  trim(out, oi, a, b, pos, e, base) {
+    if (!/\S/.test(out.text[pos])) return null;
+    while (a < pos && /\s/.test(out.text[a])) a++;
+    while (b > pos + 1 && /\s/.test(out.text[b - 1])) b--;
+    const nl = out.text.lastIndexOf("\n", pos - 1) + 1;
+    a = Math.max(a, nl);
+    const nx = out.text.indexOf("\n", pos);
+    if (nx >= 0) b = Math.min(b, nx);
+    return { out: oi, a, b, e, ea: a - base, eb: b - base };
+  }
+
+  // -- everything behind a value
+
+  // Marks every event that a value came from (2) or that otherwise mattered (1).
+  closure(e, a = 0, b = Infinity) {
+    const mark = new Uint8Array(this.size);
+    const seen = new Map();
+    const inputs = new Map();
+    let level = 2;
+    const todo = [];
+    const later = [];
+    const push = (q, a, b) => {
+      if (q < 0) return;
+      const has = this.x[q] !== 0 && (Array.isArray(this.x[q]) || this.k[q] === "input");
+      if (!has && this.s[q] < 0) {
+        if (mark[q]) return;
+        mark[q] = level;
+        todo.push([q, 0, Infinity]);
+        return;
+      }
+      const old = seen.get(q);
+      if (old) {
+        for (const r of old) if (r[0] <= a && b <= r[1]) return;
+        old.push([a, b]);
+        if (old.length > 12) {
+          const lo = Math.min(...old.map((r) => r[0])), hi = Math.max(...old.map((r) => r[1]));
+          old.length = 0;
+          old.push([lo, hi]);
+          a = lo;
+          b = hi;
+        }
+      } else seen.set(q, [[a, b]]);
+      if (!mark[q]) mark[q] = level;
+      todo.push([q, a, b]);
+    };
+    const all = (list) => {
+      if (list) for (const q of list) push(q, 0, Infinity);
+    };
+    const strong = (q, a, b) => {
+      const ps = this.parts(q);
+      if (ps) {
+        const by = this.picker(q);
+        if (by >= 0 && ps.length && this.isLiteral(ps[0][2])) push(by, 0, Infinity);
+        for (const [s, t, r, o] of ps) if (s < b && a < t) o < 0 ? push(r, 0, Infinity) : push(r, o + Math.max(a, s) - s, o + Math.min(b, t) - s);
+        return;
+      }
+      const x = this.x[q];
+      if (this.k[q] === "input") {
+        if (x && x.in && x.in[1] >= 0) {
+          const [src, sa, sb] = x.in;
+          if (!inputs.has(src)) inputs.set(src, []);
+          inputs.get(src).push([sa + a, Math.min(sb, sa + b), level]);
+        }
+        return;
+      }
+      if (this.s[q] >= 0) {
+        push(this.s[q], a, b);
+        const by = this.picker(q);
+        if (by >= 0 && this.isLiteral(this.s[q])) push(by, 0, Infinity);
+        return;
+      }
+      all(this.p[q]);
+      if (x && x.el) all(x.el);
+      if (this.w[q]) for (const r of this.w[q]) if (this.k[r] === "whole") push(r, 0, Infinity);
+    };
+    push(e, a, b);
+    while (todo.length) {
+      const [q, a, b] = todo.pop();
+      later.push([q, a, b]);
+      strong(q, a, b);
+    }
+    level = 1;
+    const rest = (q) => {
+      push(this.c[q], 0, Infinity);
+      all(this.w[q]);
+      const x = this.x[q];
+      if (this.k[q] !== "input" && !Array.isArray(x)) all(this.p[q]);
+      if (x && x.el) all(x.el);
+    };
+    for (const [q] of later) rest(q);
+    while (todo.length) {
+      const [q, a, b] = todo.pop();
+      strong(q, a, b);
+      rest(q);
+    }
+    const lines = this.files.map(() => new Map());
+    for (let i = 0; i < this.size; i++) {
+      if (!mark[i]) continue;
+      const nd = this.node(i);
+      if (!nd.l0 || (NOT_CODE.has(this.k[i]) && this.k[i] !== "const")) continue;
+      const m = lines[nd.file];
+      if (!m) continue;
+      if ((m.get(nd.l0) ?? 0) < mark[i]) m.set(nd.l0, mark[i]);
+    }
+    return { mark, lines, inputs };
+  }
+
+  // The other pieces of output that show something a value was made from: per output [a, b].
+  shownIn(mark, limit = 30000) {
+    const memo = new Map();
+    let n = 0;
+    return this.outs.map((out, oi) => {
+      const res = [];
+      for (let pos = 0; pos < out.text.length && n < limit; pos++) {
+        if (/\s/.test(out.text[pos])) continue;
+        const t = this.token(oi, pos);
+        if (!t) continue;
+        n++;
+        const key = t.e + ":" + t.ea;
+        let hit = memo.get(key);
+        if (hit === undefined) memo.set(key, (hit = this.stands(t.e, t.ea, t.eb, mark)));
+        if (hit) res.push([t.a, t.b]);
+        pos = Math.max(pos, t.b - 1);
+      }
+      return res;
+    });
+  }
+
+  // Whether some output shows a value that is marked: a number itself, or what a character was picked by.
+  stands(e, a, b, mark) {
+    for (let i = 0; i < 300; i++) {
+      const n = this.back(e, a, b);
+      const by = n && this.isLiteral(n.e) ? this.picker(e) : -1;
+      if (by >= 0) {
+        for (let q = by; q >= 0; q = this.s[q]) if (mark[q] === 2 && this.k[q] !== "const") return true;
+        return false;
+      }
+      if (n) {
+        if (mark[e] === 2 && !this.isText(e) && this.k[e] !== "const") return true;
+        ({ e, a, b } = n);
+        continue;
+      }
+      return mark[e] === 2 && !["const", "input", "print"].includes(this.k[e]) && !this.isText(e);
+    }
+    return false;
+  }
+
+  // -- the trail
+
+  // Where a value goes one step back: the same value elsewhere, or null when it was made here.
+  back(e, a, b) {
+    const ps = this.parts(e);
+    if (ps) {
+      let best = null, most = 0;
+      for (const [s, t, q, o] of ps) {
+        const len = Math.min(b, t) - Math.max(a, s);
+        if (q >= 0 && len > most) {
+          most = len;
+          best = o < 0 ? { e: q, a: 0, b: Infinity } : { e: q, a: o + Math.max(a, s) - s, b: o + Math.min(b, t) - s };
+        }
+      }
+      return best;
+    }
+    if (this.k[e] === "input" || this.k[e] === "const") return null;
+    if (this.s[e] >= 0) return { e: this.s[e], a, b };
+    return null;
+  }
+
+  // The operand to look at next when a value was computed from several.
+  choice(e) {
+    const ops = [...this.p[e]].map((q, i) => ({ q, i })).filter((o) => o.q >= 0);
+    const x = this.x[e];
+    if (x && x.el) for (const q of x.el) ops.push({ q, i: 99 });
+    if (!ops.length) return null;
+    const k = this.k[e];
+    const error = k === "exc" ? this.text(e) : "";
+    const score = ({ q, i }) => {
+      let s = 0;
+      if (this.k[q] === "const") s -= 8;
+      if (this.k[q] === "def" || this.k[q] === "import") s -= 20;
+      if (this.k[q] === "argv") s -= 5;
+      if (this.nodes[this.n[e]].kind === "aug") {
+        if (i === 0) s -= 4;
+        else if (this.node(e).op === "+" && Number(this.text(q)) === 0) s -= 6; // it added nothing
+      }
+      if (this.sameLoop(e, q)) s -= 3;
+      const t = this.text(q);
+      if (/^[-\d.]+$/.test(this.text(e)) && /^-?[\d.]+(e[-+]?\d+)?$/.test(t)) s += 2;
+      if (k === "call" && i === 0) s -= 1;
+      // A division by zero is about the divisor, a missing key about the key.
+      if (i === 1 && /^(ZeroDivision|Key|Index)Error/.test(error)) s += 6;
+      return s - i * 0.01;
+    };
+    ops.sort((a, b) => score(b) - score(a));
+    return this.k[ops[0].q] === "def" ? null : ops[0].q;
+  }
+
+  // For a count such as n += 1, going through the earlier rounds one by one says nothing.
+  // What was counted does: the key, the condition, or the round of the loop.
+  counted(e) {
+    if (this.k[e] !== "aug" || !this.p[e].every((q) => q < 0 || this.k[q] === "const" || this.sameLoop(e, q) || this.k[q] === "default")) return null;
+    const key = this.w[e] ? this.w[e].find((q) => q >= 0 && this.k[q] !== "whole" && this.k[q] !== "mut") : undefined;
+    if (key !== undefined && this.k[key] !== "const") return { e: key, a: 0, b: Infinity };
+    const c = this.c[e];
+    if (this.isCondition(c)) return { e: c, a: 0, b: Infinity, because: true };
+    if (c >= 0 && this.k[c] === "iter") return { e: c, a: 0, b: Infinity };
+    return null;
+  }
+
+  // Whether q is an earlier round of the same accumulation as e.
+  sameLoop(e, q) {
+    const st = this.node(e).stmt;
+    for (let i = 0; i < 40 && q >= 0; i++) {
+      if (this.node(q).id === st && q !== e) return true;
+      if (!COPIES.has(this.k[q])) return false;
+      q = this.s[q];
+    }
+    return false;
+  }
+
+  // The events from a value back to where it began: [{e, a, b, made, because}].
+  // A literal explains little by itself. When one is reached, the trail goes on through
+  // the condition that picked it.
+  path(e, a = 0, b = Infinity, max = 400) {
+    const out = [];
+    const been = new Set();
+    let cur = { e, a, b };
+    let guard = -1, left = false;
+    while (cur && out.length < max) {
+      const key = cur.e + ":" + cur.a;
+      if (been.has(key)) break;
+      been.add(key);
+      const k = this.k[cur.e];
+      if (k === "kept") {
+        if (!left && this.k[this.c[cur.e]] === "test") {
+          guard = this.c[cur.e];
+          left = true;
+        }
+      } else if (k !== "const" && k !== "iter") {
+        guard = this.isCondition(this.c[cur.e]) ? this.c[cur.e] : -1;
+        left = false;
+      }
+      const nxt = this.back(cur.e, cur.a, cur.b);
+      // SHADES[i], with SHADES a literal: what matters is i.
+      const by = nxt && this.isLiteral(nxt.e) ? this.picker(cur.e) : -1;
+      if (by >= 0) {
+        out.push({ ...cur, made: true });
+        cur = { e: by, a: 0, b: Infinity };
+        continue;
+      }
+      if (nxt) {
+        // Text that was already there when something was added after it.
+        const carried = (k === "aug" || k === "op") && this.parts(cur.e) && this.sameLoop(cur.e, nxt.e);
+        out.push({ ...cur, made: false, carried });
+        cur = { ...nxt };
+        continue;
+      }
+      out.push({ ...cur, made: true });
+      if (k === "input") break;
+      const count = this.counted(cur.e);
+      const q = count ? null : this.choice(cur.e);
+      if (count) cur = count;
+      else if (q !== null) cur = { e: q, a: 0, b: Infinity };
+      else if (guard >= 0) {
+        cur = { e: guard, a: 0, b: Infinity, because: true, left };
+        guard = -1;
+        left = false;
+      } else cur = null;
+    }
+    return out;
+  }
+
+  // What chose one of several literals: the index into a string, the test of "a" if x else "b".
+  picker(e) {
+    const k = this.k[e];
+    const q = k === "sub" && this.parts(e) ? this.p[e][1] : k === "ifexp" ? this.p[e][0] : k === "bool" && this.p[e].length > 1 ? this.p[e][0] : -1;
+    return q >= 0 && this.k[q] !== "const" ? q : -1;
+  }
+
+  isLiteral(q) {
+    for (let i = 0; i < 40 && q >= 0; i++) {
+      if (this.k[q] === "const") return true;
+      if (!COPIES.has(this.k[q])) return false;
+      q = this.s[q];
+    }
+    return false;
+  }
+
+  isCondition(e) {
+    return e >= 0 && (this.k[e] === "test" || this.k[e] === "caught");
+  }
+
+  // The path cut into steps, one per statement that ran.
+  steps(path) {
+    const out = [];
+    let kept = [];
+    for (const p of path) {
+      const k = this.k[p.e];
+      const nd = this.node(p.e);
+      const last = out[out.length - 1];
+      if (p.carried) continue;
+      if (k === "kept") {
+        if (this.k[this.c[p.e]] !== "end") kept.push(p.e);
+        continue;
+      }
+      const start = (kind) => {
+        out.push({ kind, stmt: nd.stmt, root: this.main(p.e), path: [p], because: !!p.because });
+        if (kept.length) out[out.length - 1].kept = kept;
+        kept = [];
+      };
+      if (k === "input") {
+        start("input");
+        out[out.length - 1].input = this.input(p.e);
+      } else if (!nd.l0) {
+        if (last) last.path.push(p);
+      } else if (!p.because && last && last.kind === "code" && last.stmt === nd.stmt && k !== "param" && this.inside(last, p.e)) {
+        last.path.push(p);
+      } else start(k === "param" || k === "given" ? "param" : "code");
+    }
+    return out;
+  }
+
+  // Long stretches that go round and round in the same few statements: [[first, last]], to be folded.
+  runs(steps) {
+    const out = [];
+    for (let i = 0; i < steps.length; ) {
+      const seen = new Set();
+      let j = i;
+      while (j < steps.length && steps[j].kind !== "input" && (seen.has(steps[j].stmt) || seen.size < 5)) seen.add(steps[j++].stmt);
+      while (j > i && steps.slice(i, j).filter((s) => s.stmt === steps[j - 1].stmt).length < 2) j--;
+      const kinds = new Set(steps.slice(i, j).map((s) => s.stmt)).size;
+      if (j - i >= 8 && j - i >= 4 * kinds) {
+        out.push([i, j - 1]);
+        i = j;
+      } else i++;
+    }
+    return out;
+  }
+
+  // The event that stands for the whole statement, for events that are only a detail of it.
+  main(e) {
+    const c = this.c[e];
+    if (this.k[e] === "set" && c >= 0 && this.k[c] === "iter" && this.node(c).id === this.node(e).stmt) return c;
+    if (this.k[e] === "put" && this.s[e] >= 0 && this.n[this.s[e]] === this.n[e]) return this.s[e];
+    return e;
+  }
+
+  // Whether event q is part of the statement of a step, rather than an earlier run of the same statement.
+  inside(step, q) {
+    const prev = step.path[step.path.length - 1].e;
+    const nq = this.node(q), np = this.node(prev);
+    if (["aug", "set", "ret", "iter", "test"].includes(this.k[q]) && nq.stmt === nq.id) return false;
+    return nq.id !== np.id || this.k[q] !== this.k[prev] || this.k[q] === "str";
+  }
+
+  // -- how a statement looked when it ran
+
+  // The source of an event's node with its operands replaced by their values:
+  // a list of {text} and {e, text, name}.
+  pieces(e) {
+    const out = [];
+    const nd = this.node(e);
+    const lines = this.files[nd.file]?.lines ?? [];
+    const put = (t) => {
+      if (!t) return;
+      const last = out[out.length - 1];
+      if (last && last.e === undefined) last.text += t;
+      else out.push({ text: t });
+    };
+    const chip = (q, src) => out.push({ e: q, text: this.show(q), name: src });
+    const walk = (q, depth) => {
+      const nd = this.node(q);
+      const kids = [];
+      if (this.aligned(q)) nd.ch.forEach((c, i) => {
+        const cn = this.nodes[c];
+        const r = this.p[q][i];
+        if (r === undefined || !cn || !cn.l0) return;
+        kids.push([cn, r]);
+      });
+      // The object whose attribute or item is set reads better by its name.
+      if (this.k[q] === "set" && kids.length > 1) kids[1][1] = -1;
+      kids.sort((a, b) => a[0].l0 - b[0].l0 || a[0].c0 - b[0].c0);
+      let at = [nd.l0, nd.c0];
+      for (const [cn, r] of kids) {
+        if (cn.l0 < at[0] || (cn.l0 === at[0] && cn.c0 < at[1])) continue;
+        put(between(lines, at, [cn.l0, cn.c0]));
+        const src = slice(lines, cn);
+        if (r < 0) put(src);
+        else if (this.k[r] === "const") put(src);
+        else if (this.n[r] === cn.id && depth < 6 && INLINE.has(this.k[r])) walk(r, depth + 1);
+        else if (this.k[r] === "def" || this.k[r] === "import") put(src);
+        else chip(r, src);
+        at = [cn.l1, cn.c1];
+      }
+      put(between(lines, at, [nd.l1, nd.c1]));
+    };
+    walk(e, 0);
+    for (const p of out) if (p.e === undefined) p.text = p.text.replace(/\s*\n\s*/g, " ");
+    return out;
+  }
+
+  // Whether an event's operands correspond one by one to the pieces of its source.
+  aligned(e) {
+    const nd = this.node(e);
+    const k = this.k[e];
+    if (k === "bool") return true; // the operands after the last one shown were never looked at
+    if (this.p[e].length !== nd.ch.length) return false;
+    if (k === "op" || k === "bool" || k === "fstring" || k === "format" || k === "exc") return true;
+    return ALIGNED[k] === nd.kind || (k === "test" && nd.kind !== "case");
+  }
+
+  // The rounds of an accumulation such as `total += x`, oldest first: [{e, prev, parts}].
+  rounds(e, max = 5000) {
+    const nd = this.node(e);
+    const out = [];
+    let cur = e;
+    while (cur >= 0 && out.length < max) {
+      const k = this.k[cur];
+      if (k === "kept" || (k === "iter" && this.s[cur] >= 0)) {
+        cur = this.s[cur];
+        continue;
+      }
+      if (this.node(cur).id !== nd.id) break;
+      let prev = -1, own = [];
+      if (k === "aug") {
+        prev = this.p[cur][0];
+        own = [this.p[cur][1]];
+      } else if (k === "set") {
+        // x = x op something
+        const op = this.s[cur];
+        if (op < 0 || (this.k[op] !== "op" && this.k[op] !== "call")) break;
+        const i = this.p[op].findIndex((q) => q >= 0 && this.sameLoop(cur, q));
+        if (i < 0) {
+          if (!out.length) return [];
+          own = this.p[op].filter((q) => q >= 0);
+        } else {
+          prev = this.p[op][i];
+          own = this.p[op].filter((q, j) => q >= 0 && j !== i);
+        }
+      } else break;
+      out.push({ e: cur, own });
+      cur = prev;
+    }
+    return out.reverse();
+  }
+
+  // What an event happened under, innermost first: tests, loop rounds and calls.
+  under(e, max = 12) {
+    const out = [];
+    let c = this.c[e];
+    while (c >= 0 && out.length < max) {
+      if (out.length && this.n[out[out.length - 1]] === this.n[c] && this.k[c] !== "call") {
+        c = this.c[c];
+        continue;
+      }
+      out.push(c);
+      c = this.c[c];
+    }
+    return out;
+  }
+
+  // How many rounds of its loop a loop event was: {i, of}.
+  round(e) {
+    const x = this.x[e];
+    return x && x.i !== undefined ? x.i + 1 : null;
+  }
+
+  // -- the other direction
+
+  users() {
+    if (this.rev) return this.rev;
+    const n = this.size;
+    const count = new Uint32Array(n + 1);
+    const each = (f) => {
+      for (let i = 0; i < n; i++) {
+        const go = (q, w) => q >= 0 && f(i, q, w);
+        const x = this.x[i];
+        if (Array.isArray(x)) for (const r of x) go(r[2], 1);
+        else if (x && x.el) for (const r of x.el) go(r, 1);
+        const copied = this.s[i] >= 0 || Array.isArray(x);
+        for (const r of this.p[i]) go(r, copied ? 0 : 1);
+        go(this.s[i], 1);
+        go(this.c[i], 0);
+        if (this.w[i]) for (const r of this.w[i]) go(r, this.k[r] === "whole" && !copied ? 1 : 0);
+        if (this.e[i]) for (const r of this.e[i]) go(r, 0);
+      }
+    };
+    each((i, q) => count[q + 1]++);
+    for (let i = 0; i < n; i++) count[i + 1] += count[i];
+    const fill = count.slice();
+    const to = new Uint32Array(count[n]), how = new Uint8Array(count[n]);
+    each((i, q, w) => {
+      how[fill[q]] = w;
+      to[fill[q]++] = i;
+    });
+    return (this.rev = { count, to, how });
+  }
+
+  // What some characters of an input, or some events, went into: per output a list of [a, b, level].
+  forward(starts) {
+    const { count, to, how } = this.users();
+    const res = this.outs.map(() => []);
+    const chunks = new Map();
+    this.outs.forEach((o, oi) =>
+      o.evs.forEach((e, i) => {
+        if (e < 0) return;
+        if (!chunks.has(e)) chunks.set(e, []);
+        chunks.get(e).push([oi, o.at[i], o.chunks ? 0 : (i + 1 < o.at.length ? o.at[i + 1] : o.text.length) - o.at[i]]);
+      }),
+    );
+    const seen = new Map();
+    const mark = new Uint8Array(this.size);
+    for (const level of [2, 1]) {
+      const todo = level === 2 ? starts.map((s) => [...s]) : [...seen].flatMap(([e, rs]) => rs.map((r) => [e, r[0], r[1]]));
+      const push = (e, a, b) => {
+        const old = seen.get(e);
+        if (old) {
+          for (const r of old) if (r[0] <= a && b <= r[1]) return;
+          if (old.length > 12) return;
+          old.push([a, b]);
+        } else seen.set(e, [[a, b]]);
+        todo.push([e, a, b]);
+      };
+      while (todo.length) {
+        const [e, a, b] = todo.pop();
+        if (!mark[e]) mark[e] = level;
+        for (const [oi, at, len] of chunks.get(e) ?? []) {
+          const lo = Math.max(0, a), hi = Math.min(len, b);
+          if (hi > lo && level === 2) res[oi].push([at + lo, at + hi, level]);
+          else if (level === 1) res[oi].push([at, at + len, level]);
+        }
+        for (let i = count[e]; i < count[e + 1]; i++) {
+          const u = to[i];
+          const ps = this.parts(u);
+          if (ps) {
+            for (const [s, t, q, o] of ps) {
+              if (q !== e) continue;
+              if (o < 0) push(u, s, t);
+              else if (a < o + t - s && o < b) push(u, s + Math.max(a, o) - o, s + Math.min(b, o + t - s) - o);
+            }
+            if (level === 1 && !how[i]) push(u, 0, Infinity);
+          } else if (this.s[u] === e) push(u, a, b);
+          else if (how[i] || level === 1) push(u, 0, Infinity);
+        }
+      }
+    }
+    return { outs: res, mark };
+  }
+
+  // The events that read some characters of an input.
+  readers(src, a, b) {
+    const out = [];
+    for (let i = 0; i < this.size; i++) {
+      const r = this.input(i);
+      if (r && r.src === src && r.a < b && a < r.b) out.push([i, Math.max(a, r.a) - r.a, Math.min(b, r.b) - r.a]);
+    }
+    return out;
+  }
+
+  // Events whose statement starts on a line, in the order they happened.
+  onLine(file, line) {
+    const out = [];
+    for (let i = 0; i < this.size; i++) {
+      const nd = this.node(i);
+      if (nd.file === file && nd.l0 && this.nodes[nd.stmt].l0 === line && STATEMENTS.has(this.k[i]) && nodeKind(nd.kind) === this.k[i]) out.push(i);
+    }
+    return out;
+  }
+}
+
+const ALIGNED = {
+  set: "set", aug: "aug", ret: "return", iter: "for", call: "call", print: "call", put: "call", attr: "attr", sub: "sub", slice: "slice",
+  tuple: "tuple", list: "list", set_: "set", dict: "dict", ifexp: "ifexp", raise: "raise", assert: "assert", exc: "call",
+};
+const INLINE = new Set(["op", "bool", "format", "fstring", "ifexp", "tuple", "list", "set", "dict", "str"]);
+const STATEMENTS = new Set(["set", "aug", "ret", "test", "iter", "print", "call"]);
+
+function nodeKind(k) {
+  return { set: "set", aug: "aug", return: "ret", if: "test", while: "test", for: "iter", call: "call" }[k] ?? k;
+}
+
+function lineStarts(t) {
+  const out = [0];
+  for (let i = t.indexOf("\n"); i >= 0; i = t.indexOf("\n", i + 1)) out.push(i + 1);
+  return out;
+}
+
+function lineOf(starts, pos) {
+  let lo = 0, hi = starts.length - 1;
+  while (lo < hi) {
+    const m = (lo + hi + 1) >> 1;
+    if (starts[m] <= pos) lo = m;
+    else hi = m - 1;
+  }
+  return lo;
+}
+
+function wordAt(t, pos, a, b) {
+  const edge = /[\s,;|"'()[\]{}<>]/;
+  if (edge.test(t[pos])) return /\s/.test(t[pos]) ? null : [pos, pos + 1];
+  let i = pos, j = pos + 1;
+  while (i > a && !edge.test(t[i - 1])) i--;
+  while (j < b && !edge.test(t[j])) j++;
+  return [i, j];
+}
+
+// Positions count characters, JavaScript counts UTF-16 units. They differ only beyond the BMP.
+function cut(line, a, b) {
+  if (line === undefined) return "";
+  return /[\ud800-\udbff]/.test(line) ? Array.from(line).slice(a, b).join("") : line.slice(a, b);
+}
+
+function between(lines, [l0, c0], [l1, c1]) {
+  if (l0 === l1) return cut(lines[l0 - 1], c0, c1);
+  const out = [cut(lines[l0 - 1], c0)];
+  for (let l = l0 + 1; l < l1; l++) out.push(lines[l - 1]);
+  out.push(cut(lines[l1 - 1], 0, c1));
+  return out.join("\n");
+}
+
+function slice(lines, nd) {
+  return nd.l0 ? between(lines, [nd.l0, nd.c0], [nd.l1, nd.c1]) : "";
+}
+
+// Draws a trace: the printout, the trail, the program and what it read.
+// mount(element, data, options) returns {explain(outIndex, position), clear(), destroy()}.
+
+const KEYWORDS = new Set(
+  "and as assert async await break class continue def del elif else except finally for from global if import in is lambda match case nonlocal not or pass raise return try while with yield None True False".split(" "),
+);
+const PAGE = 1500;
+
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs ?? {})) {
+    if (v === false || v == null) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat(Infinity)) if (c != null && c !== false) el.append(c);
+  return el;
+}
+
+const plural = (n, one, many = one + "s") => `${n.toLocaleString("en")} ${n === 1 ? one : many}`;
+const ordinal = (n) => n + (n % 100 > 10 && n % 100 < 14 ? "th" : (["th", "st", "nd", "rd"][n % 10] ?? "th"));
+
+function mount(root, data, options = {}) {
+  const T = new Trace(data);
+  const still = matchMedia("(prefers-reduced-motion: reduce)");
+  root.classList.add("hc");
+  root.textContent = "";
+
+  // -- the frame of the page
+
+  const outTabs = h("div", { class: "tabs", role: "tablist" });
+  const paper = h("div", { class: "paper", tabindex: 0, role: "group", "aria-label": "What the program printed. Use the arrow keys to move and Enter to ask." });
+  const outPane = h("section", { class: "pane out" }, h("div", { class: "bar" }, h("h2", {}, "It printed"), outTabs), h("div", { class: "scroll" }, paper));
+  const trail = h("section", { class: "pane trail", "aria-live": "polite" });
+  const codeTabs = h("div", { class: "tabs", role: "tablist" });
+  const listing = h("div", { class: "listing" });
+  const codePane = h("section", { class: "pane code" }, h("div", { class: "bar" }, h("h2", {}, "The program"), codeTabs), h("div", { class: "scroll" }, listing));
+  const srcTabs = h("div", { class: "tabs", role: "tablist" });
+  const input = h("div", { class: "listing input" });
+  const srcPane = h("section", { class: "pane src" }, h("div", { class: "bar" }, h("h2", {}, "It read"), srcTabs), h("div", { class: "scroll" }, input));
+  const wires = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  wires.setAttribute("class", "wires");
+  wires.setAttribute("aria-hidden", "true");
+  const right = h("div", { class: "right" }, codePane, srcPane);
+  const grid = h("div", { class: "grid" }, outPane, trail, right);
+  root.append(grid, wires);
+
+  const S = { out: 0, file: 0, src: -1, token: null, path: null, steps: [], closure: null, forward: null, line: null, hover: null, openRounds: false };
+  const shownSources = T.sources.map((s, i) => i).filter((i) => T.sources[i].text && !["program name"].includes(T.sources[i].name));
+  if (!shownSources.length) srcPane.hidden = true;
+  else S.src = shownSources.find((i) => !/^argument/.test(T.sources[i].name)) ?? shownSources[0];
+  if (!T.outs.length) T.outs.push({ name: "stdout", text: "", at: [], evs: [], starts: [0] });
+
+  // -- the printout
+
+  const outName = (n) => ({ stdout: "screen", stderr: "errors", error: "crash" })[n] ?? n;
+
+  function drawOut() {
+    outTabs.textContent = "";
+    if (T.outs.length > 1)
+      T.outs.forEach((o, i) =>
+        outTabs.append(h("button", { role: "tab", "aria-selected": String(i === S.out), onclick: () => ((S.out = i), drawOut(), paint()) }, outName(o.name))),
+      );
+    const o = T.outs[S.out];
+    paper.textContent = "";
+    paper.classList.toggle("crash", o.name === "error");
+    const n = o.text.endsWith("\n") ? o.starts.length - 1 : o.starts.length;
+    if (!o.text) paper.append(h("p", { class: "empty" }, "The program printed nothing."));
+    let i = 0;
+    const more = () => {
+      const f = document.createDocumentFragment();
+      const end = Math.min(n, i + PAGE);
+      for (; i < end; i++) f.append(outLine(o, i));
+      paper.querySelector(".more")?.remove();
+      paper.append(f);
+      if (i < n) paper.append(h("button", { class: "more", onclick: more }, `Show ${Math.min(PAGE, n - i).toLocaleString("en")} more of ${n.toLocaleString("en")} lines`));
+    };
+    drawOut.until = (line) => {
+      while (i <= line && i < n) more();
+    };
+    if (o.text) more();
+  }
+
+  function outLine(o, i) {
+    const el = h("div", { class: "l" });
+    el.dataset.i = i;
+    el.textContent = lineText(o, i) || "\u200b";
+    return el;
+  }
+
+  const lineText = (o, i) => o.text.slice(o.starts[i], i + 1 < o.starts.length ? o.starts[i + 1] - 1 : undefined);
+
+  // Redraws one line with the given marks: [a, b, class] in positions of the whole text.
+  function markLine(o, el, marks) {
+    const i = +el.dataset.i;
+    const from = o.starts[i], t = lineText(o, i);
+    if (!marks.length) {
+      if (el.firstElementChild) el.textContent = t || "\u200b";
+      return;
+    }
+    fillMarked(el, t, marks.map(([a, b, c]) => [a - from, b - from, c]));
+  }
+
+  function fillMarked(el, t, marks) {
+    el.textContent = "";
+    const cuts = new Set([0, t.length]);
+    for (const [a, b] of marks) {
+      if (a > 0 && a < t.length) cuts.add(a);
+      if (b > 0 && b < t.length) cuts.add(b);
+    }
+    const at = [...cuts].sort((a, b) => a - b);
+    for (let i = 0; i + 1 < at.length; i++) {
+      const cls = [...new Set(marks.filter(([a, b]) => a <= at[i] && b >= at[i + 1]).map((m) => m[2]))];
+      const s = t.slice(at[i], at[i + 1]);
+      el.append(cls.length ? h("mark", { class: cls.join(" ") }, s) : s);
+    }
+    if (!t) el.append("\u200b");
+  }
+
+  function posAt(ev) {
+    let node, off;
+    if (document.caretPositionFromPoint) {
+      const p = document.caretPositionFromPoint(ev.clientX, ev.clientY);
+      if (!p) return -1;
+      node = p.offsetNode;
+      off = p.offset;
+    } else if (document.caretRangeFromPoint) {
+      const r = document.caretRangeFromPoint(ev.clientX, ev.clientY);
+      if (!r) return -1;
+      node = r.startContainer;
+      off = r.startOffset;
+    }
+    const el = (node?.nodeType === 3 ? node.parentElement : node)?.closest?.(".l");
+    if (!el || node.nodeType !== 3) return { el: null, pos: -1 };
+    let n = off;
+    const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (w.nextNode() && w.currentNode !== node) n += w.currentNode.length;
+    // The caret sits between characters; take the character that is under the pointer.
+    const r = document.createRange();
+    if (off > 0) {
+      r.setStart(node, off - 1);
+      r.setEnd(node, off);
+      const b = r.getBoundingClientRect();
+      if (ev.clientX < b.right && ev.clientX >= b.left) n--;
+      else if (off >= node.length && ev.clientX > b.right + 2) return { el, pos: -1 };
+    }
+    return { el, pos: n };
+  }
+
+  function outPos(ev) {
+    const { el, pos } = posAt(ev);
+    if (!el || pos < 0 || !paper.contains(el)) return -1;
+    return T.outs[S.out].starts[+el.dataset.i] + pos;
+  }
+
+  let frame = 0;
+  paper.addEventListener("pointermove", (ev) => {
+    if (ev.pointerType === "touch") return;
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => {
+      const p = outPos(ev);
+      const t = p < 0 ? null : T.token(S.out, p);
+      if (t?.a === S.hover?.a && t?.b === S.hover?.b) return;
+      S.hover = t;
+      paper.classList.toggle("can", !!t);
+      paintOut();
+    });
+  });
+  paper.addEventListener("pointerleave", () => {
+    cancelAnimationFrame(frame);
+    if (S.hover) {
+      S.hover = null;
+      paintOut();
+    }
+  });
+  paper.addEventListener("click", (ev) => {
+    if (String(getSelection())) return;
+    const p = outPos(ev);
+    if (p >= 0) explain(S.out, p, true);
+  });
+  paper.addEventListener("keydown", (ev) => {
+    const d = { ArrowRight: 1, ArrowLeft: -1 }[ev.key];
+    const o = T.outs[S.out];
+    if (d) {
+      let p = S.hover ? (d > 0 ? S.hover.b : S.hover.a - 1) : S.token?.out === S.out ? (d > 0 ? S.token.b : S.token.a - 1) : d > 0 ? 0 : o.text.length - 1;
+      let t = null;
+      while (p >= 0 && p < o.text.length && !(t = T.token(S.out, p))) p += d;
+      if (t) {
+        S.hover = t;
+        paintOut();
+        reveal(paper.querySelector("mark.hover"));
+      }
+      ev.preventDefault();
+    } else if (ev.key === "Enter" && S.hover) {
+      explain(S.out, S.hover.a, true);
+      ev.preventDefault();
+    } else if (ev.key === "Escape") clear();
+  });
+
+  function paintOut() {
+    const o = T.outs[S.out];
+    const marks = [];
+    if (S.forward) for (const [a, b, l] of S.forward.outs[S.out] ?? []) marks.push([a, b, l === 2 ? "got" : "maybe"]);
+    for (const [a, b] of S.shown?.[S.out] ?? []) marks.push([a, b, "came"]);
+    if (S.token && S.token.out === S.out) marks.push([S.token.a, S.token.b, "asked"]);
+    if (S.hover) marks.push([S.hover.a, S.hover.b, "hover"]);
+    const by = new Map();
+    for (const m of marks) {
+      for (let i = lineOf(o.starts, m[0]); i < o.starts.length && o.starts[i] < m[1]; i++) {
+        if (!by.has(i)) by.set(i, []);
+        by.get(i).push(m);
+      }
+    }
+    for (const el of paper.querySelectorAll(".l")) markLine(o, el, by.get(+el.dataset.i) ?? []);
+  }
+
+  // -- the program
+
+  // Comments and keywords of a file: per line a list of [a, b, class].
+  function tint(f) {
+    if (f.tint) return f.tint;
+    const out = (f.tint = f.lines.map(() => []));
+    const starts = lineStarts(f.text);
+    const re = /(#[^\n]*)|(?:\b[rbfuRBFU]{1,2})?(?:"""[^]*?(?:"""|$)|'''[^]*?(?:'''|$)|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|([A-Za-z_]\w*)/g;
+    for (const m of f.text.matchAll(re)) {
+      const c = m[1] ? "com" : m[2] && KEYWORDS.has(m[2]) ? "kw" : null;
+      if (!c) continue;
+      const l = lineOf(starts, m.index);
+      out[l].push([m.index - starts[l], m.index - starts[l] + m[0].length, c]);
+    }
+    return out;
+  }
+
+  function drawCode() {
+    codeTabs.textContent = "";
+    const files = T.files.map((f, i) => i).filter((i) => T.files[i].text);
+    if (files.length > 1)
+      for (const i of files) codeTabs.append(h("button", { role: "tab", "aria-selected": String(i === S.file), onclick: () => ((S.file = i), drawCode(), paint()) }, T.files[i].name.split("/").pop()));
+    listing.textContent = "";
+    const f = T.files[S.file];
+    if (!f) return;
+    const cold = new Set(f.cold ?? []);
+    const lines = f.lines.at(-1) === "" ? f.lines.slice(0, -1) : f.lines;
+    lines.forEach((t, i) => {
+      const code = h("span", { class: "t" });
+      const row = h("div", { class: "row" + (cold.has(i + 1) ? " cold" : "") }, h("button", { class: "no", tabindex: -1, "aria-label": `Line ${i + 1}` }, String(i + 1)), h("span", { class: "tag" }), code);
+      row.dataset.l = i + 1;
+      listing.append(row);
+    });
+  }
+
+  listing.addEventListener("click", (ev) => {
+    const row = ev.target.closest(".row");
+    if (!row || String(getSelection())) return;
+    askLine(S.file, +row.dataset.l);
+  });
+
+  function paintCode() {
+    const f = T.files[S.file];
+    if (!f) return;
+    const m = S.closure?.lines[S.file];
+    const tags = new Map(), spans = new Map();
+    S.steps.forEach((s, i) => {
+      if (s.kind === "input") return;
+      const nd = T.node(s.root);
+      if (nd.file !== S.file) return;
+      if (!tags.has(nd.l0)) tags.set(nd.l0, []);
+      tags.get(nd.l0).push(i + 1);
+      for (let l = nd.l0; l <= nd.l1; l++) {
+        if (!spans.has(l)) spans.set(l, []);
+        spans.get(l).push([l === nd.l0 ? nd.c0 : 0, l === nd.l1 ? nd.c1 : 1e9, (s.because ? "why" : "came") + (S.active === i ? " now" : "")]);
+      }
+    });
+    listing.classList.toggle("lit", !!(S.closure || S.forward || S.line));
+    for (const row of listing.children) {
+      const l = +row.dataset.l;
+      const lev = S.forward ? S.forward.lines?.[S.file]?.get(l) : m?.get(l);
+      row.classList.toggle("main", lev === 2);
+      row.classList.toggle("side", lev === 1);
+      row.classList.toggle("here", S.line?.file === S.file && S.line.line === l);
+      const t = f.lines[l - 1] ?? "";
+      const marks = [...(tint(f)[l - 1] ?? [])];
+      for (const [a, b, c] of spans.get(l) ?? []) marks.push([a, Math.min(b, t.length), c]);
+      const ind = t.length - t.trimStart().length;
+      fillMarked(row.lastChild, t, marks.map(([a, b, c]) => [Math.max(a, ind), b, c]));
+      const tag = row.children[1];
+      const ns = tags.get(l);
+      tag.textContent = ns ? (ns.length > 2 ? `${ns[0]}…` : ns.join(" ")) : "";
+    }
+  }
+
+  // -- what it read
+
+  function drawSrc() {
+    srcTabs.textContent = "";
+    if (S.src < 0) return;
+    if (shownSources.length > 1)
+      for (const i of shownSources) srcTabs.append(h("button", { role: "tab", "aria-selected": String(i === S.src), onclick: () => ((S.src = i), drawSrc(), paint()) }, T.sources[i].name.split("/").pop()));
+    else srcTabs.append(h("span", { class: "only" }, T.sources[S.src].name));
+    input.textContent = "";
+    const s = T.sources[S.src];
+    const n = s.text.endsWith("\n") ? s.starts.length - 1 : s.starts.length;
+    let i = 0;
+    const more = () => {
+      const f = document.createDocumentFragment();
+      const end = Math.min(n, i + PAGE);
+      for (; i < end; i++) {
+        const row = h("div", { class: "row" }, h("span", { class: "no" }, String(i + 1)), h("span", { class: "t l" }));
+        row.lastChild.dataset.i = i;
+        row.lastChild.textContent = lineText(s, i) || "\u200b";
+        f.append(row);
+      }
+      input.querySelector(".more")?.remove();
+      input.append(f);
+      if (i < n) input.append(h("button", { class: "more", onclick: () => (more(), paintSrc()) }, `Show more of ${n.toLocaleString("en")} lines`));
+    };
+    drawSrc.until = (line) => {
+      while (i <= line && i < n) more();
+    };
+    more();
+  }
+
+  input.addEventListener("click", (ev) => {
+    if (String(getSelection())) return;
+    const { el, pos } = posAt(ev);
+    if (!el || pos < 0) return;
+    const s = T.sources[S.src];
+    const p = s.starts[+el.dataset.i] + pos;
+    const w = p < s.text.length ? wordAt(s.text, p, 0, s.text.length) : null;
+    if (w) askInput(S.src, w[0], w[1]);
+  });
+
+  function paintSrc() {
+    if (S.src < 0) return;
+    const s = T.sources[S.src];
+    const marks = [];
+    for (const [a, b, l] of S.closure?.inputs.get(S.src) ?? []) marks.push([a, b, l === 2 ? "read" : "maybe"]);
+    S.steps.forEach((st, i) => {
+      if (st.kind === "input" && st.input.src === S.src && st.input.a >= 0) {
+        const { a, b } = st.path[0];
+        marks.push([st.input.a + a, Math.min(st.input.b, st.input.a + b), "read now"]);
+      }
+    });
+    if (S.from && S.from.src === S.src) marks.push([S.from.a, S.from.b, "asked"]);
+    const by = new Map();
+    for (const m of marks)
+      for (let i = lineOf(s.starts, m[0]); i < s.starts.length && s.starts[i] < m[1]; i++) {
+        if (!by.has(i)) by.set(i, []);
+        by.get(i).push(m);
+      }
+    input.classList.toggle("lit", !!S.closure);
+    for (const el of input.querySelectorAll(".l")) {
+      const ms = by.get(+el.dataset.i) ?? [];
+      markLine(s, el, ms);
+      el.parentElement.classList.toggle("main", ms.some((m) => m[2] !== "maybe"));
+      el.parentElement.classList.toggle("side", ms.some((m) => m[2] === "maybe"));
+    }
+  }
+
+  // -- the trail
+
+  // A value that can be asked about. A span, because a button would not wrap like the text around it.
+  function chip(q, cls, onclick, text) {
+    const press = (ev) => {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      ev.preventDefault();
+      onclick();
+    };
+    return h("span", { class: "chip " + (cls ?? ""), role: "button", tabindex: 0, onclick, onkeydown: press, title: "Ask how come" }, text ?? T.show(q));
+  }
+
+  function values(step, i) {
+    // The statement with its values filled in; the one that the next step explains is marked.
+    const ps = T.pieces(step.root);
+    const follow = nextOf(i);
+    const out = [];
+    let marked = false;
+    let any = false;
+    for (const p of ps) {
+      if (p.e === undefined) {
+        out.push(p.text);
+        continue;
+      }
+      any = true;
+      const on = !marked && leads(p.e, follow, step);
+      marked ||= on;
+      out.push(chip(p.e, on ? "on" : "", () => turn(i, p.e), p.text));
+    }
+    return { any, marked, el: h("code", { class: "vals" }, out) };
+  }
+
+  // The events that come after step i on the path.
+  function nextOf(i) {
+    const s = S.steps[i];
+    const set = new Set(s.path.slice(1).map((p) => p.e));
+    const n = S.steps[i + 1];
+    if (n && !n.because) for (const p of n.path) set.add(p.e);
+    return set;
+  }
+
+  function leads(q, follow, step) {
+    if (q === step.root) return false;
+    for (let i = 0; i < 60 && q >= 0; i++) {
+      if (follow.has(q)) return true;
+      if (T.k[q] !== "kept") return false;
+      q = T.s[q];
+    }
+    return false;
+  }
+
+  const where = (nd) => (T.files.filter((f) => f.text).length > 1 ? `${T.files[nd.file].name.split("/").pop()} line ${nd.l0}` : `Line ${nd.l0}`);
+
+  function condition(c) {
+    // How a test is put into words.
+    const nd = T.node(c);
+    if (T.k[c] === "caught") return { text: T.show(c, 90), tail: `was caught on line ${nd.l0}` };
+    if (nd.kind === "case") return { text: "case " + T.source(nd), tail: "matched" };
+    return { text: T.source(nd).replace(/\s+/g, " "), tail: `was ${T.text(c)}` };
+  }
+
+  function under(step, i) {
+    // The conditions a step ran under, leaving out the one the trail is about to go through.
+    const seen = new Set(S.steps.filter((s) => s.because).map((s) => s.path[0].e));
+    const list = T.under(step.root);
+    const out = [];
+    for (const c of list) {
+      const k = T.k[c];
+      if (k === "call") break;
+      if (k === "iter") {
+        if (T.node(c).l0 === T.node(step.root).l0) continue;
+        if (T.round(c) !== null && !out.some((o) => o.round)) out.push({ round: T.round(c), line: T.node(c).l0 });
+      } else if (T.isCondition(c) && !seen.has(c)) out.push({ c });
+      if (out.length >= 3) break;
+    }
+    const conds = out.filter((o) => o.c !== undefined).map((o) => {
+      const { text, tail } = condition(o.c);
+      return h("p", { class: "because" }, "only because ", chip(o.c, "why", () => turn(i, o.c, true), text), " " + tail);
+    });
+    const r = out.find((o) => o.round);
+    return { conds, round: r && T.node(step.root).l0 !== r.line ? `round ${r.round} of the loop on line ${r.line}` : "" };
+  }
+
+  function rounds(step, i) {
+    const e = step.path.find((p) => ["aug", "set"].includes(T.k[p.e]) && T.node(p.e).stmt === step.stmt)?.e;
+    if (e === undefined) return null;
+    const rs = T.rounds(e);
+    if (rs.length < 2) return null;
+    const name = T.node(e).label;
+    const head = T.k[e] === "aug" ? { "+": "Added up", "*": "Multiplied up" }[T.node(e).op] ?? "Built up" : "Built up";
+    const next = nextOf(i);
+    const row = (r, j) => {
+      const own = r.own.filter((q) => T.k[q] !== "const");
+      return h("tr", { class: r.own.some((q) => leads(q, next, step)) && r.e === e ? "this" : "" },
+        h("td", {}, String(j + 1)),
+        h("td", {}, (own.length ? own : r.own).map((q) => chip(q, "", () => turnRound(i, r.e, q)))),
+        h("td", {}, T.show(r.e, 30)),
+      );
+    };
+    const most = 8;
+    const body = h("tbody", {}, rs.length <= most ? rs.map(row) : [...rs.slice(0, 3).map(row), h("tr", { class: "gap" }, h("td", { colspan: 3 }, h("button", { onclick: (ev) => { body.textContent = ""; body.append(...rs.slice(0, 2000).map(row)); wire(); } }, `${rs.length - 6} more`))), ...rs.slice(-3).map((r, j) => row(r, rs.length - 3 + j))]);
+    return h("details", { class: "rounds", open: rs.length <= 12, ontoggle: wire },
+      h("summary", {}, `${head} in ${plural(rs.length, "step")}`),
+      h("table", {}, h("thead", {}, h("tr", {}, h("th", {}), h("th", {}, T.node(e).op ? { "+": "added" }[T.node(e).op] ?? "used" : "used"), h("th", {}, name || "value"))), body),
+    );
+  }
+
+  function keptNote(step, i) {
+    if (!step.kept || S.steps[i + 1]?.path[0].left) return null;
+    const by = new Map();
+    for (const k of step.kept) {
+      const g = T.c[k];
+      if (g < 0) continue;
+      const key = T.n[k] + ":" + T.n[g];
+      if (!by.has(key)) by.set(key, { k, g, n: 0 });
+      by.get(key).n++;
+    }
+    return [...by.values()].slice(0, 3).map(({ k, g, n }) => {
+      const nd = T.node(k);
+      const { text, tail } = condition(g);
+      const name = nd.label ? h("code", {}, nd.label) : "it";
+      return h("p", { class: "because" }, `Line ${nd.l0} could have changed `, name, " after this, but ", chip(g, "why", () => turn(i, g, true), text), ` ${tail}${n > 1 ? `, ${n} times` : ""}`);
+    });
+  }
+
+  function stepEl(step, i) {
+    const li = h("li", { class: "step" + (step.because ? " cause" : "") + (step.kind === "input" ? " read" : ""), onpointerenter: () => point(i), onpointerleave: () => point(null) });
+    li.dataset.i = i;
+    const num = h("span", { class: "n" }, String(i + 1));
+    if (step.kind === "input") {
+      const s = T.sources[step.input.src];
+      const p = step.path[0];
+      if (step.input.a < 0) {
+        li.append(num, h("p", { class: "at" }, `Read from ${s.name}`), h("code", { class: "vals" }, h("mark", { class: "read" }, T.show(p.e, 80))));
+        return li;
+      }
+      const a = step.input.a + p.a, b = Math.min(step.input.b, step.input.a + p.b);
+      const l = lineOf(s.starts, a);
+      const t = lineText(s, l);
+      const lo = a - s.starts[l], hi = Math.min(t.length, b - s.starts[l]);
+      const from = Math.max(0, lo - 30), to = Math.min(t.length, Math.max(hi + 30, from + 60));
+      const arg = /^argument/.test(s.name);
+      li.append(num,
+        h("p", { class: "at" }, arg ? `Given on the command line, ${s.name}` : `Read from ${s.name}, line ${l + 1}`),
+        h("code", { class: "vals" }, from ? "…" : "", t.slice(from, lo), h("mark", { class: "read" }, t.slice(lo, hi) || "(empty)"), t.slice(hi, to), to < t.length ? "…" : ""),
+      );
+      return li;
+    }
+    const nd = T.node(step.root);
+    const st = T.nodes[nd.stmt];
+    const k = T.k[step.path[0].e];
+    if (step.because) {
+      const c = step.path[0].e;
+      const { text, tail } = condition(c);
+      const before = S.steps[i - 1];
+      const ran = before && before.kind !== "input" ? T.node(before.root) : null;
+      li.append(num, h("p", { class: "at" }, step.path[0].left ? "It was left at that because" : ran ? `${where(ran)} ran because` : "That happened because"));
+      if (T.k[c] === "caught") li.append(h("p", { class: "cond" }, h("mark", { class: "why" }, text), " " + tail));
+      else {
+        const n = step.path[0].left ? (before?.kept ?? []).filter((q) => T.n[T.c[q]] === T.n[c]).length : 0;
+        li.append(h("p", { class: "cond" }, h("code", {}, text), " ", h("mark", { class: "why" }, tail), n > 1 ? `, ${n} times` : "", ` on line ${nd.l0}`));
+        const v = values(step, i);
+        if (v.any) li.append(v.el);
+      }
+      return li;
+    }
+    if (step.kind === "param") {
+      const call = T.c[step.path[0].e];
+      li.append(num, h("p", { class: "at" }, `${where(nd)} was given it as `, h("code", {}, nd.label), call >= 0 && T.k[call] === "call" && T.node(call).l0 ? `, by the call on line ${T.node(call).l0}` : ""));
+      li.append(h("code", { class: "vals" }, `${nd.label} = `, chip(step.path[0].e, "on", () => {}, T.show(step.path[0].e))));
+      const { conds } = under(step, i);
+      li.append(...conds);
+      return li;
+    }
+    const v = values(step, i);
+    const u = under(step, i);
+    const src = T.source(st).replace(/\s*\n\s*/g, " ");
+    const code = src.length > 160 ? src.slice(0, 158) + " …" : src;
+    li.append(num, h("p", { class: "at" }, where(nd), u.round ? h("span", { class: "round" }, `, ${u.round}`) : k === "iter" || T.k[step.root] === "iter" ? h("span", { class: "round" }, `, round ${T.round(step.root)}`) : ""), h("code", { class: "stmt" }, code));
+    if (T.k[step.root] === "iter" || k === "iter") {
+      const e = step.path[0].e;
+      const name = T.k[e] === "iter" ? T.node(e).label : T.node(e).label || T.node(step.root).label;
+      li.append(h("code", { class: "vals" }, `${name} = `, chip(e, "on", () => {}, T.show(e, 70))));
+    } else if (k === "exc") {
+      const w = v.any ? v.el : h("code", { class: "vals" }, T.source(nd));
+      w.append(h("i", {}, " raised "), h("mark", { class: "why" }, T.show(step.root, 200)));
+      li.append(w);
+    } else if (nd.kind === "sub" || nd.kind === "attr") {
+      const e = step.path[0].e;
+      li.append(h("code", { class: "vals" }, T.source(nd).replace(/\s+/g, " "), h("i", {}, " gave "), chip(e, "on", () => {}, T.show(e, 70))));
+    } else if (v.any) {
+      if (T.k[step.root] === "call" && nd.id !== nd.stmt && !v.marked) v.el.append(h("i", {}, " gave "), chip(step.root, "on", () => {}, T.show(step.root, 50)));
+      li.append(v.el);
+    } else if (nd.id !== nd.stmt || k === "call") {
+      const e = step.path[0].e;
+      const t = T.source(nd).replace(/\s+/g, " ");
+      if (t !== code && t.length < 90) li.append(h("code", { class: "vals" }, t, h("i", {}, " gave "), chip(e, "on", () => {}, T.show(e, 60))));
+    }
+    const kept = keptNote(step, i);
+    if (kept) li.append(...kept);
+    const r = rounds(step, i);
+    if (r) li.append(r);
+    li.append(...u.conds);
+    return li;
+  }
+
+  function drawTrail(jump) {
+    trail.textContent = "";
+    if (S.line) return drawLine();
+    if (S.forward) return drawForward();
+    if (!S.path) return drawWelcome();
+    const t = S.token;
+    const said = t ? T.outs[t.out].text.slice(t.a, t.b) : T.show(S.path[0].e, 60);
+    trail.append(
+      h("div", { class: "bar" }, h("h2", {}, "How come ", h("mark", { class: "asked" }, said.length > 34 ? said.slice(0, 32) + "…" : said), "?"), h("button", { class: "plain", onclick: clear }, "Clear")),
+    );
+    const ol = h("ol", { class: "steps" });
+    const all = S.steps;
+    const most = 24;
+    const fold = new Map(S.all ? [] : T.runs(all).map(([a, b]) => [a + 2, b - 1]));
+    let shown = 0, i = 0;
+    for (; i < all.length && (S.all || shown < most); i++) {
+      if (fold.has(i)) {
+        const to = fold.get(i);
+        const lines = [...new Set(all.slice(i, to + 1).map((s) => T.node(s.root).l0))].sort((a, b) => a - b);
+        const from = i;
+        const li = h("li", { class: "step fold" }, h("button", { class: "link", onclick: () => { li.replaceWith(...all.slice(from, to + 1).map((s, j) => stepEl(s, from + j))); wire(); } }, `${to - from + 1} more steps round ${lines.length === 1 ? "line" : "lines"} ${lines.join(", ")}`));
+        ol.append(li);
+        i = to;
+        continue;
+      }
+      ol.append(stepEl(all[i], i));
+      shown++;
+    }
+    const cut = i < all.length;
+    trail.append(h("div", { class: "scroll", onscroll: wire }, gist(all), ol, cut ? h("button", { class: "more", onclick: () => ((S.all = true), drawTrail(), wire()) }, `${all.length - i} more steps`) : ending(all)));
+    if (jump) trail.querySelector(".scroll").scrollTop = 0;
+  }
+
+  // Where the trail ends, for the top of it.
+  function gist(steps) {
+    const last = steps.at(-1);
+    if (!last || steps.length < 4 || S.all === undefined) return null;
+    const down = () => trail.querySelector(".step:last-child")?.scrollIntoView({ block: "center", behavior: still.matches ? "auto" : "smooth" });
+    if (last.kind !== "input" || last.input.a < 0) return null;
+    const s = T.sources[last.input.src];
+    const a = last.input.a + last.path[0].a, b = Math.min(last.input.b, last.input.a + last.path[0].b);
+    const t = s.text.slice(a, b).trim();
+    if (!t || t.includes("\n")) return null;
+    return h("p", { class: "gist" }, "This trail ends at ", h("button", { onclick: down }, h("mark", { class: "read now" }, t.length > 30 ? t.slice(0, 28) + "…" : t)), /^argument/.test(s.name) ? ` in ${s.name}.` : ` in ${s.name}, line ${lineOf(s.starts, a) + 1}.`);
+  }
+
+  function ending(steps) {
+    const last = steps.at(-1);
+    if (!last) return null;
+    if (last.kind === "input") return h("p", { class: "end" }, "That is where it came in.");
+    const e = last.path.at(-1).e;
+    if (T.k[e] === "const") return h("p", { class: "end" }, h("code", {}, T.show(e, 40)), ` is written in the program, on line ${T.node(e).l0}.`);
+    if (T.k[e] === "argv") return h("p", { class: "end" }, "That came from the command line.");
+    if (T.k[e] === "call") return h("p", { class: "end" }, "The trail ends at ", h("code", {}, (T.node(e).label || "a call") + "()"), ", which runs outside the recorded files.");
+    return null;
+  }
+
+  function drawWelcome() {
+    const tips = suggestions();
+    trail.append(
+      h("div", { class: "bar" }, h("h2", {}, "How come?")),
+      h("div", { class: "scroll welcome" },
+        h("p", { class: "lead" }, "Click anything it printed."),
+        h("p", {}, "You get the steps that made it, back to where it began. Every value in a step can be asked about too."),
+        tips.length ? h("div", { class: "tips" }, h("p", {}, "Try"), tips.map((t) => h("button", { class: "chip", onclick: () => explain(t.out, t.a, true) }, T.outs[t.out].text.slice(t.a, t.b)))) : null,
+        h("p", { class: "also" }, "It works from the other side as well: click a line of the program to see what it did, or a word in a file to see where it ended up."),
+        data.whole === false ? h("p", { class: "also" }, "This run was too long to keep in full. What is nearest to the output was kept.") : null,
+      ),
+    );
+  }
+
+  function suggestions() {
+    const out = [];
+    const add = (oi, re, last) => {
+      const text = T.outs[oi].text;
+      const all = [...text.slice(-20000).matchAll(re)];
+      for (const m of last ? all.reverse() : all) {
+        const t = T.token(oi, Math.max(0, text.length - 20000) + m.index);
+        if (t && t.b - t.a < 40 && !out.some((x) => x.out === t.out && x.a === t.a)) return out.push(t);
+      }
+    };
+    T.outs.forEach((o, i) => {
+      if (o.name === "error") add(i, /^\w[\w.]*(?=:|$)/gm, true);
+    });
+    const so = T.outs.findIndex((o) => o.name === "stdout");
+    if (so >= 0) {
+      add(so, /\d[\d.,]*/g, true);
+      add(so, /[A-Za-z]{3,}/g, false);
+    }
+    return out.slice(0, 3);
+  }
+
+  // -- asking
+
+  function clear() {
+    Object.assign(S, { token: null, path: null, steps: [], closure: null, shown: null, forward: null, line: null, from: null, all: false, active: null });
+    drawTrail();
+    paint();
+    options.onclear?.();
+  }
+
+  function explain(oi, pos, byHand) {
+    const t = T.token(oi, pos);
+    if (!t) return false;
+    if (S.out !== oi) {
+      S.out = oi;
+      drawOut();
+    }
+    Object.assign(S, { token: t, line: null, forward: null, from: null, all: false, hover: null });
+    follow(T.path(t.e, t.ea, t.eb));
+    S.closure = T.closure(t.e, t.ea, t.eb);
+    S.shown = T.shownIn(S.closure.mark);
+    settle(byHand);
+    options.onexplain?.(T.outs[oi].text.slice(t.a, t.b), t);
+    return true;
+  }
+
+  function ask(e) {
+    Object.assign(S, { token: null, line: null, forward: null, from: null, all: false });
+    follow(T.path(e));
+    S.closure = T.closure(e);
+    S.shown = T.shownIn(S.closure.mark);
+    settle(true);
+  }
+
+  function follow(path) {
+    S.path = path;
+    S.steps = T.steps(path);
+  }
+
+  // Takes another turn at step i: explains q from there on.
+  function turn(i, q, because) {
+    const s = S.steps[i];
+    const at = S.path.indexOf(s.path[0]);
+    const own = new Set(s.path.map((p) => p.e));
+    const head = S.path.slice(0, at + 1);
+    // Keep the part of the step that leads up to the value that was clicked.
+    if (!because) for (const p of s.path.slice(1)) if (p.e !== q && T.node(p.e).stmt === s.stmt && own.has(p.e) && holds(p.e, q)) head.push(p);
+    const tail = T.path(q);
+    if (because && tail.length) tail[0] = { ...tail[0], because: true };
+    follow([...head, ...tail]);
+    settle(false, i + 1);
+  }
+
+  function holds(p, q) {
+    return T.p[p].includes(q);
+  }
+
+  function turnRound(i, e, q) {
+    const s = S.steps[i];
+    const at = S.path.indexOf(s.path[0]);
+    follow([...S.path.slice(0, at), ...S.path.slice(at, at + 1), { e, a: 0, b: Infinity, made: true }, ...T.path(q)]);
+    settle(false, i + 1);
+  }
+
+  function settle(top, from = 0) {
+    // Show the file and the input that the trail visits.
+    const input = S.steps.findLast((s) => s.kind === "input" && shownSources.includes(s.input.src));
+    if (input && input.input.src !== S.src) {
+      S.src = input.input.src;
+      drawSrc();
+    } else if (!input && S.closure) {
+      const lit = [...S.closure.inputs.keys()].find((k) => shownSources.includes(k));
+      if (lit !== undefined && !S.closure.inputs.has(S.src)) {
+        S.src = lit;
+        drawSrc();
+      }
+    }
+    const files = S.steps.filter((s) => s.kind !== "input").map((s) => T.node(s.root).file);
+    if (files.length && !files.includes(S.file)) {
+      S.file = files[0];
+      drawCode();
+    }
+    drawTrail(top);
+    paint();
+    lookAt();
+    draw(from);
+  }
+
+  function paint() {
+    paintOut();
+    paintCode();
+    paintSrc();
+    wire();
+  }
+
+  // Scrolls the listing and the input so that the marked places can be seen.
+  function lookAt() {
+    const mine = S.steps.filter((s) => s.kind !== "input" && T.node(s.root).file === S.file).map((s) => T.node(s.root).l0);
+    if (mine.length) fit(codePane.querySelector(".scroll"), listing.children[Math.min(...mine) - 1], listing.children[Math.max(...mine) - 1], listing.children[mine[0] - 1]);
+    const inp = S.steps.findLast((s) => s.kind === "input" && s.input.src === S.src && s.input.a >= 0);
+    if (inp) {
+      const l = lineOf(T.sources[S.src].starts, inp.input.a + inp.path[0].a);
+      drawSrc.until(l);
+      paintSrc();
+      const row = input.children[l];
+      fit(srcPane.querySelector(".scroll"), row, row, row);
+    }
+    const mk = paper.querySelector("mark.asked");
+    if (mk) reveal(mk);
+  }
+
+  function fit(box, first, last, main) {
+    if (!first || !box.clientHeight) return;
+    const top = first.offsetTop, bottom = last.offsetTop + last.offsetHeight;
+    const pad = 40;
+    let to;
+    if (bottom - top + pad <= box.clientHeight) {
+      if (top >= box.scrollTop && bottom <= box.scrollTop + box.clientHeight) return;
+      to = (top + bottom - box.clientHeight) / 2;
+    } else to = main.offsetTop - box.clientHeight / 2;
+    box.scrollTo({ top: Math.max(0, to), behavior: still.matches ? "auto" : "smooth" });
+  }
+
+  function reveal(el) {
+    if (!el) return;
+    const box = el.closest(".scroll");
+    const r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+    if (r.top < b.top || r.bottom > b.bottom) box.scrollTop += r.top - b.top - b.height / 2;
+    if (r.left < b.left || r.right > b.right) box.scrollLeft += r.left - b.left - b.width / 3;
+  }
+
+  function point(i) {
+    S.active = i;
+    for (const p of wires.children) p.classList.toggle("now", +p.dataset.i === i);
+    for (const m of listing.querySelectorAll("mark.now")) m.classList.remove("now");
+    if (i == null) return;
+    const s = S.steps[i];
+    if (!s || s.kind === "input") return;
+    const nd = T.node(s.root);
+    if (nd.file !== S.file) return;
+    const row = listing.children[nd.l0 - 1];
+    for (const m of row?.querySelectorAll("mark.came, mark.why") ?? []) m.classList.add("now");
+  }
+
+  // -- asking from the other side
+
+  function askLine(file, line) {
+    const f = T.files[file];
+    Object.assign(S, { token: null, path: null, steps: [], closure: null, shown: null, forward: null, from: null, line: { file, line, events: T.onLine(file, line), cold: (f.cold ?? []).includes(line) } });
+    drawTrail(true);
+    paint();
+  }
+
+  function whyNot(file, line) {
+    // The innermost block around a line that never ran whose own first line did.
+    const f = T.files[file];
+    const cold = new Set(f.cold);
+    let best = null;
+    for (const g of f.guards ?? []) {
+      const [a, b, l] = g;
+      if (a <= line && line <= b && !cold.has(l) && (!best || a >= best[0])) best = g;
+    }
+    if (!best) return null;
+    const [, , l, how, src, kind] = best;
+    const at = h("button", { class: "link", onclick: () => askLine(file, l) }, `line ${l}`);
+    const code = h("code", {}, src);
+    if (how === "true") return ["Because ", code, " on ", at, " was never true."];
+    if (how === "false") return ["Because ", code, " on ", at, " was always true."];
+    if (how === "round") return ["Because the loop on ", at, " had nothing to go through."];
+    if (how === "call") return ["Because nothing called ", h("code", {}, src.replace(/^(async )?def /, "").replace(/\(.*$/s, "") + "()"), "."];
+    if (how === "raise") return ["Because nothing raised what ", at, " catches."];
+    if (how === "match") return ["Because ", code, " on ", at, " never matched."];
+    return null;
+  }
+
+  function drawLine() {
+    const { file, line, events, cold } = S.line;
+    const src = (T.files[file].lines[line - 1] ?? "").trim();
+    trail.append(h("div", { class: "bar" }, h("h2", {}, `Line ${line}`), h("button", { class: "plain", onclick: clear }, "Clear")));
+    const box = h("div", { class: "scroll welcome" }, h("code", { class: "stmt big" }, src));
+    if (cold) {
+      box.append(h("p", { class: "lead" }, "This line never ran."));
+      const why = whyNot(file, line);
+      if (why) box.append(h("p", {}, why));
+    } else if (!events.length) {
+      box.append(h("p", {}, src ? "Nothing this line did can be seen in the output." : "There is nothing on this line."));
+    } else {
+      box.append(h("p", { class: "lead" }, `It ran ${events.length === 1 ? "once" : plural(events.length, "time")} on the way to the output.`));
+      const list = h("ol", { class: "runs" });
+      const show = (from, to) =>
+        events.slice(from, to).forEach((e) => {
+          const ps = T.pieces(e);
+          const val = T.k[e] === "iter" ? [`round ${T.round(e)}: `, chip(e, "", () => ask(e), T.show(e, 70))] : [ps.map((p) => (p.e === undefined ? p.text : chip(p.e, "", () => ask(p.e), p.text)))];
+          list.append(h("li", {}, h("code", { class: "vals" }, val), T.k[e] === "aug" ? [h("span", { class: "gave" }, " made it "), chip(e, "", () => ask(e))] : T.k[e] === "test" ? h("span", { class: "gave" }, ` was ${T.text(e)}`) : null));
+        });
+      show(0, 60);
+      box.append(list);
+      if (events.length > 60) box.append(h("button", { class: "more", onclick: (ev) => (ev.target.remove(), show(60, 2000)) }, `${events.length - 60} more`));
+    }
+    trail.append(box);
+  }
+
+  function askInput(src, a, b) {
+    const starts = T.readers(src, a, b);
+    const f = T.forward(starts);
+    f.outs = f.outs.map((list) => {
+      const seen = new Set();
+      return list.filter(([x, y, l]) => l === 2 && !seen.has(x + ":" + y) && seen.add(x + ":" + y));
+    });
+    f.lines = T.files.map(() => new Map());
+    for (let i = 0; i < T.size; i++) {
+      if (f.mark[i] !== 2) continue;
+      const nd = T.node(i);
+      if (nd.l0) f.lines[nd.file]?.set(nd.l0, 2);
+    }
+    Object.assign(S, { token: null, path: null, steps: [], closure: null, shown: null, line: null, forward: f, from: { src, a, b } });
+    const hit = f.outs.findIndex((o) => o.length);
+    if (hit >= 0 && !f.outs[S.out].length) {
+      S.out = hit;
+      drawOut();
+    }
+    drawTrail(true);
+    paint();
+    reveal(paper.querySelector("mark.got"));
+  }
+
+  function drawForward() {
+    const { src, a, b } = S.from;
+    const said = T.sources[src].text.slice(a, b);
+    trail.append(h("div", { class: "bar" }, h("h2", {}, "Where did ", h("mark", { class: "asked" }, said.length > 30 ? said.slice(0, 28) + "…" : said), " go?"), h("button", { class: "plain", onclick: clear }, "Clear")));
+    const box = h("div", { class: "scroll welcome" });
+    const list = h("ul", { class: "runs" });
+    let n = 0;
+    S.forward.outs.forEach((spans, oi) => {
+      const o = T.outs[oi];
+      const seen = new Set();
+      for (const [x] of spans) {
+        let p = x;
+        while (p < o.text.length && /\s/.test(o.text[p])) p++;
+        const t = T.token(oi, p);
+        if (!t || seen.has(t.a)) continue;
+        seen.add(t.a);
+        if (n++ < 80) list.append(h("li", {}, chip(-1, "", () => explain(oi, t.a, true), o.text.slice(t.a, t.b)), h("span", { class: "gave" }, ` ${oi === S.out && T.outs.length === 1 ? "" : outName(o.name) + ", "}line ${lineOf(o.starts, t.a) + 1}`)));
+      }
+    });
+    if (n) box.append(h("p", { class: "lead" }, `Into ${plural(n, "place")} in the output.`), list);
+    else if (S.forward.mark.some((m) => m)) box.append(h("p", { class: "lead" }, "It decided things, but its value is not in the output."));
+    else box.append(h("p", { class: "lead" }, "Nowhere."), h("p", {}, "Nothing in the output depends on it."));
+    trail.append(box);
+  }
+
+  // -- the pen lines between the panes
+
+  function wire() {
+    cancelAnimationFrame(wire.f);
+    wire.f = requestAnimationFrame(() => drawWires());
+  }
+
+  function visible(el, box) {
+    const r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+    const y = r.top + r.height / 2;
+    return y > b.top + 2 && y < b.bottom - 2 ? r : null;
+  }
+
+  function drawWires() {
+    wires.textContent = "";
+    if (!S.path || getComputedStyle(wires).display === "none") return;
+    const R = root.getBoundingClientRect();
+    wires.setAttribute("viewBox", `0 0 ${R.width} ${R.height}`);
+    const line = (x0, y0, x1, y1, i, cls) => {
+      const d = Math.max(24, Math.abs(x1 - x0) * 0.45);
+      const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      p.setAttribute("d", `M${x0 - R.left} ${y0 - R.top} C${x0 - R.left + d} ${y0 - R.top} ${x1 - R.left - d} ${y1 - R.top} ${x1 - R.left} ${y1 - R.top}`);
+      p.setAttribute("class", cls);
+      p.dataset.i = i;
+      wires.append(p);
+    };
+    const box = trail.querySelector(".scroll");
+    const steps = [...trail.querySelectorAll(".step[data-i]")];
+    const mk = paper.querySelector("mark.asked");
+    if (mk && steps[0]) {
+      const a = visible(mk, outPane.querySelector(".scroll")), b = visible(steps[0].querySelector(".n"), box);
+      if (a && b) line(Math.min(a.right + 1, outPane.getBoundingClientRect().right), a.top + a.height / 2, b.left - 1, b.top + b.height / 2, 0, "first");
+    }
+    steps.forEach((el) => {
+      const i = +el.dataset.i;
+      const s = S.steps[i];
+      const at = visible(el.querySelector(".at"), box);
+      if (!at) return;
+      const edge = trail.getBoundingClientRect().right - 6;
+      if (s.kind === "input") {
+        if (s.input.src !== S.src) return;
+        const m = input.querySelector("mark.now");
+        const r = m && visible(m, srcPane.querySelector(".scroll"));
+        if (r) line(edge, at.top + at.height / 2, r.left - 2, r.top + r.height / 2, i, "read");
+        return;
+      }
+      const nd = T.node(s.root);
+      if (nd.file !== S.file) return;
+      const row = listing.children[nd.l0 - 1];
+      const r = row && visible(row, codePane.querySelector(".scroll"));
+      if (r) line(edge, at.top + at.height / 2, r.left + 2, r.top + r.height / 2, i, s.because ? "why" : "");
+    });
+  }
+
+  // Draws the lines in, in order, after a question.
+  function draw(from) {
+    if (still.matches) return;
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        drawWires();
+        for (const p of wires.children) {
+          const i = +p.dataset.i;
+          if (i < from) continue;
+          const n = p.getTotalLength();
+          p.animate([{ strokeDasharray: `${n} ${n}`, strokeDashoffset: n }, { strokeDasharray: `${n} ${n}`, strokeDashoffset: 0 }], { duration: 260, delay: (i - from + (p.classList.contains("first") ? 0 : 0.6)) * 70, fill: "backwards", easing: "ease-out" });
+        }
+        trail.querySelectorAll(".step").forEach((el) => {
+          const i = +(el.dataset.i ?? el.previousElementSibling?.dataset.i ?? 0);
+          if (i >= from) el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, delay: (i - from) * 70, fill: "backwards" });
+        });
+      }),
+    );
+  }
+
+  const boxes = [outPane, codePane, srcPane].map((p) => p.querySelector(".scroll"));
+  for (const b of boxes) b.addEventListener("scroll", wire, { passive: true });
+  const seen = new ResizeObserver(wire);
+  seen.observe(root);
+
+  drawOut();
+  drawCode();
+  drawSrc();
+  drawTrail();
+  paint();
+
+  return {
+    trace: T,
+    explain,
+    ask,
+    clear,
+    state: S,
+    // Explains the last place where the output says `text`.
+    find(text) {
+      for (let oi = 0; oi < T.outs.length; oi++) {
+        const i = T.outs[oi].text.lastIndexOf(text);
+        if (i >= 0 && explain(oi, i, true)) return true;
+      }
+      return false;
+    },
+    destroy() {
+      seen.disconnect();
+      root.textContent = "";
+    },
+  };
+}

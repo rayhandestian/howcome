@@ -1,0 +1,1338 @@
+"""Rewrites a module so that every value it computes leaves an event behind.
+
+The program's own expressions stay in place and in order. What changes is that
+each operation goes through a method of the current *frame* (runtime.Frame),
+which does the operation, notes what it was made from, and hands the value back:
+
+    total += price * qty      becomes      total = F.ax(9, total, F.bo(8, price, qty))
+
+8 and 9 are node numbers (nodes.py). The frame keeps a stack of events beside
+Python's own stack of values: every rewritten expression leaves exactly one
+event on it, and the operation around it takes its operands' events off again.
+Names and constants usually need no call at all. Their events are found through
+the node's *plan*, which the rewriter works out here.
+"""
+
+import ast
+import operator
+import sys
+
+from .nodes import FILES, FUNCS, NODES, Func, fetcher, new_node
+from .scopes import COMPREHENSIONS, FUNCTIONS, Builder
+
+OPS = {
+    ast.Add: ("+", operator.add, operator.iadd),
+    ast.Sub: ("-", operator.sub, operator.isub),
+    ast.Mult: ("*", operator.mul, operator.imul),
+    ast.MatMult: ("@", operator.matmul, operator.imatmul),
+    ast.Div: ("/", operator.truediv, operator.itruediv),
+    ast.Mod: ("%", operator.mod, operator.imod),
+    ast.Pow: ("**", operator.pow, operator.ipow),
+    ast.LShift: ("<<", operator.lshift, operator.ilshift),
+    ast.RShift: (">>", operator.rshift, operator.irshift),
+    ast.BitOr: ("|", operator.or_, operator.ior),
+    ast.BitXor: ("^", operator.xor, operator.ixor),
+    ast.BitAnd: ("&", operator.and_, operator.iand),
+    ast.FloorDiv: ("//", operator.floordiv, operator.ifloordiv),
+    ast.Invert: ("~", operator.invert, None),
+    ast.Not: ("not ", operator.not_, None),
+    ast.UAdd: ("+", operator.pos, None),
+    ast.USub: ("-", operator.neg, None),
+    ast.Eq: ("==", operator.eq, None),
+    ast.NotEq: ("!=", operator.ne, None),
+    ast.Lt: ("<", operator.lt, None),
+    ast.LtE: ("<=", operator.le, None),
+    ast.Gt: (">", operator.gt, None),
+    ast.GtE: (">=", operator.ge, None),
+    ast.Is: ("is", operator.is_, None),
+    ast.IsNot: ("is not", operator.is_not, None),
+    ast.In: ("in", lambda a, b: a in b, None),
+    ast.NotIn: ("not in", lambda a, b: a not in b, None),
+}
+
+# Methods that change the object they are called on.
+MUTATORS = frozenset(
+    "append extend insert remove pop clear sort reverse add discard update setdefault popitem "
+    "appendleft extendleft popleft rotate difference_update intersection_update "
+    "symmetric_difference_update write writelines writerow writerows".split()
+)
+
+# These look at the calling frame, so they have to stay where they are.
+FRAME_READERS = frozenset(("super", "locals", "globals", "vars", "dir", "eval", "exec", "breakpoint"))
+
+GUARDS = {}  # file -> [(first line, last line, node id, what has to happen for these lines to run)]
+
+LOOPS = (ast.For, ast.AsyncFor, ast.While)
+HAS_TEMPLATES = hasattr(ast, "TemplateStr")
+
+
+def is_const(e):
+    """Whether e is a literal; -1 counts as one."""
+    if isinstance(e, ast.Constant):
+        return True
+    return (
+        isinstance(e, ast.UnaryOp)
+        and isinstance(e.op, ast.USub)
+        and isinstance(e.operand, ast.Constant)
+        and type(e.operand.value) in (int, float, complex)
+    )
+
+
+def const_value(e):
+    return e.value if isinstance(e, ast.Constant) else -e.operand.value
+
+
+def const_event(nid, value):
+    return [nid, "const", (), None, value, None, None, 0, None, None]
+
+
+def is_simple(e):
+    return isinstance(e, ast.Name) or is_const(e)
+
+
+def contains(e, kinds):
+    return any(isinstance(n, kinds) for n in ast.walk(e))
+
+
+def body_walk(stmts, into_loops=True):
+    """The statements under stmts that belong to the same scope."""
+    todo = list(stmts)
+    while todo:
+        s = todo.pop()
+        yield s
+        if isinstance(s, FUNCTIONS + (ast.ClassDef,)):
+            continue
+        for f in ("body", "orelse", "finalbody"):
+            b = getattr(s, f, None)
+            if isinstance(b, list) and (into_loops or not isinstance(s, LOOPS)):
+                todo.extend(b)
+        for h in getattr(s, "handlers", ()):
+            todo.extend(h.body)
+        for c in getattr(s, "cases", ()):
+            todo.extend(c.body)
+
+
+def escapes(stmts, loop_only=False):
+    """Whether control can leave these statements early (break, continue, return, raise).
+
+    With loop_only, only what ends the surrounding loop for good counts.
+    """
+    for s in body_walk(stmts):
+        if isinstance(s, (ast.Return, ast.Raise)):
+            return True
+    for s in body_walk(stmts, into_loops=False):
+        if isinstance(s, ast.Break) or (isinstance(s, ast.Continue) and not loop_only):
+            return True
+    return False
+
+
+class Rewriter:
+    def __init__(self, path, source, tree):
+        self.file = len(FILES)
+        self.first = len(NODES)
+        FILES.append((path, source))
+        self.source = source
+        self.text_lines = source.split("\n")
+        self.lines = None if source.isascii() else [l.encode() for l in self.text_lines]
+        self.tree = tree
+        self.builder = Builder()
+        self.scopes = self.builder.build(tree)
+        self.scope = self.scopes[tree]
+        self.stmt = 0
+        self.depth = 0
+        self.later = []
+        self.func = None  # innermost function definition node
+        self.classes = []
+        self.changes_memo = {}
+        self.guards = GUARDS[self.file] = []
+        self.in_iterable = 0  # := may not appear anywhere inside a comprehension's iterable
+
+    # -- helpers ---------------------------------------------------------------
+
+    def col(self, line, col):
+        if self.lines is None or line > len(self.lines):
+            return col
+        return len(self.lines[line - 1][:col].decode("utf-8", "replace"))
+
+    def pos(self, n):
+        try:
+            return (n.lineno, self.col(n.lineno, n.col_offset), n.end_lineno, self.col(n.end_lineno, n.end_col_offset))
+        except (AttributeError, TypeError):
+            return (0, 0, 0, 0)
+
+    def node(self, n, kind, label=None, pos=None):
+        nd = new_node(self.file, kind, pos or self.pos(n), label)
+        if self.stmt:
+            nd.stmt = self.stmt
+        return nd
+
+    def F(self, method, *args, at):
+        """F.method(args...), F being the current frame."""
+        c = ast.Call(ast.Attribute(self.name(self.scope.var, at), method, ast.Load()), list(args), [])
+        return self.place(c, at)
+
+    def place(self, new, at):
+        for n in ast.walk(new):
+            if isinstance(n, (ast.expr, ast.stmt, ast.arg)) and not hasattr(n, "lineno"):
+                ast.copy_location(n, at)
+        return new
+
+    def name(self, id, at, ctx=None):
+        return ast.copy_location(ast.Name(id, ctx or ast.Load()), at)
+
+    def num(self, v, at):
+        return ast.copy_location(ast.Constant(v), at)
+
+    def mangle(self, name):
+        if name.startswith("__") and not name.endswith("__") and self.classes:
+            c = self.classes[-1].lstrip("_")
+            if c:
+                return f"_{c}{name}"
+        return name
+
+    def key(self, name, scope=None):
+        """The key of a variable that belongs to the current frame, or None."""
+        kind, owner = (scope or self.scope).resolve(name)
+        if kind == "c":
+            return f"{name}#{owner.id}"
+        if kind == "l":
+            return name if owner is self.scope.frame else None
+        return name if self.scope.frame.kind == "module" else None
+
+    def owner_var(self, name):
+        """The frame variable that a name's events live in."""
+        kind, owner = self.scope.resolve(name)
+        return owner.var if kind == "l" else "__hc0__"
+
+    # -- operands --------------------------------------------------------------
+
+    def static(self, e, later):
+        """A plan entry for e if its event can be found without a call, else None."""
+        if is_const(e):
+            return const_event(self.node(e, "const").id, const_value(e))
+        if not isinstance(e, ast.Name) or not isinstance(e.ctx, ast.Load):
+            return None
+        kind, owner = self.scope.resolve(e.id)
+        busy = [x for x in later if not is_simple(x)]
+        if any(contains(x, ast.NamedExpr) for x in busy):
+            return None
+        if kind == "l" and owner is self.scope.frame:
+            return None if busy and e.id in owner.shaky else e.id
+        if kind == "g":
+            return None if busy and e.id in self.builder.global_writes else ("g", e.id)
+        return None
+
+    def operands(self, nd, exprs):
+        """Rewrites the operands of nd and notes how to find their events."""
+        out, plan, ch = [], [], []
+        for i, e in enumerate(exprs):
+            entry = self.static(e, exprs[i + 1 :])
+            if entry is None:
+                sub = self.push(e)
+                ch.append(self.last)
+                out.append(sub)
+            else:
+                ch.append(entry[0] if type(entry) is list else self.node(e, "name", e.id).id)
+                out.append(e)
+            plan.append(entry)
+        nd.ch = tuple(ch)
+        nd.plan = len(plan) if all(p is None for p in plan) else tuple(plan)
+        return out
+
+    def push(self, e):
+        """Rewrites e so that it leaves one event on the frame's stack."""
+        m = getattr(self, "x_" + type(e).__name__, None)
+        if m is None:
+            nd = self.node(e, "opaque")
+            nd.plan = 0
+            r = self.F("r", self.num(nd.id, e), e, at=e)
+        else:
+            nd, r = m(e)
+        self.last = nd.id
+        return r
+
+    def x_Constant(self, e):
+        nd = self.node(e, "const")
+        nd.info = const_event(nd.id, const_value(e))
+        return nd, self.F("k", self.num(nd.id, e), e, at=e)
+
+    def x_Name(self, e):
+        nd = self.node(e, "name", e.id)
+        kind, owner = self.scope.resolve(e.id)
+        n = self.num(nd.id, e)
+        if kind == "g":
+            nd.info = e.id
+            return nd, self.F("ng", n, e, at=e)
+        if kind == "c":
+            nd.info = f"{e.id}#{owner.id}"
+            return nd, self.F("nc", n, e, at=e)
+        nd.info = e.id
+        if owner is self.scope.frame:
+            return nd, self.F("n", n, e, at=e)
+        return nd, self.F("nf", n, e, self.name(owner.var, e), at=e)
+
+    def simple(self, e, kind, label, method, exprs, *extra):
+        nd = self.node(e, kind, label)
+        args = self.operands(nd, exprs)
+        return nd, self.F(method, self.num(nd.id, e), *args, *extra, at=e)
+
+    def x_BinOp(self, e):
+        sym, fn, _ = OPS[type(e.op)]
+        nd, r = self.simple(e, "op", sym, "bo", [e.left, e.right])
+        nd.fn = fn
+        return nd, r
+
+    def x_UnaryOp(self, e):
+        if is_const(e):
+            return self.x_Constant(e)
+        sym, fn, _ = OPS[type(e.op)]
+        nd, r = self.simple(e, "op", sym, "uo", [e.operand])
+        nd.fn = fn
+        return nd, r
+
+    def x_Compare(self, e):
+        if len(e.ops) == 1:
+            sym, fn, _ = OPS[type(e.ops[0])]
+            nd, r = self.simple(e, "op", sym, "bo", [e.left, e.comparators[0]])
+            nd.fn = fn
+            return nd, r
+        # a < b < c: every link keeps its right side for the next one.
+        nd = self.node(e, "chain")
+        nd.info = [OPS[type(o)][1] for o in e.ops]
+        nd.label = tuple(OPS[type(o)][0] for o in e.ops)
+        ch = []
+        links = []
+        left = self.push(e.left)
+        ch.append(self.last)
+        for i, c in enumerate(e.comparators):
+            right = self.push(c)
+            ch.append(self.last)
+            args = [self.num(nd.id, e), self.num(i, e)] + ([left] if i == 0 else []) + [right]
+            links.append(self.F("c1" if i == 0 else "c2", *args, at=e))
+        nd.ch = tuple(ch)
+        both = self.marked(ast.BoolOp(ast.And(), links), e)
+        return nd, self.F("ce", self.num(nd.id, e), both, at=e)
+
+    def marked(self, expr, at):
+        """`F.mk() or expr`: a mark on the stack, for operations with a varying number of operands."""
+        return self.place(ast.BoolOp(ast.Or(), [self.F("mk", at=at), expr]), at)
+
+    def x_BoolOp(self, e):
+        nd = self.node(e, "bool", "and" if isinstance(e.op, ast.And) else "or")
+        parts, ch = [], []
+        for v in e.values:
+            parts.append(self.push(v))
+            ch.append(self.last)
+        nd.ch = tuple(ch)
+        return nd, self.F("bl", self.num(nd.id, e), self.marked(ast.BoolOp(e.op, parts), e), at=e)
+
+    def x_IfExp(self, e):
+        nd = self.node(e, "ifexp")
+        test = self.F("tv", self.push(e.test), at=e.test)
+        ch = [self.last]
+        body = self.push(e.body)
+        ch.append(self.last)
+        orelse = self.push(e.orelse)
+        ch.append(self.last)
+        nd.ch = tuple(ch)
+        choice = ast.copy_location(ast.IfExp(test, body, orelse), e)
+        return nd, self.F("ie", self.num(nd.id, e), choice, at=e)
+
+    def x_Attribute(self, e):
+        name = self.mangle(e.attr)
+        nd, r = self.simple(e, "attr", name, "at", [e.value], self.num(name, e))
+        return nd, r
+
+    def x_Subscript(self, e):
+        k = e.slice
+        if isinstance(k, ast.Slice):
+            return self.simple(e, "slice", None, "sl", [e.value] + self.slice_parts(k))
+        return self.simple(e, "sub", None, "su", [e.value, k])
+
+    def slice_parts(self, k):
+        none = lambda: ast.copy_location(ast.Constant(None), k)
+        return [k.lower or none(), k.upper or none(), k.step or none()]
+
+    def x_Slice(self, k):
+        return self.simple(k, "slicekey", None, "sc", self.slice_parts(k))
+
+    def x_Tuple(self, e):
+        return self.display(e, "tuple")
+
+    def x_List(self, e):
+        return self.display(e, "list")
+
+    def x_Set(self, e):
+        return self.display(e, "set")
+
+    def display(self, e, kind):
+        nd = self.node(e, kind)
+        elts = self.operands(nd, e.elts)
+        if isinstance(e, ast.Set):
+            new = ast.Set(elts)
+        else:
+            new = type(e)(elts, ast.Load())
+        return nd, self.F("ds", self.num(nd.id, e), ast.copy_location(new, e), at=e)
+
+    def x_Starred(self, e):
+        nd = self.node(e, "star")
+        v = self.operands(nd, [e.value])[0]
+        return nd, ast.copy_location(ast.Starred(self.F("st", self.num(nd.id, e), v, at=e), ast.Load()), e)
+
+    def x_Dict(self, e):
+        nd = self.node(e, "dict")
+        nd.info = tuple(k is not None for k in e.keys)
+        if None in e.keys:
+            return self.starred_dict(nd, e)
+        out = self.operands(nd, [x for pair in zip(e.keys, e.values) for x in pair])
+        new = ast.copy_location(ast.Dict(out[::2], out[1::2]), e)
+        return nd, self.F("dd", self.num(nd.id, e), new, at=e)
+
+    def starred_dict(self, nd, e):
+        keys, values, ch = [], [], []
+        for k, v in zip(e.keys, e.values):
+            if k is None:
+                keys.append(None)
+                star = self.node(v, "star")
+                values.append(self.F("sd", self.num(star.id, e), self.push(v), at=e))
+                star.ch = (self.last,)
+                ch.append(star.id)
+            else:
+                keys.append(self.push(k))
+                ch.append(self.last)
+                values.append(self.push(v))
+                ch.append(self.last)
+        nd.ch = tuple(ch)
+        nd.plan = len(ch)
+        return nd, self.F("dd", self.num(nd.id, e), ast.copy_location(ast.Dict(keys, values), e), at=e)
+
+    def x_JoinedStr(self, e):
+        nd = self.node(e, "fstring")
+        parts, ch, consts = [], [], []
+        for v in e.values:
+            if isinstance(v, ast.Constant):
+                c = self.node(v, "const")
+                consts.append(const_event(c.id, v.value))
+                parts.append(v)
+                ch.append(c.id)
+            else:
+                parts.append(self.push(v))
+                consts.append(None)
+                ch.append(self.last)
+        nd.info = tuple(consts)
+        nd.ch = tuple(ch)
+        nd.plan = sum(c is None for c in consts)
+        t = ast.copy_location(ast.Tuple(parts, ast.Load()), e)
+        return nd, self.F("fs", self.num(nd.id, e), t, at=e)
+
+    def x_FormattedValue(self, e):
+        exprs = [e.value]
+        spec = None
+        s = e.format_spec
+        if s is not None:
+            if all(isinstance(v, ast.Constant) for v in s.values):
+                spec = "".join(v.value for v in s.values)
+            else:
+                exprs.append(s)
+        nd = self.node(e, "format", None)
+        nd.info = (e.conversion, spec)
+        args = self.operands(nd, exprs)
+        if sys.version_info < (3, 12):
+            self.check_fstring_pos(nd, e)
+        return nd, self.F("fv", self.num(nd.id, e), *args, at=e)
+
+    def check_fstring_pos(self, nd, e):
+        """Before 3.12 the positions inside f-strings can be off; then point at the string instead."""
+        def text(p):
+            if p[0] != p[2]:
+                return None
+            ls = self.text_lines
+            return ls[p[0] - 1][p[1] : p[3]] if 0 < p[0] <= len(ls) else None
+
+        t = text(self.pos(e.value))
+        try:
+            ok = t is not None and ast.dump(ast.parse(t.strip(), mode="eval").body) == self.plain[id(e.value)]
+        except (SyntaxError, KeyError, ValueError):
+            ok = False
+        if not ok:
+            todo = list(nd.ch)
+            while todo:
+                c = NODES[todo.pop()]
+                c.pos = nd.pos
+                todo += c.ch
+
+    def x_NamedExpr(self, e):
+        nd = self.node(e, "walrus", e.target.id)
+        value = self.operands(nd, [e.value])[0]
+        s = self.scope
+        while s.kind == "comp":
+            s = s.parent
+        kind, owner = s.resolve(e.target.id)
+        nd.info = f"{e.target.id}#{owner.id}" if kind == "c" else e.target.id
+        frame = owner.var if kind in "lc" else "__hc0__"
+        new = self.F("we", self.num(nd.id, e), value, self.name(frame, e), at=e)
+        return nd, ast.copy_location(ast.NamedExpr(e.target, new), e)
+
+    def x_Yield(self, e):
+        nd = self.node(e, "yield")
+        v = self.operands(nd, [e.value or ast.copy_location(ast.Constant(None), e)])[0]
+        y = ast.copy_location(ast.Yield(self.F("yv", self.num(nd.id, e), v, at=e)), e)
+        return nd, self.F("yr", self.num(nd.id, e), y, at=e)
+
+    def x_YieldFrom(self, e):
+        nd = self.node(e, "yield")
+        v = self.operands(nd, [e.value])[0]
+        y = ast.copy_location(ast.YieldFrom(self.F("yi", self.num(nd.id, e), v, at=e)), e)
+        return nd, self.F("aw", self.num(nd.id, e), y, at=e)
+
+    def x_Await(self, e):
+        nd = self.node(e, "await")
+        v = self.operands(nd, [e.value])[0]
+        y = ast.copy_location(ast.Await(self.F("yi", self.num(nd.id, e), v, at=e)), e)
+        return nd, self.F("aw", self.num(nd.id, e), y, at=e)
+
+    def x_Call(self, e):
+        f = e.func
+        if isinstance(f, ast.Name) and f.id in FRAME_READERS and self.scope.resolve(f.id)[0] == "g":
+            if f.id not in self.scopes[self.tree].bound:
+                return self.frame_reader(e)
+        nd = self.node(e, "call")
+        args = list(e.args) + [k.value if k.arg is not None else self.double_star(k) for k in e.keywords]
+        star = any(isinstance(a, ast.Starred) for a in e.args) or any(k.arg is None for k in e.keywords)
+        nd.info = (len(e.args), tuple(self.mangle(k.arg) if k.arg else None for k in e.keywords), star)
+        if isinstance(f, ast.Attribute):
+            nd.label = self.mangle(f.attr)
+            exprs = [f.value] + args
+            out = self.operands(nd, exprs)
+            obj, method = out[0], "cm"
+            if not all(is_simple(a) for a in args):
+                obj = self.F("hm", obj, self.num(nd.label, e), at=e)
+            head = [obj, self.num(nd.label, e)]
+        else:
+            nd.label = f.id if isinstance(f, ast.Name) else None
+            out = self.operands(nd, [f] + args)
+            head, method = [out[0]], "c"
+        rest = out[1:]
+        n = len(e.args)
+        c = self.F(method, self.num(nd.id, e), *head, *rest[:n], at=e)
+        c.keywords = [ast.copy_location(ast.keyword(k.arg, v), k) for k, v in zip(e.keywords, rest[n:])]
+        return nd, c
+
+    def double_star(self, k):
+        d = DoubleStar(k.value)
+        ast.copy_location(d, k.value)
+        d.end_lineno, d.end_col_offset = k.value.end_lineno, k.value.end_col_offset
+        return d
+
+    def x_DoubleStar(self, e):
+        nd = self.node(e, "star")
+        v = self.operands(nd, [e.value])[0]
+        return nd, self.F("sd1", self.num(nd.id, e), v, at=e)
+
+    def frame_reader(self, e):
+        nd = self.node(e, "call", e.func.id)
+        exprs = list(e.args) + [k.value for k in e.keywords]
+        if any(isinstance(a, ast.Starred) for a in e.args) or any(k.arg is None for k in e.keywords):
+            nd.plan = 0
+            return nd, self.F("r", self.num(nd.id, e), e, at=e)
+        out = self.operands(nd, exprs)
+        nd.ch = (self.node(e.func, "name", e.func.id).id,) + nd.ch
+        nd.plan = (("g", e.func.id),) + (nd.plan if type(nd.plan) is tuple else (None,) * nd.plan)
+        n = len(e.args)
+        c = ast.Call(e.func, out[:n], [ast.copy_location(ast.keyword(k.arg, v), k) for k, v in zip(e.keywords, out[n:])])
+        ast.copy_location(c, e)
+        method = "lc" if e.func.id in ("locals", "vars", "dir") and not exprs else "r"
+        return nd, self.F(method, self.num(nd.id, e), c, at=e)
+
+    # -- functions -------------------------------------------------------------
+
+    def enter_function(self, n, nd, name):
+        fn = Func(len(FUNCS), nd.id, name)
+        FUNCS.append(fn)
+        a = n.args
+        pos = a.posonlyargs + a.args
+        fn.pos = tuple(p.arg for p in pos)
+        fn.kwonly = tuple(p.arg for p in a.kwonlyargs)
+        fn.var = a.vararg and a.vararg.arg
+        fn.kw = a.kwarg and a.kwarg.arg
+        every = pos + ([a.vararg] if a.vararg else []) + a.kwonlyargs + ([a.kwarg] if a.kwarg else [])
+        fn.params = tuple(self.node(p, "param", p.arg).id for p in every)
+        fn.keys = tuple(p.arg for p in every)
+        return fn, every
+
+    def defaults(self, n, fn):
+        """Default values run in the scope around the function."""
+        a = n.args
+        pos = a.posonlyargs + a.args
+        named = list(zip([p.arg for p in pos[len(pos) - len(a.defaults) :]], a.defaults))
+        named += [(p.arg, d) for p, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None]
+        new = {}
+        for name, d in named:
+            if is_const(d):
+                fn.defaults[name] = const_event(self.node(d, "const").id, const_value(d))
+                new[name] = d
+            else:
+                new[name] = self.F("dv", self.num(fn.id, d), self.num(name, d), self.push(d), at=d)
+        a.defaults = [new[p.arg] for p in pos[len(pos) - len(a.defaults) :]]
+        a.kw_defaults = [None if d is None else new[p.arg] for p, d in zip(a.kwonlyargs, a.kw_defaults)]
+
+    def enter_call(self, fn, every, at):
+        params = ast.Tuple([ast.Name(p.arg, ast.Load()) for p in every], ast.Load())
+        c = ast.Call(
+            ast.Attribute(ast.Name("__hc0__", ast.Load()), "enter", ast.Load()), [ast.Constant(fn.id), params], []
+        )
+        return self.place(c, at)
+
+    def inner(self, n, name):
+        """Switches to the scope of n; returns what is needed to switch back."""
+        saved = (self.scope, self.depth, self.later, self.func, self.stmt)
+        self.scope = self.scopes[n]
+        self.depth = 0
+        self.later = []
+        self.func = n
+        return saved
+
+    def back(self, saved):
+        self.scope, self.depth, self.later, self.func, self.stmt = saved
+
+    def x_Lambda(self, e):
+        nd = self.node(e, "def", "lambda")
+        fn, every = self.enter_function(e, nd, "lambda")
+        self.defaults(e, fn)
+        nested = self.in_iterable > 0
+        fn.gen = not nested and any(True for _ in self.own_expressions([e.body], (ast.Yield, ast.YieldFrom)))
+        saved = self.inner(e, "lambda")
+        ret = self.node(e.body, "return")
+        ret.stmt = ret.id
+        self.stmt = ret.id
+        value = self.operands(ret, [e.body])[0]
+        enter = self.enter_call(fn, every, e)
+        var = self.scope.var
+        if nested:
+            frame = ast.Name(var, ast.Load())
+        else:
+            frame = ast.NamedExpr(ast.Name(var, ast.Store()), enter)
+        body = ast.Call(ast.Attribute(frame, "re", ast.Load()), [self.num(ret.id, e), value], [])
+        if nested:
+            args = ast.arguments([], [ast.arg(var)], None, [], [], None, [])
+            body = ast.Call(ast.Lambda(args, body), [enter], [])
+        body = self.place(body, e.body)
+        self.back(saved)
+        new = ast.copy_location(ast.Lambda(e.args, body), e)
+        return nd, self.F("la", self.num(nd.id, e), new, at=e)
+
+    def s_FunctionDef(self, s):
+        pos = self.pos(s)
+        header = (pos[0], pos[1], pos[0], pos[1])
+        lines = self.text_lines
+        if 0 < pos[0] <= len(lines):
+            header = (pos[0], pos[1], pos[0], len(lines[pos[0] - 1].rstrip()))
+        nd = self.node(s, "def", s.name, header)
+        nd.info = self.key(s.name)
+        s.decorator_list = [self.F("x", self.push(d), at=d) for d in s.decorator_list]
+        fn, every = self.enter_function(s, nd, s.name)
+        self.defaults(s, fn)
+        fn.gen = any(True for x in self.own_expressions(s.body, (ast.Yield, ast.YieldFrom)))
+        is_async = isinstance(s, ast.AsyncFunctionDef)
+        self.gen_kind = None
+        self.guard(s.body, nd, "call")
+        saved = self.inner(s, s.name)
+        s.hc_async_gen = is_async and fn.gen
+        s.hc_gen = fn.gen
+        fn.gen = fn.gen or is_async
+        body = s.body
+        doc = []
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+            if isinstance(body[0].value.value, str):
+                doc, body = body[:1], body[1:]
+        at = body[0] if body else s
+        start = self.place(
+            ast.Assign([ast.Name(self.scope.var, ast.Store())], self.enter_call(fn, every, at)), at
+        )
+        s.body = doc + [start] + self.block(body)
+        self.back(saved)
+        out = [s]
+        if nd.info is not None:
+            out.append(self.stmt_call("df", self.num(nd.id, s), at=s))
+        return out
+
+    s_AsyncFunctionDef = s_FunctionDef
+
+    def own_expressions(self, stmts, kinds):
+        todo = list(stmts)
+        while todo:
+            n = todo.pop()
+            if isinstance(n, kinds):
+                yield n
+            if not isinstance(n, FUNCTIONS + (ast.ClassDef,)):
+                todo.extend(ast.iter_child_nodes(n))
+
+    def s_ClassDef(self, s):
+        p = self.pos(s)
+        nd = self.node(s, "def", s.name, (p[0], p[1], p[0], p[1] + 6 + len(s.name)))
+        nd.info = [self.key(s.name), None]
+        s.decorator_list = [self.F("x", self.push(d), at=d) for d in s.decorator_list]
+        s.bases = [b if isinstance(b, ast.Starred) else self.F("x", self.push(b), at=b) for b in s.bases]
+        for k in s.keywords:
+            if k.arg is not None:
+                k.value = self.F("x", self.push(k.value), at=k.value)
+        outer, self.scope = self.scope, self.scopes[s]
+        nd.info[1] = {n: f"{n}#{self.scope.id}" for n in self.scope.bound}
+        self.classes.append(s.name)
+        s.body = self.block(s.body)
+        self.classes.pop()
+        self.scope = outer
+        out = [s]
+        if nd.info[0] is not None:
+            out.append(self.stmt_call("cd", self.num(nd.id, s), self.name(s.name, s), at=s))
+        return out
+
+    # -- comprehensions --------------------------------------------------------
+
+    def comprehension(self, e, kind):
+        if any(g.is_async for g in e.generators) or contains(e, (ast.Await, ast.Yield, ast.YieldFrom)):
+            nd = self.node(e, "opaque")
+            return nd, self.F("r", self.num(nd.id, e), e, at=e)
+        nd = self.node(e, kind)
+        first = self.node(e.generators[0].iter, "loop")
+        self.in_iterable += 1
+        outer_push = self.push(e.generators[0].iter)
+        self.in_iterable -= 1
+        first_ch = self.last
+        sub = self.F("sub", self.num(nd.id, e), outer_push, at=e)
+        saved = (self.scope, self.depth)
+        self.scope = self.scopes[e]
+        self.depth = 0
+        gens = [
+            ast.comprehension(
+                self.place(ast.Name(self.scope.var, ast.Store()), e),
+                self.place(ast.Tuple([sub], ast.Load()), e),
+                [],
+                0,
+            )
+        ]
+        for i, g in enumerate(e.generators):
+            self.depth += 1
+            loop = first if i == 0 else self.node(g.iter, "loop")
+            loop.pos = self.pos(g.target)
+            loop.info = (self.target_shape(g.target, True), False)
+            loop.label = self.target_name(g.target)
+            if i == 0:
+                loop.ch = (first_ch,)
+                it = self.F("i0", self.num(loop.id, e), at=e)
+            else:
+                self.in_iterable += 1
+                it = self.F("i1", self.num(loop.id, e), self.num(self.depth, e), self.push(g.iter), at=e)
+                self.in_iterable -= 1
+                loop.ch = (self.last,)
+            target = g.target
+            bind = self.F("lb", self.num(loop.id, e), self.num(self.depth, e), at=e)
+            ifs = [bind]
+            if loop.info[0] is None:
+                # Rare: a comprehension that assigns to an attribute or an item.
+                loop.info = ("?", False)
+            for c in g.ifs:
+                t = self.node(c, "test")
+                self.depth += 1
+                v = self.operands(t, [c])[0]
+                ifs.append(self.F("ct", self.num(t.id, c), self.num(self.depth, c), v, at=c))
+            gens.append(ast.comprehension(target, it, ifs, 0))
+        if isinstance(e, ast.DictComp):
+            key = self.F("ek", self.push(e.key), at=e.key)
+            ch = [self.last]
+            value = self.F("el", self.push(e.value), at=e.value)
+            nd.ch = (ch[0], self.last)
+            new = ast.DictComp(key, value, gens)
+        elif isinstance(e, ast.GeneratorExp):
+            elt = self.F("ge", self.num(nd.id, e), self.push(e.elt), at=e.elt)
+            nd.ch = (self.last,)
+            new = ast.GeneratorExp(elt, gens)
+        else:
+            elt = self.F("el", self.push(e.elt), at=e.elt)
+            nd.ch = (self.last,)
+            new = type(e)(elt, gens)
+        self.scope, self.depth = saved
+        ast.copy_location(new, e)
+        return nd, self.F("cg" if isinstance(e, ast.GeneratorExp) else "cl", self.num(nd.id, e), new, at=e)
+
+    def x_ListComp(self, e):
+        return self.comprehension(e, "listcomp")
+
+    def x_SetComp(self, e):
+        return self.comprehension(e, "setcomp")
+
+    def x_DictComp(self, e):
+        return self.comprehension(e, "dictcomp")
+
+    def x_GeneratorExp(self, e):
+        return self.comprehension(e, "genexp")
+
+    # -- targets ---------------------------------------------------------------
+
+    def target_shape(self, t, star=False):
+        """The names of a target as nested tuples of (key, node id); None if it is not made of names alone.
+
+        With star, *names are allowed too. The list they get is made by Python itself, so its elements
+        can then not be followed one by one; assignments and for loops take the longer way instead.
+        """
+        if isinstance(t, ast.Name):
+            k = self.key(t.id)
+            return None if k is None else (k, self.node(t, "target", t.id).id)
+        if isinstance(t, (ast.Tuple, ast.List)):
+            sub = [self.target_shape(x, star) for x in t.elts]
+            return None if None in sub else sub
+        if isinstance(t, ast.Starred) and star:
+            sub = self.target_shape(t.value)
+            return None if sub is None or type(sub) is list else ("*",) + sub
+        return None
+
+    def target_name(self, t):
+        if isinstance(t, ast.Name):
+            return t.id
+        if isinstance(t, (ast.Tuple, ast.List)):
+            return ", ".join(self.target_name(x) or "?" for x in t.elts)
+        if isinstance(t, ast.Starred):
+            return "*" + (self.target_name(t.value) or "?")
+        return None
+
+    def stmt_call(self, method, *args, at):
+        return ast.copy_location(ast.Expr(self.F(method, *args, at=at)), at)
+
+    def store(self, t):
+        """Statements that take the value on top of the assignment stack and put it into t."""
+        if isinstance(t, ast.Name):
+            nd = self.node(t, "target", t.id)
+            kind, owner = self.scope.resolve(t.id)
+            nd.info = f"{t.id}#{owner.id}" if kind == "c" else t.id
+            v = self.F("tg", self.num(nd.id, t), self.name(self.owner_var_of(kind, owner), t), at=t)
+            return [ast.copy_location(ast.Assign([t], v), t)]
+        if isinstance(t, ast.Attribute):
+            nd = self.node(t, "target", self.mangle(t.attr))
+            obj = self.operands(nd, [t.value])[0]
+            return [self.stmt_call("ta", self.num(nd.id, t), obj, at=t)]
+        if isinstance(t, ast.Subscript):
+            nd = self.node(t, "target")
+            k = t.slice
+            if isinstance(k, ast.Slice):
+                args = self.operands(nd, [t.value] + self.slice_parts(k))
+                return [self.stmt_call("tl", self.num(nd.id, t), *args, at=t)]
+            args = self.operands(nd, [t.value, k])
+            return [self.stmt_call("ts", self.num(nd.id, t), *args, at=t)]
+        if isinstance(t, ast.Starred):
+            return self.store(t.value)
+        stars = [i for i, x in enumerate(t.elts) if isinstance(x, ast.Starred)]
+        nd = self.node(t, "unpack")
+        star = stars[0] if stars else -1
+        out = [self.stmt_call("sp", self.num(nd.id, t), self.num(len(t.elts), t), self.num(star, t), at=t)]
+        for x in t.elts:
+            out += self.store(x)
+        return out
+
+    def owner_var_of(self, kind, owner):
+        return owner.var if kind in "lc" else "__hc0__"
+
+    def s_Assign(self, s):
+        nd = self.node(s, "set")
+        self.begin(nd)
+        t = s.targets[0]
+        n = self.num(nd.id, s)
+        if len(s.targets) == 1:
+            nd.label = self.target_name(t)
+            if isinstance(t, ast.Name):
+                value = self.operands(nd, [s.value])[0]
+                kind, owner = self.scope.resolve(t.id)
+                nd.info = f"{t.id}#{owner.id}" if kind == "c" else t.id
+                if self.key(t.id) is not None:
+                    s.value = self.F("a", n, value, at=s)
+                else:
+                    s.value = self.F("ao", n, value, self.name(self.owner_var_of(kind, owner), s), at=s)
+                return [s]
+            if isinstance(t, (ast.Tuple, ast.List)):
+                shape = self.target_shape(t)
+                if shape is not None:
+                    nd.info = shape
+                    s.value = self.F("un", n, self.operands(nd, [s.value])[0], at=s)
+                    return [s]
+            if isinstance(t, ast.Attribute):
+                nd.label = self.mangle(t.attr)
+                v, o = self.operands(nd, [s.value, t.value])
+                return [self.stmt_call("sa", n, v, o, at=s)]
+            if isinstance(t, ast.Subscript):
+                k = t.slice
+                if isinstance(k, ast.Slice):
+                    args = self.operands(nd, [s.value, t.value] + self.slice_parts(k))
+                    return [self.stmt_call("ss3", n, *args, at=s)]
+                args = self.operands(nd, [s.value, t.value, k])
+                return [self.stmt_call("ss", n, *args, at=s)]
+        out = [self.stmt_call("tp", n, self.operands(nd, [s.value])[0], at=s)]
+        for i, t in enumerate(s.targets):
+            if i < len(s.targets) - 1:
+                out.append(self.stmt_call("du", at=s))
+            out += self.store(t)
+        return out
+
+    def s_AnnAssign(self, s):
+        if s.value is None:
+            return [s]
+        t = s.target
+        nd = self.node(s, "set")
+        self.begin(nd)
+        nd.label = self.target_name(t)
+        n = self.num(nd.id, s)
+        if isinstance(t, ast.Name):
+            value = self.operands(nd, [s.value])[0]
+            kind, owner = self.scope.resolve(t.id)
+            nd.info = f"{t.id}#{owner.id}" if kind == "c" else t.id
+            s.value = self.F("ao", n, value, self.name(self.owner_var_of(kind, owner), s), at=s)
+            return [s]
+        plain = ast.copy_location(ast.Assign([t], s.value), s)
+        return self.s_Assign(plain)
+
+    def s_AugAssign(self, s):
+        sym, _, fn = OPS[type(s.op)]
+        nd = self.node(s, "aug", None)
+        self.begin(nd)
+        nd.fn = fn
+        n = self.num(nd.id, s)
+        t = s.target
+        if isinstance(t, ast.Name):
+            nd.info = (sym, None)
+            nd.label = t.id
+            load = ast.copy_location(ast.Name(t.id, ast.Load()), t)
+            x, v = self.operands(nd, [load, s.value])
+            kind, owner = self.scope.resolve(t.id)
+            nd.info = (sym, f"{t.id}#{owner.id}" if kind == "c" else t.id)
+            new = self.F("ax", n, x, v, self.name(self.owner_var_of(kind, owner), s), at=s)
+            return [ast.copy_location(ast.Assign([t], new), s)]
+        nd.info = (sym, None)
+        # The old value is read before the right side runs, so this takes two calls.
+        old = self.node(t, "attr" if isinstance(t, ast.Attribute) else "sub")
+        if isinstance(t, ast.Attribute):
+            old.label = nd.label = self.mangle(t.attr)
+            o = self.operands(old, [t.value])
+            first = self.F("a1", self.num(old.id, s), *o, at=s)
+        elif isinstance(t.slice, ast.Slice):
+            old.kind = "slice"
+            o = self.operands(old, [t.value] + self.slice_parts(t.slice))
+            first = self.F("a3", self.num(old.id, s), *o, at=s)
+        else:
+            o = self.operands(old, [t.value, t.slice])
+            first = self.F("a2", self.num(old.id, s), *o, at=s)
+        v = self.push(s.value)
+        nd.ch = (old.id, self.last)
+        nd.plan = 2
+        return [self.stmt_call("az", n, first, v, at=s)]
+
+    # -- statements ------------------------------------------------------------
+
+    def block(self, stmts):
+        out = []
+        for i, s in enumerate(stmts):
+            compound = hasattr(s, "body") and not isinstance(s, FUNCTIONS + (ast.ClassDef,))
+            if compound:
+                self.later.append(stmts[i + 1 :])
+            outer = self.stmt
+            self.stmt = 0
+            m = getattr(self, "s_" + type(s).__name__, None)
+            out += [s] if m is None else m(s)
+            self.stmt = outer
+            if compound:
+                self.later.pop()
+        return out
+
+    def begin(self, nd):
+        """Makes nd the statement that the expressions rewritten next belong to."""
+        nd.stmt = nd.id
+        self.stmt = nd.id
+
+    def s_Expr(self, s):
+        if isinstance(s.value, ast.Constant):
+            return [s]
+        nd = self.node(s, "expr")
+        self.begin(nd)
+        s.value = self.F("x", self.push(s.value), at=s)
+        nd.ch = (self.last,)
+        return [s]
+
+    def s_Return(self, s):
+        f = self.func
+        if s.value is None and (getattr(f, "hc_async_gen", False) or getattr(f, "hc_gen", False)):
+            return [s]
+        nd = self.node(s, "return")
+        nd.info = isinstance(f, ast.AsyncFunctionDef)
+        self.begin(nd)
+        v = s.value or ast.copy_location(ast.Constant(None), s)
+        s.value = self.F("re", self.num(nd.id, s), self.operands(nd, [v])[0], at=s)
+        return [s]
+
+    def s_Delete(self, s):
+        out = []
+
+        def one(t):
+            nd = self.node(t, "del")
+            self.begin(nd)
+            if isinstance(t, (ast.Tuple, ast.List)):
+                for x in t.elts:
+                    one(x)
+            elif isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Slice):
+                out.append(self.stmt_call("dl", self.num(nd.id, t), *self.operands(nd, [t.value] + self.slice_parts(t.slice)), at=s))
+            elif isinstance(t, ast.Subscript):
+                out.append(self.stmt_call("dk", self.num(nd.id, t), *self.operands(nd, [t.value, t.slice]), at=s))
+            elif isinstance(t, ast.Attribute):
+                nd.label = self.mangle(t.attr)
+                out.append(self.stmt_call("da", self.num(nd.id, t), *self.operands(nd, [t.value]), at=s))
+            else:
+                out.append(ast.copy_location(ast.Delete([t]), s))
+
+        for t in s.targets:
+            one(t)
+        return out
+
+    def s_Import(self, s):
+        nd = self.node(s, "import")
+        info = []
+        for a in s.names:
+            name = a.asname or a.name.split(".")[0]
+            if name != "*" and self.key(name) is not None:
+                info.append((self.key(name), name, a.name if isinstance(s, ast.ImportFrom) else None))
+        nd.info = info
+        if not info:
+            return [s]
+        names = [self.name(i[1], s) for i in info]
+        source = self.num(s.module if isinstance(s, ast.ImportFrom) and not s.level else None, s)
+        return [s, self.stmt_call("im", self.num(nd.id, s), source, *names, at=s)]
+
+    def s_ImportFrom(self, s):
+        if s.module == "__future__":
+            return [s]
+        return self.s_Import(s)
+
+    def s_Assert(self, s):
+        nd = self.node(s, "assert")
+        self.begin(nd)
+        s.test = self.F("as_", self.num(nd.id, s), self.operands(nd, [s.test])[0], at=s.test)
+        if s.msg is not None:
+            s.msg = self.F("x", self.push(s.msg), at=s.msg)
+        return [s]
+
+    def s_Raise(self, s):
+        if s.exc is None:
+            return [s]
+        nd = self.node(s, "raise")
+        self.begin(nd)
+        s.exc = self.F("rs", self.num(nd.id, s), self.operands(nd, [s.exc])[0], at=s)
+        if s.cause is not None:
+            s.cause = self.F("x", self.push(s.cause), at=s.cause)
+        return [s]
+
+    def changes(self, stmts):
+        """What these statements may assign: {name: node}, {(parameter, attribute): node}."""
+        memo = self.changes_memo.get(id(stmts[0]) if stmts else 0)
+        if not stmts:
+            return {}, {}
+        if memo and memo[0] == len(stmts):
+            return memo[1]
+        names, attrs = {}, {}
+
+        def root(t):
+            while isinstance(t, (ast.Subscript, ast.Attribute)):
+                t = t.value
+            return t
+
+        def target(t, s):
+            if isinstance(t, ast.Name):
+                names.setdefault(t.id, s)
+            elif isinstance(t, (ast.Tuple, ast.List)):
+                for x in t.elts:
+                    target(x, s)
+            elif isinstance(t, ast.Starred):
+                target(t.value, s)
+            elif isinstance(t, ast.Subscript):
+                r = t.value
+                if isinstance(r, ast.Attribute) and isinstance(r.value, ast.Name):
+                    attrs.setdefault((r.value.id, r.attr), s)
+                elif isinstance(root(t), ast.Name):
+                    names.setdefault(root(t).id, s)
+            elif isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name):
+                attrs.setdefault((t.value.id, t.attr), s)
+
+        for s in sorted(body_walk(stmts), key=lambda s: s.lineno):
+            if isinstance(s, ast.Assign):
+                for t in s.targets:
+                    target(t, s)
+            elif isinstance(s, (ast.AugAssign, ast.For, ast.AsyncFor)):
+                target(s.target, s)
+            elif isinstance(s, ast.AnnAssign) and s.value is not None:
+                target(s.target, s)
+            elif isinstance(s, ast.Delete):
+                for t in s.targets:
+                    if isinstance(t, ast.Subscript):
+                        target(t, s)
+            elif isinstance(s, (ast.With, ast.AsyncWith)):
+                for i in s.items:
+                    if i.optional_vars is not None:
+                        target(i.optional_vars, s)
+            for e in ast.iter_child_nodes(s):
+                if not isinstance(e, ast.expr):
+                    continue
+                for c in ast.walk(e):
+                    if isinstance(c, ast.NamedExpr):
+                        names.setdefault(c.target.id, s)
+                    elif isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr in MUTATORS:
+                        v = c.func.value
+                        if isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name):
+                            attrs.setdefault((v.value.id, v.attr), s)
+                        elif isinstance(root(v), ast.Name):
+                            names.setdefault(root(v).id, s)
+        self.changes_memo[id(stmts[0])] = (len(stmts), (names, attrs))
+        return names, attrs
+
+    def skip(self, taken, instead, at):
+        """A call that notes: these variables could have been changed here, but were not."""
+        names, attrs = taken
+        if instead is not None:
+            names = {k: s for k, s in names.items() if k not in instead[0]}
+            attrs = {k: s for k, s in attrs.items() if k not in instead[1]}
+        info = []
+        for name, s in names.items():
+            k = self.key(name)
+            if k is not None:
+                info.append((k, self.node(s, "kept", name).id))
+        objs, ainfo = [], []
+        params = self.scope.params if self.scope.kind == "function" else ()
+        for (obj, attr), s in attrs.items():
+            if obj in params and self.key(obj) is not None:
+                ainfo.append((self.mangle(attr), self.node(s, "kept", attr).id))
+                objs.append(self.name(obj, at))
+        if not info and not ainfo:
+            return []
+        nd = self.node(at, "skip")
+        nd.info = (tuple(info), tuple(ainfo))
+        return [self.stmt_call("sk", self.num(nd.id, at), *objs, at=at)]
+
+    def settle(self, d, jumps, at):
+        """After a branch: what comes next no longer depends on it, unless it could have jumped away."""
+        F = lambda: self.name(self.scope.var, at)
+        ctl = lambda ctx: ast.Attribute(F(), "ctl", ctx)
+        cs = lambda ctx: ast.Subscript(ast.Attribute(F(), "cs", ast.Load()), ast.Constant(d - 1), ctx)
+        if jumps:
+            new = ast.Assign([cs(ast.Store())], ctl(ast.Load()))
+        else:
+            new = ast.Assign([ctl(ast.Store())], cs(ast.Load()))
+        return [self.place(new, at)]
+
+    def guard(self, stmts, nd, how):
+        """Notes which node decides whether these statements run."""
+        if stmts:
+            self.guards.append((stmts[0].lineno, stmts[-1].end_lineno, nd.id, how))
+
+    def s_If(self, s):
+        nd = self.node(s, "if", None, self.pos(s.test))
+        self.begin(nd)
+        self.depth += 1
+        d = self.depth
+        taken, other = self.changes(s.body), self.changes(s.orelse)
+        jumps = escapes(s.body) or escapes(s.orelse)
+        self.guard(s.body, nd, "true")
+        self.guard(s.orelse, nd, "false")
+        s.test = self.F("t", self.num(nd.id, s), self.num(d, s), self.operands(nd, [s.test])[0], at=s.test)
+        self.stmt = 0
+        before = self.skip(taken, other, s)
+        first = self.skip(other, taken, s)
+        s.body = first + self.block(s.body)
+        s.orelse = before + self.block(s.orelse)
+        self.depth -= 1
+        return [s] + self.settle(d, jumps, s)
+
+    def s_While(self, s):
+        nd = self.node(s, "while", None, self.pos(s.test))
+        self.begin(nd)
+        self.depth += 1
+        d = self.depth
+        nd.info = escapes(s.body, loop_only=True)
+        jumps = any(isinstance(x, (ast.Return, ast.Raise)) for x in body_walk(s.body))
+        changed = self.changes(s.body)
+        later, self.later = self.later, []
+        self.guard(s.body, nd, "true")
+        s.test = self.F("t", self.num(nd.id, s), self.num(d, s), self.operands(nd, [s.test])[0], at=s.test)
+        self.stmt = 0
+        s.body = self.block(s.body)
+        s.orelse = self.block(s.orelse)
+        self.later = later
+        self.depth -= 1
+        return [s] + self.skip(changed, None, s) + self.settle(d, jumps, s)
+
+    def s_For(self, s):
+        nd = self.node(s, "for", self.target_name(s.target))
+        p, q = self.pos(s), self.pos(s.iter)
+        nd.pos = (p[0], p[1], q[2], q[3])
+        self.begin(nd)
+        self.depth += 1
+        d = self.depth
+        jumps = any(isinstance(x, (ast.Return, ast.Raise)) for x in body_walk(s.body))
+        self.guard(s.body, nd, "round")
+        shape = self.target_shape(s.target)
+        nd.info = (shape or "?", escapes(s.body, loop_only=True))
+        changed = self.changes([s])
+        later, self.later = self.later, []
+        n, dd = self.num(nd.id, s), self.num(d, s)
+        it = self.operands(nd, [s.iter])[0]
+        if isinstance(s, ast.AsyncFor):
+            s.iter = self.F("ia", n, it, at=s.iter)
+        else:
+            s.iter = self.F("it", n, it, at=s.iter)
+        start = [self.stmt_call("lb", n, dd, at=s)]
+        if shape is None:
+            start += [self.stmt_call("lp", n, at=s)] + self.store(s.target)
+            s.target = self.place(ast.Attribute(ast.Name(self.scope.var, ast.Load()), "lx", ast.Store()), s.target)
+        self.stmt = 0
+        s.body = start + self.block(s.body)
+        s.orelse = self.block(s.orelse)
+        self.later = later
+        self.depth -= 1
+        return [s] + self.skip(changed, None, s) + self.settle(d, jumps, s)
+
+    s_AsyncFor = s_For
+
+    def s_Continue(self, s):
+        skipped = [x for block in self.later for x in block]
+        return self.skip(self.changes(skipped), None, s) + [s] if skipped else [s]
+
+    def s_With(self, s):
+        start = []
+        for n, i in enumerate(s.items):
+            nd = self.node(i.context_expr, "with")
+            self.begin(nd)
+            v = self.operands(nd, [i.context_expr])[0]
+            i.context_expr = self.F("wi", self.num(nd.id, s), v, at=i.context_expr)
+            t = i.optional_vars
+            if t is None:
+                start.append(self.stmt_call("wp", at=s))
+            elif isinstance(t, ast.Name):
+                k, owner = self.scope.resolve(t.id)
+                b = self.node(t, "target", t.id)
+                b.info = f"{t.id}#{owner.id}" if k == "c" else t.id
+                start.append(
+                    self.stmt_call("wb", self.num(b.id, s), self.name(t.id, s), self.name(self.owner_var_of(k, owner), s), at=s)
+                )
+            else:
+                slots = ast.Attribute(ast.Name(self.scope.var, ast.Load()), "wv", ast.Load())
+                i.optional_vars = self.place(ast.Subscript(slots, ast.Constant(n), ast.Store()), t)
+                start += [self.stmt_call("wt", self.num(n, s), at=s)] + self.store(t)
+        self.stmt = 0
+        if len(s.items) > 1:
+            # Later items can use earlier names, so each item gets a with of its own.
+            return self.split_with(s, start)
+        s.body = start + self.block(s.body)
+        return [s]
+
+    s_AsyncWith = s_With
+
+    def split_with(self, s, start):
+        # The events of the names are bound inside the innermost block; an item that uses a name
+        # bound by an earlier one sees it as unknown. Keep evaluation order native.
+        s.body = [self.stmt_call("wr", self.num(len(s.items), s), at=s)] + start + self.block(s.body)
+        return [s]
+
+    def s_Try(self, s):
+        self.depth += 1
+        d = self.depth
+        changed = self.changes(s.body)
+        jumps = escapes(s.body) or any(escapes(h.body) for h in s.handlers) or escapes(s.orelse)
+        self.depth -= 1
+        s.body = self.block(s.body)
+        self.depth += 1
+        for h in s.handlers:
+            if h.type is not None:
+                nd = self.node(h, "except")
+                self.begin(nd)
+                h.type = self.F("x", self.push(h.type), at=h.type)
+            p = self.pos(h)
+            nd = self.node(h, "except", h.name, (p[0], p[1], p[0], p[1] + 6))
+            if h.type is not None:
+                q = self.pos(h.type)
+                nd.pos = (p[0], p[1], q[2], q[3])
+            nd.info = self.key(h.name) if h.name else None
+            self.guard(h.body, nd, "raise")
+            self.begin(nd)
+            self.stmt = 0
+            start = [self.stmt_call("ex", self.num(nd.id, h), self.num(d, h), at=h)]
+            h.body = start + self.skip(changed, self.changes(h.body), h) + self.block(h.body)
+        self.depth -= 1
+        s.orelse = self.block(s.orelse)
+        if s.finalbody:
+            s.finalbody = self.settle(d, False, s.finalbody[0]) + self.block(s.finalbody)
+        return [s] + self.settle(d, jumps, s)
+
+    s_TryStar = s_Try
+
+    def s_Match(self, s):
+        nd = self.node(s, "match", None, self.pos(s.subject))
+        self.begin(nd)
+        self.depth += 1
+        d = self.depth
+        s.subject = self.F("ms", self.num(nd.id, s), self.operands(nd, [s.subject])[0], at=s.subject)
+        self.stmt = 0
+        jumps = any(escapes(c.body) for c in s.cases)
+        for c in s.cases:
+            names = []
+            for p in ast.walk(c.pattern):
+                n = getattr(p, "name", None) or getattr(p, "rest", None)
+                if isinstance(p, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)) and n and self.key(n) is not None:
+                    names.append(n)
+            q = self.pos(c.pattern)
+            nd = self.node(c.pattern, "case", None, q)
+            self.guard(c.body, nd, "match")
+            nd.info = tuple(self.key(n) for n in names)
+            vals = self.place(ast.Tuple([ast.Name(n, ast.Load()) for n in names], ast.Load()), c.pattern)
+            hook = self.F("mc", self.num(nd.id, c.pattern), self.num(d, c.pattern), vals, at=c.pattern)
+            if c.guard is not None:
+                g = self.node(c.guard, "if")
+                self.begin(g)
+                v = self.operands(g, [c.guard])[0]
+                self.stmt = 0
+                test = self.F("tg_", self.num(g.id, c.guard), self.num(d, c.guard), v, at=c.guard)
+                c.guard = self.place(ast.BoolOp(ast.And(), [hook, test]), c.guard)
+                c.body = self.block(c.body)
+            else:
+                c.body = [ast.copy_location(ast.Expr(hook), c.pattern)] + self.block(c.body)
+        self.depth -= 1
+        return [s] + self.settle(d, jumps, s)
+
+    # -- module ----------------------------------------------------------------
+
+    def module(self):
+        if sys.version_info < (3, 12):
+            self.plain = {
+                id(v.value): ast.dump(v.value) for v in ast.walk(self.tree) if isinstance(v, ast.FormattedValue)
+            }
+        body = self.tree.body
+        head = []
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+            head.append(body[0])
+            body = body[1:]
+        while body and isinstance(body[0], ast.ImportFrom) and body[0].module == "__future__":
+            head.append(body[0])
+            body = body[1:]
+        self.tree.body = head + self.block(body)
+        for nd in NODES[self.first :]:
+            nd.kids = fetcher(nd.plan)
+        return self.tree
+
+
+class DoubleStar(ast.expr):
+    """A ** argument, wrapped so that it can go through the same path as the other operands."""
+
+    _fields = ("value",)
+
+    def __init__(self, value):
+        super().__init__()
+        self.value = value
+
+
+def rewrite(source, path):
+    """Returns (code object, index of the file in FILES)."""
+    tree = ast.parse(source, path)
+    r = Rewriter(path, source, tree)
+    new = r.module()
+    return compile(new, path, "exec", dont_inherit=True), r.file

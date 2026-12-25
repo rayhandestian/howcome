@@ -1,0 +1,271 @@
+"""Turns what a run left behind into one plain dictionary, ready for JSON.
+
+Only events that some output (or the final error) can be traced back to are
+kept. The format is described in docs/FORMAT.md.
+"""
+
+import os
+import traceback
+
+from . import runtime as rt
+from .nodes import FILES, NODES
+from .rewrite import GUARDS
+from .runtime import C, E, K, N, P, S, T, V, W, X, Snap
+
+LIMIT = 600_000
+TEXT = 4000  # longest piece of a value that is kept
+
+
+def parents(ev):
+    """All events that ev points at: (event, how), how being 1 for the value itself and 0 for the rest."""
+    x = ev[X]
+    if x.__class__ is list:
+        for _, _, e, _ in x:
+            if e is not None:
+                yield e
+    elif x.__class__ is tuple and x[0] in ("el",):
+        for e in x[1]:
+            if e is not None:
+                yield e
+    for e in ev[P]:
+        if e is not None:
+            yield e
+    if ev[S] is not None:
+        yield ev[S]
+    if ev[C] is not None:
+        yield ev[C]
+    if ev[E] is not None:
+        for e in ev[E]:
+            if e is not None:
+                yield e
+    if ev[W] is not None:
+        for e in ev[W]:
+            if e is not None:
+                yield e
+
+
+def reachable(roots, limit=LIMIT):
+    """Breadth first, so that when there is too much, what is nearest to the output is kept."""
+    seen = {}
+    layer = []
+    for e in roots:
+        if e is not None and id(e) not in seen:
+            seen[id(e)] = e
+            layer.append(e)
+    whole = True
+    while layer:
+        nxt = []
+        for ev in layer:
+            for e in parents(ev):
+                if id(e) not in seen:
+                    if len(seen) >= limit:
+                        whole = False
+                        continue
+                    seen[id(e)] = e
+                    nxt.append(e)
+        layer = nxt
+    return seen, whole
+
+
+def show(v, depth=0):
+    """How a value is written out for the reader."""
+    if v.__class__ is Snap:
+        t, n, items = v
+        if t == "=":
+            return items
+        if n == -1:
+            if not items:
+                return f"<{t}>"
+            return f"{t}(" + ", ".join(f"{k}={show(x, 1)}" for k, x in items) + ")"
+        if t == "dict":
+            inner = [f"{show(k, 1)}: {show(x, 1)}" for k, x in items]
+            left, right = "{", "}"
+        else:
+            inner = [show(x, 1) for x in items]
+            left, right = {"list": "[]", "tuple": "()"}.get(t, "{}")
+            if t in ("deque", "frozenset"):
+                left, right = f"{t}([", "])"
+        if not items and n:
+            return f"{left}…{n} items…{right}" if n != 1 else f"{left}…1 item…{right}"
+        if n > len(items):
+            inner.append(f"… {n} in all")
+        s = ", ".join(inner)
+        if t == "tuple" and n == 1:
+            s += ","
+        return left + s + right if n or t != "set" else "set()"
+    if v.__class__ is float:
+        return repr(v)
+    try:
+        r = repr(v)
+    except ValueError:  # an int with more digits than Python likes to print
+        r = "an int of %d bits" % v.bit_length()
+    if depth and len(r) > 60:
+        r = r[:50] + "…" + r[-5:]
+    return r
+
+
+def lines_of(tb_exc):
+    return "".join(tb_exc.format())
+
+
+def error_text(e):
+    """The traceback as Python prints it."""
+    t = traceback.TracebackException(type(e), e, e.__traceback__)
+    return "".join(t.format())
+
+
+def code_lines(source, path):
+    """The lines that hold something that can run."""
+    out = set()
+    todo = [compile(source, path, "exec", dont_inherit=True)]
+    while todo:
+        code = todo.pop()
+        first = code.co_firstlineno
+        out |= {line for _, _, line in code.co_lines() if line and (line != first or code.co_name == "<module>")}
+        todo += [c for c in code.co_consts if hasattr(c, "co_lines")]
+    return out
+
+
+def source_of(source, pos):
+    a, b, c, d = pos
+    lines = source.split("\n")[a - 1 : c]
+    if not lines:
+        return ""
+    if len(lines) == 1:
+        return lines[0][b:d]
+    return lines[0][b:] + " …"
+
+
+def pack(result, title=None):
+    """The whole trace as a dictionary."""
+    outs = {}
+    for name, chunks in result.outs.items():
+        if chunks or name not in ("stdout", "stderr"):
+            outs[name] = chunks
+    if result.error is not None:
+        e, ev = result.error
+        text = error_text(e)
+        last = rt.describe_exception(e)
+        head, tail = text, ""
+        i = text.rfind(last.split("\n")[0])
+        if i >= 0:
+            head, tail = text[:i], text[i:]
+        outs["error"] = [(head, None), (tail, ev)]
+    roots = [ev for chunks in outs.values() for _, ev in chunks]
+    seen, whole = reachable(roots)
+    events = sorted(seen.values(), key=lambda e: e[T])
+    index = {id(e): i for i, e in enumerate(events)}
+
+    used = {}
+    order = []
+
+    def node(n):
+        if n not in used:
+            used[n] = len(order)
+            order.append(n)
+            nd = NODES[n]
+            for c in nd.ch:
+                node(c)
+            node(nd.stmt)
+        return used[n]
+
+    pool, texts = {}, []
+
+    def intern(s):
+        i = pool.get(s)
+        if i is None:
+            i = pool[s] = len(texts)
+            texts.append(s)
+        return i
+
+    kinds = {}
+    klist = []
+
+    def ref(e):
+        return -1 if e is None else index.get(id(e), -1)
+
+    cols = {k: [] for k in "nkpsvtcxew"}
+    for ev in events:
+        k = ev[K]
+        if k not in kinds:
+            kinds[k] = len(klist)
+            klist.append(k)
+        cols["n"].append(node(ev[N]))
+        cols["k"].append(kinds[k])
+        cols["p"].append([ref(e) for e in ev[P]])
+        cols["s"].append(ref(ev[S]))
+        cols["c"].append(ref(ev[C]))
+        v = ev[V]
+        if v.__class__ is str:
+            cols["t"].append(1)
+            cols["v"].append(intern(v if len(v) <= TEXT else v[:TEXT]))
+        else:
+            cols["t"].append(0)
+            cols["v"].append(intern(show(v)))
+        x = ev[X]
+        if x.__class__ is list:
+            cols["x"].append([[a, b, ref(e), o] for a, b, e, o in x if e is not None])
+        elif x.__class__ is tuple:
+            if x[0] == "in":
+                cols["x"].append({"in": list(x[1:])})
+            elif x[0] == "el":
+                cols["x"].append({"el": [ref(e) for e in x[1]]})
+            elif x[0] == "file":
+                cols["x"].append({"file": x[1]})
+            else:
+                cols["x"].append(0)
+        elif x.__class__ is int:
+            cols["x"].append({"i": x})
+        else:
+            cols["x"].append(0)
+        cols["e"].append([ref(e) for e in ev[E]] if ev[E] is not None else 0)
+        cols["w"].append([ref(e) for e in ev[W] if e is not None] if ev[W] else 0)
+
+    nodes = []
+    i = 0
+    while i < len(order):  # node() may add more while we go
+        nd = NODES[order[i]]
+        label = nd.label
+        if label.__class__ is tuple:
+            label = " ".join(label)
+        extra = 0
+        if nd.kind in ("aug",) and nd.info:
+            extra = nd.info[0]
+        nodes.append([nd.file, nd.kind, *nd.pos, label or 0, [node(c) for c in nd.ch], node(nd.stmt), extra])
+        i += 1
+
+    used_files = sorted({n[0] for n in nodes})
+    root = os.getcwd()
+
+    def short(p):
+        try:
+            r = os.path.relpath(p, root)
+        except ValueError:
+            return p
+        return p if r.startswith("..") else r
+
+    files = []
+    for i, (p, s) in enumerate(FILES):
+        f = {"name": short(p), "text": s if i in used_files or i == 0 else ""}
+        ran = result.ran and result.ran.get(p)
+        if f["text"] and ran is not None:
+            f["cold"] = sorted(code_lines(s, p) - ran)
+            f["guards"] = [[a, b, NODES[n].pos[0], how, source_of(s, NODES[n].pos), NODES[n].kind] for a, b, n, how in GUARDS.get(i, ())]
+        files.append(f)
+
+    return {
+        "howcome": 1,
+        "title": title or (short(FILES[0][0]) if FILES else ""),
+        "files": files,
+        "sources": [{"name": s.name if not os.path.isabs(s.name) else short(s.name), "text": s.text} for s in result.srcs],
+        "outs": [
+            {"name": name, "chunks": [[t, ref(e)] for t, e in chunks if t]} for name, chunks in outs.items()
+        ],
+        "code": result.code,
+        "count": result.events,
+        "whole": whole and result.lost_at is None,
+        "kinds": klist,
+        "nodes": nodes,
+        "texts": texts,
+        "events": cols,
+    }

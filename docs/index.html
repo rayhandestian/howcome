@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>howcome: click anything your Python program printed</title>
+<meta name="description" content="Run a Python program, click anything it printed, and see where it came from: back through the code, down to the characters of the file it was read from.">
+<meta property="og:title" content="howcome">
+<meta property="og:description" content="Click anything your Python program printed and see where it came from.">
+<meta property="og:image" content="https://rayhandestian.github.io/howcome/img/card.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23ffe432'/%3E%3Cpath d='M11 11.5a5 5 0 1 1 7.6 4.3c-1.9 1.1-2.6 2-2.6 4M16 24.4v.2' fill='none' stroke='%2317282d' stroke-width='3.4' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="viewer.css">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header>
+  <h1>howcome</h1>
+  <p class="pitch">Click anything your Python program printed. See where it came from.</p>
+  <a class="gh" href="https://github.com/rayhandestian/howcome">Get it on GitHub</a>
+</header>
+
+<nav aria-label="Programs">
+  <div id="examples" role="tablist"></div>
+  <button id="own">Try your own program</button>
+</nav>
+
+<main>
+  <div id="stage">
+    <div id="viewer"></div>
+    <form id="editor" hidden>
+      <div class="files">
+        <div id="tabs" role="tablist"></div>
+        <button type="button" id="add">Add a file</button>
+      </div>
+      <textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-label="Program"></textarea>
+      <div class="go">
+        <button id="run">Run it</button>
+        <button type="button" id="share">Copy a link to this program</button>
+        <button type="button" id="back">Back</button>
+        <output id="status"></output>
+      </div>
+      <p class="fine">It runs in this page, with Python compiled to WebAssembly. Nothing is uploaded. The first run fetches Python, about 6 MB.</p>
+    </form>
+  </div>
+</main>
+
+<article>
+  <section>
+    <h2>On your own machine</h2>
+    <pre>pip install git+https://github.com/rayhandestian/howcome
+howcome shop.py</pre>
+    <p>Your program runs as it always does. Then its output opens in the browser, and you can ask about it. There is nothing to add to the code, and the package has no dependencies.</p>
+    <p>In a terminal, or for a coding agent, ask directly:</p>
+    <pre>howcome --why 42.20 bill.py</pre>
+  </section>
+  <section>
+    <h2>What the colours mean</h2>
+    <ul class="key">
+      <li><mark class="y">Yellow</mark> is what the value was made from: the steps it went through, and other output that shows a part of it.</li>
+      <li><mark class="p">Pink</mark> is what let it happen: a test that came out true, an error that was caught.</li>
+      <li><mark class="b">Blue</mark> is where it was read: the exact characters, in a file or in what was typed.</li>
+    </ul>
+    <p>It works backwards too. Click a word in a file to see which output it ended up in, or a line of the program to see each time it ran. For a line that never ran, it says why not.</p>
+  </section>
+  <section>
+    <h2>Is it right?</h2>
+    <p id="truth">That can be tested. Change one number in a program, run it again, and look at which words of the output changed. Each of those answers should have named that number.</p>
+    <p><a href="https://github.com/rayhandestian/howcome#is-it-right">How that went, and what it cannot see</a></p>
+  </section>
+</article>
+
+<script src="viewer.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

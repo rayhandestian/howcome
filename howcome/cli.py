@@ -1,0 +1,137 @@
+"""The command line."""
+
+import argparse
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import webbrowser
+
+HELP = """Run a Python program, then click anything it printed and see where it came from.
+
+  howcome shop.py --verbose          run shop.py --verbose, then open the report
+  howcome -m shop                    the same for a module
+  howcome --why 42.20 shop.py        answer in the terminal instead
+  howcome --at 3:17 shop.py          the same for what is at line 3, column 17 of the output
+"""
+
+
+def parser():
+    p = argparse.ArgumentParser(
+        prog="howcome", description=HELP, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False
+    )
+    p.add_argument("-m", dest="module", action="store_true", help="the program is a module name, as with python -m")
+    p.add_argument("-w", "--why", metavar="TEXT", help="explain the last place where the output says TEXT")
+    p.add_argument("--at", metavar="LINE[:COLUMN]", help="explain what is at this place in the output")
+    p.add_argument("-o", "--output", metavar="FILE", help="write the report here")
+    p.add_argument("--json", metavar="FILE", help="write the recorded trace here as JSON")
+    p.add_argument("--no-open", action="store_true", help="do not open the report in a browser")
+    p.add_argument("-q", "--quiet", action="store_true", help="do not show what the program prints")
+    p.add_argument("--memory", type=int, default=0, metavar="MB", help="stop recording at about this much memory (default 2000)")
+    p.add_argument("program", help="a .py file, or a module name with -m")
+    p.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the program")
+    return p
+
+
+class Nowhere:
+    """Swallows the program's output with --quiet."""
+
+    encoding, errors, closed = "utf-8", "strict", False
+
+    def write(self, s):
+        return len(s)
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+    def fileno(self):
+        raise OSError("not a real file")
+
+
+def main(argv=None):
+    o = parser().parse_args(argv)
+    from . import runtime
+    from .report import page
+    from .run import run
+    from .tell import Tale
+    from .trace import error_text, pack
+
+    if o.memory:
+        runtime.ST.budget = o.memory * 20_000
+    say = lambda s: print(s, file=sys.stderr)
+    package = None
+    if o.module:
+        sys.path.insert(0, os.getcwd())
+        spec = importlib.util.find_spec(o.program)
+        if spec is not None and spec.submodule_search_locations:
+            spec = importlib.util.find_spec(o.program + ".__main__")
+        if spec is None or not spec.origin or not spec.origin.endswith(".py"):
+            say(f"howcome: there is no Python module {o.program}")
+            return 2
+        path, package = spec.origin, spec.parent
+        roots = [os.getcwd()]
+    else:
+        path, roots = o.program, None
+        if not os.path.isfile(path):
+            say(f"howcome: there is no file {path}")
+            return 2
+        sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
+    with open(path, "rb") as f:
+        source = importlib.util.decode_source(f.read())
+
+    keep = sys.stdout, sys.stderr
+    if o.quiet:
+        sys.stdout = sys.stderr = Nowhere()
+    try:
+        result = run(source, path, o.args, roots=roots, package=package)
+    finally:
+        sys.stdout, sys.stderr = keep
+    if result.error is not None and not o.quiet:
+        sys.stderr.write(error_text(result.error[0]))
+    if result.error is not None and result.error[1] is None and isinstance(result.error[0], SyntaxError):
+        return 1
+
+    trace = pack(result, None)
+    if o.json:
+        with open(o.json, "w", encoding="utf-8", errors="replace") as f:
+            json.dump(trace, f, ensure_ascii=False, separators=(",", ":"))
+    if o.why or o.at:
+        tale = Tale(trace)
+        if o.at:
+            line, _, col = o.at.partition(":")
+            found = tale.find(line=int(line), col=int(col) if col else None)
+        else:
+            found = tale.find(o.why)
+        if not o.quiet:
+            print(flush=True)
+        if found is None:
+            said = f"“{o.why}”" if o.why else f"anything to explain at {o.at}"
+            say(f"howcome: the output does not have {said}")
+            return 3
+        print(tale.tell(found, color=sys.stdout.isatty() and "NO_COLOR" not in os.environ))
+        if not o.output:
+            return result.code
+    if o.json and not o.output:
+        return result.code
+
+    out = o.output
+    if not out:
+        folder = os.path.join(tempfile.gettempdir(), "howcome")
+        os.makedirs(folder, exist_ok=True)
+        out = os.path.join(folder, os.path.splitext(os.path.basename(path))[0] + ".html")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(page(trace, o.why))
+    say(f"howcome: {os.path.relpath(out) if o.output else out}")
+    if not trace["whole"]:
+        say("howcome: this run was too long to keep in full; what is nearest to the output was kept")
+    if not o.no_open and not o.output and sys.stdout.isatty():
+        webbrowser.open("file://" + os.path.abspath(out))
+    return result.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,10 @@
+09:58:01 GET /index.html 200 5120
+09:58:01 GET /style.css 200 2210
+09:58:02 GET /photo.jpg 200 88410
+09:59:47 GET /old-page 404 312
+10:00:13 POST /login 302 0
+10:00:14 GET /account 200 7300
+10:02:55 GET /photo.jpg 304 0
+10:03:09 GET /missing.png 404 312
+10:03:10 GET /missing.png 404 312
+10:04:00 health check ok

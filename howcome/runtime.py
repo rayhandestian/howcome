@@ -1,0 +1,2569 @@
+"""What the rewritten program calls while it runs: events, frames and shadows.
+
+An *event* is one thing that happened: an addition, an assignment, a test, a
+character read from a file. It is a plain list, because millions are made:
+
+    N  node number (where in the source; see nodes.py)
+    K  kind: 'op', 'set', 'call', 'test', 'input', ...
+    P  events of the operands, in the order of the node's children
+    S  the event this value was copied from unchanged, if it was
+    V  the value (atoms as they are, everything else as a small snapshot)
+    C  the control event: the test, loop round or call this happened under
+    X  for text, its parts; for other kinds, whatever they need
+    T  a serial number
+    E  for tuples, the events of the elements
+    W  events that mattered in a weaker sense (what else was compared, how long the list was)
+
+Events point at their causes and nothing points the other way, so the history
+of a value that nobody can reach any more is freed by Python itself.
+
+Lists, dicts, sets and objects change over time, so they do not carry events.
+They have a *shadow* that holds an event for each element, along with the
+element itself. An element's event is only used if the element is still the same
+object. Code this module cannot see may change a list; then the shadow notices
+and never answers with a stale origin.
+"""
+
+import gc
+import itertools
+import operator
+import sys
+import types
+import weakref
+from collections import Counter, OrderedDict, defaultdict, deque
+
+from .nodes import FUNCS, LOST, NODES, lost_fetcher
+
+N, K, P, S, V, C, X, T, E, W = range(10)
+
+tick = itertools.count(1).__next__
+
+NUM = frozenset((int, float, bool, complex))
+ATOM = frozenset((int, float, bool, complex, str, bytes, type(None)))
+PLAIN = ATOM | {list, tuple, dict, set, frozenset, range, deque, defaultdict, OrderedDict, Counter, bytearray, slice}
+DICTS = frozenset((dict, defaultdict, OrderedDict, Counter))
+FUNCTION = types.FunctionType
+METHOD = types.MethodType
+MODULE = types.ModuleType
+BUILTIN = types.BuiltinFunctionType
+HERE = __file__.rpartition("/")[0] if "/" in __file__ else __file__.rpartition("\\")[0]
+
+
+class State:
+    def __init__(self):
+        self.pend = None  # the call that is about to enter a function
+        self.opq = None  # the innermost call in progress
+        self.lr = None  # (value, event) of the last return
+        self.ly = None  # (value, event) of the last value an iterator produced
+        self.full = False
+        self.check = 50_000
+        self.sweep = 20_000
+        self.collect = 25_000_000
+        self.budget = 40_000_000
+        self.srcs = []  # what was read: Source objects
+        self.outs = {}  # what was written: name -> list of (text, event)
+        self.lost_at = None
+        self.gave = {}  # id of a value -> (value, event of the coroutine's return)
+
+
+ST = State()
+SH = {}  # id of a container -> Shadow
+ATTR = {}  # id of an object -> [reference, {attribute: (value, event)}]
+MODF = {}  # id of a module -> its Frame
+STARTS = {}  # id of a generator's Python frame -> the call that made it
+CACHES = {}  # (id of an lru_cache function, arguments) -> event
+NOKW = {}
+
+
+class Source:
+    """A text the program read: a file, standard input, an argument."""
+
+    def __init__(self, name, text=""):
+        self.name = name
+        self.text = text
+        self.id = len(ST.srcs)
+        ST.srcs.append(self)
+
+
+class Shadow:
+    __slots__ = ("obj", "vals", "evs", "cur", "hint")
+
+    def __init__(self, obj, vals, evs, cur):
+        self.obj = obj
+        self.vals = vals
+        self.evs = evs
+        self.cur = cur  # the event of the last change in length
+        self.hint = None
+
+
+def _baseline():
+    s = Shadow(object(), None, None, None)
+    return sys.getrefcount(s.obj)
+
+
+ALONE = _baseline()
+
+
+def sweep():
+    """Forgets containers that only their shadow still refers to."""
+    count = sys.getrefcount
+    dead = [i for i, s in SH.items() if count(s.obj) <= ALONE]
+    for i in dead:
+        del SH[i]
+    if len(ATTR) > 1000:
+        for i in [i for i, a in ATTR.items() if type(a[0]) is not weakref.ref and count(a[0]) <= ALONE]:
+            del ATTR[i]
+    ST.sweep = max(20_000, 2 * len(SH))
+
+
+def housekeep(n):
+    """Every 50,000 events or so: collects garbage, forgets dead containers, watches the budget.
+
+    Events cannot form cycles, so Python's collector would only waste time walking through them;
+    it took most of the running time. It is off while recording, and this stands in for it. Looking
+    at everything is put off until the heap has doubled, which keeps the total cost in proportion.
+    """
+    ST.check = n + 50_000
+    if sys.getallocatedblocks() > ST.collect:
+        gc.collect()
+        ST.collect = max(25_000_000, 2 * sys.getallocatedblocks())
+    if len(SH) > ST.sweep:
+        sweep()
+    if not ST.full and sys.getallocatedblocks() > ST.budget:
+        ST.full = True
+        ST.lost_at = n
+        for nd in NODES:
+            nd.kids = lost_fetcher(nd.plan)
+
+
+# -- values ------------------------------------------------------------------
+
+
+class Snap(tuple):
+    """A small picture of a value: (type name, length, first items). Length -1 means an object."""
+
+    __slots__ = ()
+
+
+SPOKEN = {"Decimal", "Fraction", "date", "datetime", "time", "timedelta", "PosixPath", "WindowsPath", "UUID", "range"}
+
+
+def snap(v, depth=1):
+    t = v.__class__
+    if t in ATOM:
+        return v if t is not bytes or len(v) < 400 else v[:400]
+    f = SNAPS.get(t)
+    if f is None:
+        f = SNAPS[t] = snapper(t)
+    return f(v, depth)
+
+
+def glance(x):
+    """An even smaller picture, for things inside other things."""
+    t = x.__class__
+    if t in ATOM:
+        return x
+    if t is list or t is tuple or t is set or t in DICTS:
+        return Snap(("dict" if t in DICTS else t.__name__, len(x), ()))
+    f = SNAPS.get(t)
+    if f is None:
+        f = SNAPS[t] = snapper(t)
+    return f(x, 0)
+
+
+def snap_list(v, depth):
+    if not depth:
+        return Snap(("list", len(v), ()))
+    return Snap(("list", len(v), [x if x.__class__ in ATOM else glance(x) for x in v[:8]]))
+
+
+def snap_tuple(v, depth):
+    if not depth:
+        return Snap(("tuple", len(v), ()))
+    return Snap(("tuple", len(v), [x if x.__class__ in ATOM else glance(x) for x in v[:8]]))
+
+
+def snap_dict(v, depth):
+    if not depth:
+        return Snap(("dict", len(v), ()))
+    try:
+        return Snap(("dict", len(v), [(glance(k), glance(x)) for k, x in itertools.islice(v.items(), 8)]))
+    except RuntimeError:  # another thread is changing it
+        return Snap(("dict", len(v), ()))
+
+
+def snap_set(v, depth):
+    return Snap((v.__class__.__name__, len(v), [glance(x) for x in itertools.islice(v, 8)] if depth else ()))
+
+
+def snap_repr(v, depth):
+    return Snap(("=", 0, repr(v)))
+
+
+def snap_class(v, depth):
+    return Snap(("=", 0, f"<class {v.__name__}>"))
+
+
+def snap_function(v, depth):
+    return Snap(("=", 0, f"<function {getattr(v, '__name__', '?')}>"))
+
+
+def snap_module(v, depth):
+    return Snap(("=", 0, f"<module {v.__name__}>"))
+
+
+def snap_exception(v, depth):
+    return Snap(("=", 0, describe_exception(v)))
+
+
+def snapper(t):
+    """Picks the function that takes pictures of objects of type t."""
+    name = getattr(t, "__name__", "object")
+    if name in SPOKEN:
+        return snap_repr
+    if isinstance(t, type):
+        if issubclass(t, type):
+            return snap_class
+        if issubclass(t, BaseException):
+            return snap_exception
+        if issubclass(t, tuple) and t.__iter__ is tuple.__iter__ and hasattr(t, "_fields"):
+            return lambda v, depth: Snap((name, -1, list(zip(t._fields, map(glance, v))) if depth else ()))
+    small = Snap((name, -1, ()))
+    get = object.__getattribute__
+
+    def snap_object(v, depth):
+        if not depth:
+            return small
+        try:
+            d = get(v, "__dict__")
+        except AttributeError:
+            return small
+        if d.__class__ is not dict or not d:
+            return small
+        return Snap((name, -1, [(k, x if x.__class__ in ATOM else glance(x)) for k, x in itertools.islice(d.items(), 6)]))
+
+    return snap_object
+
+
+SNAPS = {
+    list: snap_list,
+    tuple: snap_tuple,
+    set: snap_set,
+    frozenset: snap_set,
+    deque: snap_set,
+    FUNCTION: snap_function,
+    METHOD: snap_function,
+    BUILTIN: snap_function,
+    MODULE: snap_module,
+    **dict.fromkeys(DICTS, snap_dict),
+}
+
+
+def describe_exception(e):
+    try:
+        text = str(e)
+    except Exception:
+        text = "?"
+    name = type(e).__name__
+    return f"{name}: {text}" if text else name
+
+
+def hk(k):
+    """Something to file a dict key under without running the program's own __hash__."""
+    t = k.__class__
+    if t in ATOM:
+        return k
+    if t is tuple:
+        return tuple([hk(x) for x in k])
+    return id(k) if t.__hash__ is not object.__hash__ else k
+
+
+def elems(ev, n):
+    """The events of a tuple's elements, if the tuple's own event knows them."""
+    for _ in range(80):
+        if ev is None:
+            return None
+        es = ev[E]
+        if es is not None:
+            return es if len(es) == n else None
+        ev = ev[S]
+    return None
+
+
+def index_of(o):
+    """{id of an element: its event} over what a container holds; None where two elements share an id."""
+    out = {}
+    t = type(o)
+    if t in (list, deque):
+        s = SH.get(id(o))
+        if s is not None:
+            sync(s, o)
+            for x, e in zip(s.vals, s.evs):
+                out[id(x)] = None if id(x) in out and type(x) in ATOM else e
+    elif t in DICTS:
+        s = SH.get(id(o))
+        if s is not None:
+            for x, e, ke in s.evs.values():
+                out[id(x)] = None if id(x) in out and type(x) in ATOM else e
+            for k in o:
+                r = s.evs.get(hk(k))
+                if r is not None and r[2] is not None:
+                    out[id(k)] = None if id(k) in out else r[2]
+    elif t in (set, frozenset):
+        s = SH.get(id(o))
+        if s is not None:
+            for x in o:
+                out[id(x)] = s.evs.get(hk(x))
+    return out
+
+
+def sync(s, o):
+    """Brings the shadow of a list up to date after code we cannot see may have changed it."""
+    vals = s.vals
+    if len(vals) == len(o):
+        for a, b in zip(vals, o):
+            if a is not b:
+                break
+        else:
+            return
+    known = {}
+    for x, e in zip(vals, s.evs):
+        i = id(x)
+        known[i] = (x, None if i in known and type(x) in ATOM and known[i][1] is not e else e)
+    if s.hint:
+        for i, r in s.hint.items():
+            known.setdefault(i, r)
+        s.hint = None
+    new = list(o)
+    evs = []
+    for i, x in enumerate(new):
+        if i < len(vals) and vals[i] is x:
+            evs.append(s.evs[i])
+        else:
+            r = known.get(id(x))
+            evs.append(r[1] if r is not None and r[0] is x else None)
+    s.vals, s.evs = new, evs
+
+
+def elem(o, i, v, ev):
+    """The event of o[i], which is v. None if it is not known."""
+    t = o.__class__
+    if t is tuple:
+        es = elems(ev, len(o))
+        return es[i] if es is not None else None
+    s = SH.get(id(o))
+    if s is None or s.obj is not o:
+        if isinstance(o, tuple):
+            es = elems(ev, len(o))
+            return es[i] if es is not None else None
+        return None
+    if s.vals is None:
+        return None
+    if i < len(s.vals) and s.vals[i] is v and len(s.vals) == len(o):
+        return s.evs[i]
+    sync(s, o)
+    return s.evs[i] if 0 <= i < len(s.evs) else None
+
+
+def all_elems(o, ev):
+    """Events for every element of a list or tuple, None where unknown."""
+    if isinstance(o, tuple):
+        es = elems(ev, len(o))
+        return list(es) if es is not None else [None] * len(o)
+    s = SH.get(id(o))
+    if s is None or s.obj is not o or s.vals is None:
+        return [None] * len(o)
+    sync(s, o)
+    return list(s.evs)
+
+
+def new_list(o, evs, cur):
+    SH[id(o)] = Shadow(o, list(o), evs, cur)
+
+
+def new_dict(o, evs, cur):
+    SH[id(o)] = Shadow(o, None, evs, cur)
+
+
+def shadow_list(o):
+    """The shadow of a list, up to date; made if there was none."""
+    s = SH.get(id(o))
+    if s is None or s.obj is not o:
+        s = SH[id(o)] = Shadow(o, list(o), [None] * len(o), None)
+    else:
+        sync(s, o)
+    return s
+
+
+def shadow_dict(o):
+    s = SH.get(id(o))
+    if s is None or s.obj is not o:
+        s = SH[id(o)] = Shadow(o, None, {}, None)
+    return s
+
+
+def dict_get(o, k, v):
+    """The event of the value under key k, which is v."""
+    s = SH.get(id(o))
+    if s is None or s.obj is not o:
+        return None
+    r = s.evs.get(hk(k))
+    if r is not None and r[0] is v:
+        return r[1]
+    if s.hint:
+        h = s.hint.get(id(v))
+        if h is not None and h[0] is v:
+            return h[1]
+    return None
+
+
+def key_event(o, k):
+    s = SH.get(id(o))
+    if s is None or s.obj is not o:
+        return None
+    if s.evs is None:
+        return None
+    r = s.evs.get(hk(k))
+    if type(r) is tuple:
+        return r[2]
+    return r
+
+
+def current(o):
+    s = SH.get(id(o))
+    return s.cur if s is not None and s.obj is o else None
+
+
+def attrs_of(obj, make=False):
+    a = ATTR.get(id(obj))
+    if a is not None:
+        r = a[0]
+        if (r() if type(r) is weakref.ref else r) is obj:
+            return a[1]
+    if not make:
+        return None
+    i = id(obj)
+    try:
+        r = weakref.ref(obj, lambda _, i=i: ATTR.pop(i, None))
+    except TypeError:
+        r = obj
+    d = {}
+    ATTR[i] = [r, d]
+    return d
+
+
+def attr_event(obj, name, v):
+    a = ATTR.get(id(obj))
+    if a is not None:
+        r = a[0]
+        if (r() if type(r) is weakref.ref else r) is obj:
+            t = a[1].get(name)
+            if t is not None and t[0] is v:
+                return t[1]
+    t = obj if isinstance(obj, type) else type(obj)
+    if t.__module__ != "builtins":
+        for c in t.__mro__:
+            a = ATTR.get(id(c))
+            if a is not None:
+                t = a[1].get(name)
+                if t is not None and t[0] is v:
+                    return t[1]
+    return None
+
+
+def whole(o, ev, nid, ctl, depth=3):
+    """An event for a container as it is now: it depends on every element."""
+    t = o.__class__
+    if t in ATOM or depth == 0:
+        return ev
+    if t in (list, tuple, deque):
+        if t is tuple:
+            es = all_elems(o, ev)
+        else:
+            s = SH.get(id(o))
+            if s is None or s.obj is not o:
+                return ev
+            sync(s, o)
+            es = s.evs
+        if len(o) <= 5000:
+            es = [whole(x, e, nid, ctl, depth - 1) for x, e in zip(o, es)]
+    elif t in DICTS:
+        s = SH.get(id(o))
+        if s is None or s.obj is not o:
+            return ev
+        es = []
+        for k, v in o.items():
+            r = s.evs.get(hk(k))
+            if r is not None:
+                es.append(r[2])
+                es.append(whole(v, r[1] if r[0] is v else None, nid, ctl, depth - 1))
+    elif t in (set, frozenset):
+        s = SH.get(id(o))
+        if s is None or s.obj is not o:
+            return ev
+        es = list(s.evs.values())
+    else:
+        a = attrs_of(o)
+        if not a:
+            return ev
+        es = [e for _, e in a.values()]
+    es = [e for e in es if e is not None]
+    if not es:
+        return ev
+    cur = current(o)
+    return [nid, "whole", tuple(es), None, snap(o), ctl, None, tick(), None, (ev, cur) if cur is not None else (ev,)]
+
+
+class Star:
+    """The events that *xs or **d put into a call or a display."""
+
+    __slots__ = ("ev", "evs")
+
+    def __init__(self, ev, evs):
+        self.ev = ev
+        self.evs = evs
+
+
+# -- calls -------------------------------------------------------------------
+
+
+class Call:
+    """A call in progress, for the function that is entered or called back from it."""
+
+    __slots__ = ("ev", "args", "kw", "aevs", "kevs", "self", "sev", "ctor", "index")
+
+    def __init__(self, ev, args, kw, aevs, kevs, self_=None, sev=None, ctor=False):
+        self.ev = ev
+        self.args = args
+        self.kw = kw
+        self.aevs = aevs
+        self.kevs = kevs
+        self.self = self_
+        self.sev = sev
+        self.ctor = ctor
+        self.index = None
+
+    def find(self, v):
+        """The event of a value that is one of the arguments, or inside one."""
+        for x, e in zip(self.args, self.aevs):
+            if x is v:
+                return e
+        for k, x in self.kw.items():
+            if x is v:
+                return self.kevs.get(k)
+        if v is self.self:
+            return self.sev
+        if self.index is None:
+            self.index = {}
+            for o, oe in list(zip(self.args, self.aevs)) + [(self.self, self.sev)]:
+                if type(o) in (list, dict, set, deque, defaultdict, OrderedDict, Counter, frozenset) and len(o) < 100_000:
+                    for i, e in index_of(o).items():
+                        self.index[i] = None if i in self.index else e
+                elif type(o) is tuple:
+                    for x, e in zip(o, all_elems(o, oe)):
+                        self.index[id(x)] = None if id(x) in self.index and type(x) in ATOM else e
+        return self.index.get(id(v))
+
+
+def invoke(ev, fn, args, kw, aevs, kevs=NOKW, self_=None, sev=None, ctor=False):
+    """Calls code that may or may not be ours, and links the result to its return statement if it is."""
+    outer = ST.opq
+    ST.opq = ST.pend = c = Call(ev, args, kw, aevs, kevs, self_, sev, ctor)
+    ST.lr = None
+    try:
+        r = fn(*args, **kw)
+    finally:
+        ST.opq = outer
+        ST.pend = None
+    lr = ST.lr
+    if lr is not None:
+        ST.lr = None
+        if lr[0] is r and not ctor:
+            ev[S] = lr[1]
+            return r
+    if ev[S] is None and not ctor:
+        enrich(ev, r, c)
+    return r
+
+
+def text_parts(r, args, aevs):
+    """Finds a result's text inside a text argument. Used for functions we have no model of."""
+    for a, e in zip(args, aevs):
+        if type(a) is str and e is not None and r and len(a) >= len(r):
+            i = a.find(r)
+            if i >= 0 and (len(r) > 1 or a.count(r) == 1):
+                return [(0, len(r), e, i)]
+    return None
+
+
+def enrich(ev, r, c):
+    """What can still be said about the result of a function we cannot see into."""
+    t = r.__class__
+    if t in NUM or r is None:
+        return
+    args, aevs = c.args, c.aevs
+    if t is str:
+        for a, e in zip(args, aevs):
+            if a is r and e is not None:
+                ev[X] = [(0, len(r), e, 0)]
+                return
+        ev[X] = text_parts(r, args, aevs)
+        if ev[X] is None:
+            e = c.find(r)
+            if e is not None:
+                ev[S] = e
+        return
+    e = c.find(r)
+    if e is not None:
+        ev[S] = e
+        return
+    if t is list or t is tuple:
+        if 0 < len(r) < 100_000:
+            evs = []
+            text = next(((a, e) for a, e in zip(args, aevs) if type(a) is str and e is not None), None)
+            at = 0
+            for i, x in enumerate(r):
+                e = None
+                if type(x) is str:
+                    if text is not None and x:
+                        j = text[0].find(x, at)
+                        if j >= 0:
+                            e = [ev[N], "str", (ev,), None, x, ev[C], [(0, len(x), text[1], j)], tick(), None, None]
+                            at = j + len(x)
+                elif x.__class__ not in NUM and x is not None:
+                    e = c.find(x)
+                if e is None and x.__class__ is not list:
+                    e = c.find(x)
+                evs.append(e if e is not None else [ev[N], "item", (ev,), None, snap(x), ev[C], i, tick(), None, None])
+            if t is list:
+                new_list(r, evs, ev)
+            else:
+                ev[E] = tuple(evs)
+        return
+    f = getattr(t, "__dataclass_fields__", None)
+    if f is None:
+        f = getattr(t, "_fields", None)
+    if f is not None and t.__module__ != "ast":
+        fields_from_args(ev, r, t, tuple(f), c)
+
+
+def fields_from_args(ev, r, t, names, c):
+    """Dataclasses and named tuples: generated constructors that store their arguments."""
+    evs = {}
+    if hasattr(t, "__dataclass_fields__"):
+        names = tuple(n for n, f in t.__dataclass_fields__.items() if f.init and f._field_type.name != "_FIELD_CLASSVAR")
+    for n, e in zip(names, c.aevs):
+        evs[n] = e
+    evs.update(c.kevs)
+    if isinstance(r, tuple):
+        ev[E] = tuple(evs.get(n) for n in names)
+        return
+    d = attrs_of(r, True)
+    for n, e in evs.items():
+        if n not in d and e is not None:
+            v = getattr(r, n, None)
+            d[n] = (v, [ev[N], "field", (e,), e, snap(v), ev[C], None, tick(), None, None])
+
+
+# -- iteration ---------------------------------------------------------------
+
+
+class It:
+    """An iterator that also says where each value came from.
+
+    enumerate(), zip(), map(), filter() and friends return one of these in
+    recorded code. It passes for the type it stands in for.
+    """
+
+    _native = None
+    _size = None
+
+    def __init__(self, pairs, cls):
+        self._pairs = pairs
+        self._cls = cls
+
+    def __getattr__(self, name):
+        if self._native is None or name[:2] == "__":
+            raise AttributeError(f"'{self._cls.__name__}' object has no attribute '{name}'")
+        return getattr(self._native, name)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        v, e = next(self._pairs)
+        ST.ly = (v, e)
+        if self._size:
+            self._size -= 1
+        return v
+
+    def __length_hint__(self):
+        return self._size or 0
+
+    @property
+    def __class__(self):
+        return self._cls
+
+    def __reduce__(self):
+        rest = list(self._pairs)
+        self._pairs = iter(rest)
+        return iter, ([v for v, _ in rest],)
+
+    def __repr__(self):
+        return f"<{self._cls.__name__} object at {id(self):#x}>"
+
+
+FILES_IN = {}  # id of an open file -> FileIn
+
+
+class FileIn:
+    __slots__ = ("ref", "src", "pos")
+
+    def __init__(self, f, src):
+        self.ref = weakref.ref(f, lambda _, i=id(f): FILES_IN.pop(i, None))
+        self.src = src
+        self.pos = 0
+
+    def take(self, text, nid, ev, ctl):
+        """The event for text that was just read from this file."""
+        n = len(text)
+        a = self.pos
+        t = self.src.text
+        if a >= 0 and t[a : a + n] != text:
+            a = t.find(text, a) if n > 1 else -1
+        if a >= 0:
+            self.pos = a + n
+        return [nid, "input", (ev,), None, text, ctl, ("in", self.src.id, a, a + n), tick(), None, None]
+
+
+def file_in(f):
+    r = FILES_IN.get(id(f))
+    return r if r is not None and r.ref() is f else None
+
+
+def pairs(o, ev, F, nid):
+    """Iterates over o, giving each value together with its event.
+
+    Python's own iterator is made right away, as a for loop would, and the generators below only run it.
+    """
+    f = PAIRS.get(o.__class__)
+    if f is not None:
+        return f(o, ev, F, nid, iter(o))
+    if type(o) is It:
+        return it_ours(o, ev, F, nid)
+    t = o.__class__
+    if isinstance(o, (list, tuple)) and t.__iter__ in (list.__iter__, tuple.__iter__):
+        return it_list(o, ev, F, nid, iter(o))
+    if isinstance(o, dict) and t.__iter__ is dict.__iter__:
+        return it_dict(o, ev, F, nid, iter(o))
+    if file_in(o) is not None:
+        return it_file(o, ev, F, nid)
+    return it_other(iter(o), ev, F, nid)
+
+
+def it_ours(o, ev, F, nid):
+    for v in o:
+        ly = ST.ly
+        yield v, ly[1] if ly is not None and ly[0] is v else None
+
+
+def item(nid, ev, v, F, i):
+    """An element whose own origin is not known: it came out of ev."""
+    return [nid, "item", (ev,), None, snap(v), F.ctl, i, tick(), None, None]
+
+
+def it_list(o, ev, F, nid, it):
+    i = 0
+    for v in it:
+        e = elem(o, i, v, ev)
+        yield v, e if e is not None else item(nid, ev, v, F, i)
+        i += 1
+
+
+def it_range(o, ev, F, nid, it):
+    i = 0
+    c = F.ctl
+    for v in it:
+        yield v, [nid, "count", (ev,), None, v, c, i, tick(), None, None]
+        i += 1
+
+
+def it_str(o, ev, F, nid, it):
+    c = F.ctl
+    i = 0
+    for v in it:
+        yield v, [nid, "str", (ev,), None, v, c, [(0, 1, ev, i)], tick(), None, None]
+        i += 1
+
+
+def it_dict(o, ev, F, nid, it):
+    i = 0
+    for k in it:
+        e = key_event(o, k)
+        yield k, e if e is not None else item(nid, ev, k, F, i)
+        i += 1
+
+
+def it_set(o, ev, F, nid, it):
+    s = SH.get(id(o))
+    known = s.evs if s is not None and s.obj is o else {}
+    i = 0
+    for k in it:
+        e = known.get(hk(k))
+        yield k, e if e is not None else item(nid, ev, k, F, i)
+        i += 1
+
+
+def it_view(o, ev, F, nid, it):
+    s = SH.get(id(o))
+    d = s.vals if s is not None and s.obj is o else None
+    kind = type(o).__name__
+    i = 0
+    for x in it:
+        e = None
+        if d is not None:
+            if kind == "dict_items":
+                k, v = x
+                e = [nid, "tuple", (), None, snap(x), F.ctl, None, tick(), (key_event(d, k), dict_get(d, k, v)), (ev,)]
+            elif kind == "dict_keys":
+                e = key_event(d, x)
+            else:
+                e = dict_value_event(s, d, i, x)
+        yield x, e if e is not None else item(nid, ev, x, F, i)
+        i += 1
+
+
+def dict_value_event(s, d, i, x):
+    if s.hint is None:
+        s.hint = list(d)
+    if i < len(s.hint):
+        return dict_get(d, s.hint[i], x)
+    return None
+
+
+def it_file(o, ev, F, nid):
+    f = file_in(o)
+    for line in o:
+        yield line, f.take(line, nid, ev, F.ctl)
+
+
+def it_other(it, ev, F, nid):
+    """Generators and iterators of any other kind."""
+    i = 0
+    step = it.__next__
+    while True:
+        ST.ly = ST.lr = None
+        try:
+            v = step()
+        except StopIteration:
+            return
+        ly, lr = ST.ly, ST.lr
+        ST.lr = None
+        if ly is not None and ly[0] is v:
+            e = ly[1]
+        elif lr is not None and lr[0] is v:
+            e = lr[1]
+        else:
+            e = None
+        yield v, e if e is not None else item(nid, ev, v, F, i)
+        i += 1
+
+
+PAIRS = {
+    list: it_list,
+    tuple: it_list,
+    deque: it_list,
+    range: it_range,
+    str: it_str,
+    dict: it_dict,
+    defaultdict: it_dict,
+    OrderedDict: it_dict,
+    Counter: it_dict,
+    set: it_set,
+    frozenset: it_set,
+    type({}.keys()): it_view,
+    type({}.values()): it_view,
+    type({}.items()): it_view,
+}
+
+
+# -- exceptions --------------------------------------------------------------
+
+
+def exception_event(e):
+    """The event of an exception: which operation raised it, and with which operands."""
+    old = getattr(e, "__hc__", None)
+    if old is not None:
+        return old
+    user = None
+    rec = None
+    tb = e.__traceback__
+    while tb is not None:
+        f = tb.tb_frame
+        if f.f_code.co_filename.startswith(HERE):
+            if rec is None and "nid" in f.f_locals:
+                rec = f.f_locals
+        elif frame_of(f) is not None:
+            user, rec = tb, None
+        tb = tb.tb_next
+    F = frame_of(user.tb_frame) if user is not None else None
+    evs, nid, ctl = (), 0, None
+    if F is not None:
+        ctl = F.ctl
+        if rec is not None:
+            nid = rec["nid"]
+            nd = NODES[nid]
+            evs = rec.get("evs")
+            if evs is None:
+                try:
+                    evs = nd.kids(F)
+                except IndexError:
+                    evs = ()
+        elif F.s:
+            evs = tuple(x for x in F.s if type(x) is list)[-1:]
+            nid = evs[0][N] if evs else 0
+        if not nid:
+            nid = node_at(user)
+    evs = tuple(x.ev if type(x) is Star else x for x in evs)
+    ev = [nid, "exc", evs, None, Snap(("=", 0, describe_exception(e))), ctl, None, tick(), None, None]
+    if len(evs) == 1 and evs[0] is not None and evs[0][K] in ("raise", "assert"):
+        ev[S] = evs[0]
+    try:
+        e.__hc__ = ev
+    except AttributeError:
+        pass
+    return ev
+
+
+def frame_of(f):
+    """The recorder's frame for a frame of the program."""
+    code = f.f_code
+    for n in reversed(code.co_varnames):
+        if n[:4] == "__hc" and n in f.f_locals:
+            return f.f_locals[n]
+    if code.co_name == "<module>" or not code.co_flags & 1:
+        r = f.f_globals.get("__hc0__")
+        return r if type(r) is Frame else None
+    return None
+
+
+def node_at(tb):
+    """The statement on the line where the traceback points."""
+    path, line = tb.tb_frame.f_code.co_filename, tb.tb_lineno
+    best = 0
+    from .nodes import FILES
+
+    for n in NODES:
+        if n.stmt == n.id and n.pos[0] <= line <= n.pos[2] and FILES[n.file][0] == path:
+            if not best or n.pos[0] >= NODES[best].pos[0]:
+                best = n.id
+    return best
+
+
+def clean_traceback(e):
+    """Takes the recorder's own frames out of a traceback."""
+    tb = e.__traceback__
+    while tb is not None and tb.tb_frame.f_code.co_filename.startswith(HERE):
+        tb = tb.tb_next
+    e.__traceback__ = tb
+    while tb is not None:
+        n = tb.tb_next
+        while n is not None and n.tb_frame.f_code.co_filename.startswith(HERE):
+            n = n.tb_next
+        if n is not tb.tb_next:
+            tb.tb_next = n
+        tb = n
+
+
+# -- frames ------------------------------------------------------------------
+
+
+def is_function(f):
+    return f.__class__ is FUNCTION or f.__class__ is METHOD
+
+
+class Frame:
+    __slots__ = (
+        "v",  # events of the variables
+        "s",  # events of the operands waiting for their operation
+        "ctl",  # the current control event
+        "cs",  # control events by nesting depth
+        "m",  # the module's frame
+        "q",  # values waiting to be assigned: (value, event)
+        "w",  # events of the context managers just entered
+        "wv",  # and what they gave, if that goes to more than a name
+        "gs",  # frames of comprehensions being evaluated
+        "cvs",  # middle values of chained comparisons
+        "lx",
+        "le",
+        "li",
+        "lq",  # loop: value, its event, round, event of the iterable
+        "acc",
+        "keys",
+        "drop",
+        "it0",  # comprehensions: events of the elements, of the keys, of failed tests, first iterable
+        "__weakref__",
+    )
+
+    def __init__(self, module=None, ctl=None):
+        self.v = {}
+        self.s = []
+        self.ctl = ctl
+        self.cs = {0: ctl}
+        self.m = module or self
+
+    def __getattr__(self, name):
+        """Most frames never need these, so they are made on first use."""
+        if name in ("q", "w", "gs", "cvs"):
+            r = []
+            setattr(self, name, r)
+            return r
+        if name == "wv":
+            self.wv = {}
+            return self.wv
+        raise AttributeError(name)
+
+    # Operands. A node's kids(frame) gives their events; see nodes.fetcher.
+
+    def k(self, nid, v):
+        self.s.append(NODES[nid].info)
+        return v
+
+    def n(self, nid, v):
+        self.s.append(self.v.get(NODES[nid].info))
+        return v
+
+    def nf(self, nid, v, owner):
+        self.s.append(owner.v.get(NODES[nid].info))
+        return v
+
+    def ng(self, nid, v):
+        self.s.append(self.m.v.get(NODES[nid].info))
+        return v
+
+    def nc(self, nid, v):
+        nd = NODES[nid]
+        e = self.v.get(nd.info)
+        self.s.append(e if e is not None else self.m.v.get(nd.label))
+        return v
+
+    def x(self, v):
+        """The end of an expression whose value goes nowhere we follow."""
+        self.s.pop()
+        ST.lr = None
+        return v
+
+    def r(self, nid, v):
+        """An expression that ran natively."""
+        evs = NODES[nid].kids(self)
+        ev = [nid, "call", evs, None, snap(v), self.ctl, None, tick(), None, None]
+        lr = ST.lr
+        if lr is not None:
+            ST.lr = None
+            if lr[0] is v:
+                ev[S] = lr[1]
+        self.s.append(ev)
+        return v
+
+    def lc(self, nid, v):
+        """locals(), vars() and dir(), without the recorder's own variables."""
+        if type(v) is list:
+            v = [k for k in v if k[:4] != "__hc"]
+        elif type(v) is dict and any(type(k) is str and k[:4] == "__hc" and k != "__hc0__" for k in v):
+            v = {k: x for k, x in v.items() if k[:4] != "__hc"}
+        if type(v) is dict:
+            evs = {k: (x, self.v.get(k), None) for k, x in v.items() if self.v.get(k) is not None}
+            if self.m is not self:
+                new_dict(v, evs, None)
+        return self.r(nid, v)
+
+    # -- operators
+
+    def bo(self, nid, a, b):
+        if a.__class__ in NUM and b.__class__ in NUM:
+            nd = NODES[nid]
+            r = nd.fn(a, b)
+            e = nd.kids(self)
+            self.s.append([nid, "op", e, None, r, self.ctl, None, tick(), None, None])
+            return r
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        ev = [nid, "op", evs, None, None, self.ctl, None, tick(), None, None]
+        r = binary(ev, nd.fn, nd.label, a, b, evs, self)
+        ev[V] = snap(r)
+        self.s.append(ev)
+        return r
+
+    def uo(self, nid, a):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        ev = [nid, "op", evs, None, None, self.ctl, None, tick(), None, None]
+        if a.__class__ in PLAIN:
+            r = nd.fn(a)
+            if nd.label == "not ":
+                ev[W] = (current(a),)
+        else:
+            r = invoke(ev, nd.fn, (a,), NOKW, evs, NOKW, a, evs[0])
+            if nd.label == "not ":
+                ev[S] = None
+        ev[V] = snap(r)
+        self.s.append(ev)
+        return r
+
+    def mk(self):
+        self.s.append(None)
+        self.s.append(MARK)
+        return None
+
+    def since_mark(self):
+        s = self.s
+        i = len(s) - 1
+        while s[i] is not MARK:
+            i -= 1
+        r = tuple(s[i + 1 :])
+        del s[i - 1 :]
+        return r
+
+    def link(self, nid, i, a, b):
+        self.cvs.append(b)
+        fn = NODES[nid].info[i]
+        if a.__class__ in PLAIN and b.__class__ in PLAIN:
+            return fn(a, b)
+        ev = [nid, "op", (), None, None, self.ctl, None, tick(), None, None]
+        return invoke(ev, fn, (a, b), NOKW, (self.s[-2], self.s[-1]), NOKW, a, self.s[-2])
+
+    def c1(self, nid, i, a, b):
+        return self.link(nid, i, a, b)
+
+    def c2(self, nid, i, b):
+        return self.link(nid, i, self.cvs.pop(), b)
+
+    def ce(self, nid, r):
+        self.cvs.pop()
+        evs = self.since_mark()
+        ST.lr = None
+        self.s.append([nid, "op", evs, None, snap(r), self.ctl, None, tick(), None, None])
+        return r
+
+    def bl(self, nid, r):
+        evs = self.since_mark()
+        last = evs[-1]
+        ST.lr = None
+        self.s.append([nid, "bool", evs, last, snap(r), self.ctl, None, tick(), None, None])
+        return r
+
+    def tv(self, v):
+        r = True if v else False
+        ST.lr = None
+        self.s.append(r)
+        return r
+
+    def ie(self, nid, r):
+        s = self.s
+        e = s.pop()
+        yes = s.pop()
+        t = s.pop()
+        s.append([nid, "ifexp", (t, e, None) if yes else (t, None, e), e, snap(r), self.ctl, None, tick(), None, None])
+        return r
+
+    # -- attributes and items
+
+    def at(self, nid, o, name):
+        evs = NODES[nid].kids(self)
+        t = o.__class__
+        src = None
+        props = PROPS.get(t)
+        if props is None:
+            props = PROPS[t] = properties(t)
+        if name in props:
+            ev = [nid, "attr", evs, None, None, self.ctl, None, tick(), None, None]
+            r = invoke(ev, getattr, (o, name), NOKW, (), NOKW, o, evs[0])
+            ev[V] = snap(r)
+            self.s.append(ev)
+            return r
+        r = getattr(o, name)
+        if ST.lr is not None:  # a __getattr__ of the program's own
+            if ST.lr[0] is r:
+                src = ST.lr[1]
+            ST.lr = None
+        if src is None:
+            if t is MODULE:
+                f = MODF.get(id(o))
+                if f is not None:
+                    src = f.v.get(name)
+                elif o is sys and name == "argv":
+                    src = ST.argv
+            elif r.__class__ is not METHOD:
+                src = attr_event(o, name, r)
+                if src is None and isinstance(o, tuple) and name in getattr(t, "_fields", ()):
+                    es = elems(evs[0], len(o))
+                    if es is not None:
+                        src = es[t._fields.index(name)]
+        rt = r.__class__
+        v = r if rt in ATOM else snap(r) if rt in PLAIN else glance(r)
+        self.s.append([nid, "attr", evs, src, v, self.ctl, None, tick(), None, None])
+        return r
+
+    def su(self, nid, o, k):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        ev = [nid, "sub", evs, None, None, self.ctl, None, tick(), None, None]
+        r = getitem(ev, o, k, evs)
+        ev[V] = snap(r)
+        self.s.append(ev)
+        return r
+
+    def sl(self, nid, o, lo, hi, st):
+        evs = NODES[nid].kids(self)
+        ev = [nid, "slice", evs, None, None, self.ctl, None, tick(), None, None]
+        r = getslice(ev, o, slice(lo, hi, st), evs)
+        ev[V] = snap(r)
+        self.s.append(ev)
+        return r
+
+    def sc(self, nid, lo, hi, st):
+        evs = NODES[nid].kids(self)
+        self.s.append([nid, "call", evs, None, None, self.ctl, None, tick(), None, None])
+        return slice(lo, hi, st)
+
+    # -- displays
+
+    def ds(self, nid, r):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        ev = [nid, nd.kind, evs, None, None, self.ctl, None, tick(), None, None]
+        for e in evs:
+            if e.__class__ is Star:
+                ev[P] = tuple([e.ev if e.__class__ is Star else e for e in evs])
+                flat = []
+                for e in evs:
+                    if e.__class__ is Star:
+                        flat += e.evs
+                    else:
+                        flat.append(e)
+                evs = flat
+                break
+        t = r.__class__
+        if t is tuple:
+            ev[E] = tuple(evs)
+        elif t is list:
+            SH[id(r)] = Shadow(r, r[:], list(evs), ev)
+        else:
+            d = {}
+            if len(evs) == len(r):
+                # Same length: no duplicates, so the elements are the operands (in some order).
+                pass
+            for e in evs:
+                if e is not None and e[V].__class__ in ATOM:
+                    d.setdefault(e[V], e)
+            SH[id(r)] = Shadow(r, None, d, ev)
+        ev[V] = snap(r)
+        self.s.append(ev)
+        return r
+
+    def st(self, nid, v):
+        e = NODES[nid].kids(self)[0]
+        if type(v) in (list, tuple):
+            self.s.append(Star(e, [x if x is not None else e for x in all_elems(v, e)]))
+            return v
+        got = list(pairs(v, e, self, nid))
+        self.s.append(Star(e, [x[1] for x in got]))
+        return [x[0] for x in got]
+
+    def sd(self, nid, v):
+        return self.sd1(nid, v)
+
+    def sd1(self, nid, v):
+        e = NODES[nid].kids(self)[0] if NODES[nid].plan else self.s.pop()
+        if isinstance(v, dict):
+            self.s.append(Star(e, {k: dict_get(v, k, v[k]) or e for k in list(v)}))
+        else:
+            self.s.append(Star(e, {}))
+        return v
+
+    def dd(self, nid, r):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        ev = [nid, "dict", evs, None, None, self.ctl, None, tick(), None, None]
+        d = {}
+        i = 0
+        flat = []
+        for pair in nd.info:
+            if pair:
+                flat.append((evs[i], evs[i + 1]))
+                i += 2
+            else:
+                flat.append(evs[i])
+                i += 1
+        if None not in nd.info and False not in nd.info and len(flat) == len(r):
+            for (k, v), (ke, ve) in zip(r.items(), flat):
+                d[hk(k)] = (v, ve, ke)
+        else:
+            byid = {}
+            for f in flat:
+                if f.__class__ is Star:
+                    byid.update(f.evs)
+                elif f[0] is not None and f[0][V].__class__ in ATOM:
+                    byid[f[0][V]] = f
+            for k, v in r.items():
+                f = byid.get(k) if k.__class__ in ATOM else None
+                if f.__class__ is tuple:
+                    d[hk(k)] = (v, f[1], f[0])
+                elif f is not None:
+                    d[hk(k)] = (v, f, None)
+            ev[P] = tuple([e.ev if e.__class__ is Star else e for e in evs])
+        SH[id(r)] = Shadow(r, None, d, ev)
+        ev[V] = snap(r)
+        self.s.append(ev)
+        return r
+
+    # -- text
+
+    def fv(self, nid, v, spec=None):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        conv, fixed = nd.info
+        ev = [nid, "format", evs, None, None, self.ctl, None, tick(), None, None]
+        r = formatted(ev, v, conv, fixed if fixed is not None else (spec if spec is not None else ""), evs[0], self)
+        ev[V] = r
+        self.s.append(ev)
+        return r
+
+    def fs(self, nid, texts):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        parts = []
+        a = 0
+        i = 0
+        ps = []
+        for t, c in zip(texts, nd.info):
+            if c is None:
+                c = evs[i]
+                i += 1
+            ps.append(c)
+            b = a + len(t)
+            if b > a:
+                parts.append((a, b, c, 0))
+            a = b
+        r = "".join(texts)
+        self.s.append([nid, "fstring", tuple(ps), None, r, self.ctl, parts, tick(), None, None])
+        return r
+
+    # -- assignment
+
+    def we(self, nid, v, owner):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        ev = [nid, "set", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
+        owner.v[nd.info] = ev
+        self.s.append(ev)
+        return v
+
+    def a(self, nid, v):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        self.v[nd.info] = [nid, "set", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
+        return v
+
+    def ao(self, nid, v, owner):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        owner.v[nd.info] = [nid, "set", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
+        return v
+
+    def un(self, nid, v):
+        nd = NODES[nid]
+        e = nd.kids(self)[0]
+        ev = [nid, "set", (e,), e, snap(v), self.ctl, None, tick(), None, None]
+        shape = nd.info
+        star = any(type(x) is tuple and x[0] == "*" for x in shape)
+        if v.__class__ is not tuple and v.__class__ is not list:
+            it = pairs(v, e, self, nid)
+            if not star:
+                it = itertools.islice(it, len(shape) + 1)
+            got = list(it)
+            v = tuple([x[0] for x in got])
+            e = ev[S] = [nid, "tuple", (e,), None, ev[V], self.ctl, None, tick(), tuple([x[1] for x in got]), None]
+        if len(v) == len(shape) or (star and len(v) >= len(shape) - 1):
+            self.bind(shape, v, e, ev, self.ctl)
+        return v
+
+    def bind(self, shape, v, e, whole_ev, ctl):
+        """Gives each name of a tuple target the event of its part."""
+        if v.__class__ is not tuple and v.__class__ is not list:
+            if isinstance(v, (tuple, list)):
+                pass
+            elif v.__class__ is str:
+                e = [e[N] if e else 0, "tuple", (e,), None, v, ctl, None, tick(), tuple([x[1] for x in it_str(v, e, self, e[N] if e else 0, iter(v))]), None]
+                v = tuple(v)
+            else:
+                for x in flat_names(shape):
+                    self.v[x[-2]] = [x[-1], "set", (whole_ev,), None, None, ctl, None, tick(), None, None]
+                return
+        evs = all_elems(v, e)
+        n = len(shape)
+        extra = len(v) - n
+        i = 0
+        for x in shape:
+            if type(x) is tuple and x[0] == "*":
+                vals = list(v[i : i + extra + 1])
+                part = [x[2], "set", (whole_ev,), None, snap(vals), ctl, None, tick(), tuple(evs[i : i + extra + 1]), None]
+                self.v[x[1]] = part
+                i += extra + 1
+                continue
+            if i >= len(v):
+                return
+            y, ye = v[i], evs[i]
+            if type(x) is tuple:
+                if ye is None:
+                    self.v[x[0]] = [x[1], "set", (whole_ev,), None, snap(y), ctl, None, tick(), None, None]
+                else:
+                    self.v[x[0]] = [x[1], "set", (ye,), ye, snap(y), ctl, None, tick(), None, (whole_ev,)]
+            else:
+                self.bind(x, y, ye, whole_ev, ctl)
+            i += 1
+
+    # The assignment stack, for targets that are not just names.
+
+    def tp(self, nid, v):
+        e = NODES[nid].kids(self)[0]
+        self.q.append((v, e))
+
+    def du(self):
+        self.q.append(self.q[-1])
+
+    def tg(self, nid, owner):
+        nd = NODES[nid]
+        v, e = self.q.pop()
+        owner.v[nd.info] = [nid, "set", (e,), e, snap(v), self.ctl, None, tick(), None, None]
+        return v
+
+    def sp(self, nid, n, star):
+        v, e = self.q.pop()
+        if v.__class__ in (list, tuple):
+            vals, evs = list(v), all_elems(v, e)
+        else:
+            it = pairs(v, e, self, nid)
+            got = list(it if star >= 0 else itertools.islice(it, n + 1))
+            vals, evs = [x[0] for x in got], [x[1] for x in got]
+        if star < 0:
+            if len(vals) < n:
+                raise ValueError(f"not enough values to unpack (expected {n}, got {len(vals)})")
+            if len(vals) > n:
+                raise ValueError(f"too many values to unpack (expected {n})")
+        else:
+            if len(vals) < n - 1:
+                raise ValueError(f"not enough values to unpack (expected at least {n - 1}, got {len(vals)})")
+            k = len(vals) - n + 1
+            part = vals[star : star + k]
+            new_list(part, evs[star : star + k], e)
+            vals[star : star + k] = [part]
+            evs[star : star + k] = [[nid, "list", (e,), None, snap(part), self.ctl, None, tick(), None, None]]
+        for x, xe in zip(reversed(vals), reversed(evs)):
+            if xe is None:
+                xe = [nid, "item", (e,), None, snap(x), self.ctl, None, tick(), None, None]
+            self.q.append((x, xe))
+
+    def ta(self, nid, o):
+        v, e = self.q.pop()
+        nd = NODES[nid]
+        oe = nd.kids(self)[0]
+        self.set_attr(nid, v, o, nd.label, (e, oe))
+
+    def ts(self, nid, o, k):
+        v, e = self.q.pop()
+        oe, ke = NODES[nid].kids(self)
+        self.set_item(nid, v, o, k, (e, oe, ke))
+
+    def tl(self, nid, o, lo, hi, st):
+        v, e = self.q.pop()
+        evs = NODES[nid].kids(self)
+        self.set_slice(nid, v, o, slice(lo, hi, st), (e,) + evs)
+
+    def sa(self, nid, v, o):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        self.set_attr(nid, v, o, nd.label, evs)
+
+    def set_attr(self, nid, v, o, name, evs):
+        ev = [nid, "set", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
+        if o.__class__ is MODULE:
+            setattr(o, name, v)
+            f = MODF.get(id(o))
+            if f is not None:
+                f.v[name] = ev
+            return
+        outer = ST.opq
+        ST.opq = ST.pend = Call(ev, (v,), NOKW, evs[:1], NOKW, o, evs[1])
+        try:
+            setattr(o, name, v)
+        finally:
+            ST.opq = outer
+            ST.pend = None
+        ST.lr = None
+        attrs_of(o, True)[name] = (v, ev)
+
+    def ss(self, nid, v, o, k):
+        self.set_item(nid, v, o, k, NODES[nid].kids(self))
+
+    def set_item(self, nid, v, o, k, evs):
+        ev = [nid, "set", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
+        t = o.__class__
+        if t is list or t is deque:
+            i = k if k.__class__ is int else operator.index(k) if hasattr(k, "__index__") else None
+            if i is None:
+                o[k] = v
+                return
+            s = SH.get(id(o))
+            if s is None or s.obj is not o or len(s.vals) != len(o):
+                s = shadow_list(o)
+            o[k] = v
+            if i < 0:
+                i += len(o)
+            s.vals[i] = v
+            s.evs[i] = ev
+        elif t in DICTS:
+            n = len(o)
+            o[k] = v
+            put_dict(o, k, v, ev, evs[2], len(o) != n, nid, self.ctl)
+        else:
+            invoke(ev, operator.setitem, (o, k, v), NOKW, (evs[1], evs[2], evs[0]), NOKW, o, evs[1])
+            ev[S] = evs[0]
+            if isinstance(o, dict):
+                put_dict(o, k, v, ev, evs[2], False, nid, self.ctl)
+            elif isinstance(o, list) and type(k) is int:
+                s = shadow_list(o)
+                s.evs[k] = ev
+
+    def ss3(self, nid, v, o, lo, hi, st):
+        self.set_slice(nid, v, o, slice(lo, hi, st), NODES[nid].kids(self))
+
+    def set_slice(self, nid, v, o, k, evs):
+        ev = [nid, "mut", evs, None, None, self.ctl, None, tick(), None, (current(o),)]
+        if o.__class__ is list:
+            s = shadow_list(o)
+            if v.__class__ in (list, tuple):
+                new = all_elems(v, evs[0])
+            else:
+                got = list(pairs(v, evs[0], self, nid))
+                v = [x[0] for x in got]
+                new = [x[1] for x in got]
+            new = [[nid, "set", (e,), e, snap(x), self.ctl, None, tick(), None, None] for x, e in zip(v, new)]
+            n = len(o)
+            o[k] = v
+            s.evs[k] = new
+            s.vals = list(o)
+            if len(o) != n:
+                s.cur = ev
+        else:
+            o[k] = v
+            s = SH.get(id(o))
+            if s is not None:
+                s.cur = ev
+
+    def ax(self, nid, old, v, owner):
+        nd = NODES[nid]
+        if old.__class__ in NUM and v.__class__ in NUM:
+            r = nd.fn(old, v)
+            owner.v[nd.info[1]] = [nid, "aug", nd.kids(self), None, r, self.ctl, None, tick(), None, None]
+            return r
+        evs = nd.kids(self)
+        ev = [nid, "aug", evs, None, None, self.ctl, None, tick(), None, None]
+        r = binary(ev, nd.fn, nd.info[0], old, v, evs, self, True)
+        ev[V] = snap(r)
+        owner.v[nd.info[1]] = ev
+        return r
+
+    def a1(self, nid, o):
+        """The first half of o.name += v: reads the old value."""
+        name = NODES[nid].label
+        e = self.s[-1] if NODES[nid].plan.__class__ is int else NODES[nid].kids(self)[0]
+        if NODES[nid].plan.__class__ is not int:
+            self.s.append(e)
+        s = self.s
+        r = self.at(nid, o, name)
+        return (r, s.pop(), o, name, None, (e,))
+
+    def a2(self, nid, o, k):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        ev = [nid, "sub", evs, None, None, self.ctl, None, tick(), None, None]
+        r = getitem(ev, o, k, evs)
+        ev[V] = snap(r)
+        return (r, ev, o, k, 1, evs)
+
+    def a3(self, nid, o, lo, hi, st):
+        evs = NODES[nid].kids(self)
+        ev = [nid, "slice", evs, None, None, self.ctl, None, tick(), None, None]
+        k = slice(lo, hi, st)
+        r = getslice(ev, o, k, evs)
+        ev[V] = snap(r)
+        return (r, ev, o, k, 2, evs)
+
+    def az(self, nid, first, v):
+        """The second half: does the operation and stores the result."""
+        nd = NODES[nid]
+        old, olde, o, k, how, evs = first
+        ve = self.s.pop()
+        ev = [nid, "aug", (olde, ve), None, None, self.ctl, None, tick(), None, None]
+        r = binary(ev, nd.fn, nd.info[0], old, v, (olde, ve), self, True)
+        ev[V] = snap(r)
+        if how is None:
+            self.set_attr(nid, r, o, k, (ev, evs[0]))
+            a = ATTR.get(id(o))
+            if a is not None and k in a[1]:
+                a[1][k] = (r, ev)
+        elif how == 1:
+            ev[W] = (evs[1],) + (ev[W] or ())
+            self.set_item(nid, r, o, k, (ev, evs[0], evs[1]))
+            s = SH.get(id(o))
+            if s is not None:
+                if s.vals is not None and type(k) is int:
+                    s.evs[k] = ev
+                elif s.vals is None and o.__class__ in DICTS:
+                    h = hk(k)
+                    if h in s.evs:
+                        s.evs[h] = (r, ev, s.evs[h][2])
+        else:
+            self.set_slice(nid, r, o, k, (ev,) + evs)
+
+    def dk(self, nid, o, k):
+        evs = NODES[nid].kids(self)
+        ev = [nid, "mut", evs, None, None, self.ctl, None, tick(), None, (current(o),)]
+        delete(o, k, ev, evs)
+
+    def dl(self, nid, o, lo, hi, st):
+        evs = NODES[nid].kids(self)
+        ev = [nid, "mut", evs, None, None, self.ctl, None, tick(), None, (current(o),)]
+        delete(o, slice(lo, hi, st), ev, evs)
+
+    def da(self, nid, o):
+        nd = NODES[nid]
+        nd.kids(self)
+        delattr(o, nd.label)
+        a = ATTR.get(id(o))
+        if a is not None:
+            a[1].pop(nd.label, None)
+
+    def sk(self, nid, *objs):
+        """These could have changed here and did not."""
+        if ST.full:
+            return
+        names, attrs = NODES[nid].info
+        g = self.ctl
+        v = self.v
+        for k, kn in names:
+            old = v.get(k)
+            if old is not None:
+                v[k] = [kn, "kept", (), old, old[V], g, None, tick(), old[E], None]
+        for o, (name, kn) in zip(objs, attrs):
+            a = attrs_of(o)
+            if a is not None:
+                t = a.get(name)
+                if t is not None:
+                    old = t[1]
+                    if old is not None:
+                        a[name] = (t[0], [kn, "kept", (), old, old[V], g, None, tick(), old[E], None])
+
+    def im(self, nid, module, *vals):
+        for (key, name, member), v in zip(NODES[nid].info, vals):
+            src = None
+            if member is not None and module:
+                m = sys.modules.get(module)
+                f = MODF.get(id(m))
+                if f is not None:
+                    src = f.v.get(member)
+                elif module == "sys" and member == "argv":
+                    src = ST.argv
+            self.v[key] = src or [nid, "import", (), None, snap(v), self.ctl, None, tick(), None, None]
+
+    # -- control
+
+    def t(self, nid, d, v):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        if v.__class__ is not bool:
+            o = v
+            v = True if v else False
+            ST.lr = None
+            w = (current(o),) if o.__class__ in PLAIN and o.__class__ not in ATOM else None
+        else:
+            w = None
+        n = tick()
+        c = self.ctl if nd.info else self.cs[d - 1]
+        if n > ST.check:
+            housekeep(n)
+        if ST.full:
+            c = None
+        self.cs[d] = self.ctl = [nid, "test", evs, None, v, c, None, n, None, w]
+        return v
+
+    def it(self, nid, o):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        e = evs[0]
+        i = 0
+        c = self.ctl
+        for self.lx, self.le in pairs(o, e, self, nid):
+            self.li = i
+            self.lq = e
+            yield self.lx
+            i += 1
+        if nd.info[1]:
+            c = self.ctl
+        self.ctl = [nid, "end", (e,), None, i, c, None, tick(), None, (current(o),)]
+
+    def ia(self, nid, o):
+        self.lq = NODES[nid].kids(self)[0]
+        self.li = 0
+        self.le = None
+        self.lx = None
+        return o
+
+    def lb(self, nid, d):
+        nd = NODES[nid]
+        shape, brk = nd.info
+        x, e = self.lx, self.le
+        n = tick()
+        c = self.ctl if brk else self.cs[d - 1]
+        if n > ST.check:
+            housekeep(n)
+        if ST.full:
+            c = e = None
+        ev = [nid, "iter", (self.lq,), e, snap(x), c, self.li, n, None, None]
+        if shape.__class__ is tuple:
+            self.v[shape[0]] = ev
+        elif shape.__class__ is list:
+            self.bind(shape, x, e, ev, ev)
+        self.cs[d] = self.ctl = ev
+        return True
+
+    def lp(self, nid):
+        self.q.append((self.lx, self.ctl))
+
+    def wi(self, nid, v):
+        evs = NODES[nid].kids(self)
+        self.w.append((v, evs[0]))
+        return v
+
+    def wr(self, n):
+        self.w[-n:] = self.w[-n:][::-1]
+
+    def wp(self):
+        self.w.pop()
+        ST.lr = None
+
+    def wb(self, nid, v, owner):
+        o, e = self.w.pop()
+        lr = ST.lr or ST.ly
+        ST.lr = ST.ly = None
+        src = e if o is v else lr[1] if lr is not None and lr[0] is v else None
+        owner.v[NODES[nid].info] = [nid, "set", (e,), src, snap(v), self.ctl, None, tick(), None, None]
+
+    def wt(self, i):
+        o, e = self.w.pop()
+        self.q.append((self.wv.pop(i), e))
+
+    def ex(self, nid, d):
+        e = sys.exc_info()[1]
+        ev = exception_event(e)
+        clean_traceback(e)
+        self.s.clear()
+        self.q.clear()
+        self.gs.clear()
+        self.cvs.clear()
+        ST.lr = ST.pend = None
+        nd = NODES[nid]
+        h = [nid, "caught", (ev,), ev, ev[V], self.cs[d - 1], None, tick(), None, None]
+        if nd.info is not None:
+            self.v[nd.info] = h
+        self.cs[d] = self.ctl = h
+
+    def ms(self, nid, v):
+        evs = NODES[nid].kids(self)
+        self.lx, self.lq = v, evs[0]
+        return v
+
+    def mc(self, nid, d, vals):
+        nd = NODES[nid]
+        e = self.lq
+        ev = [nid, "test", (e,), None, True, self.cs[d - 1], None, tick(), None, None]
+        self.cs[d] = self.ctl = ev
+        if vals:
+            c = Call(ev, (self.lx,), NOKW, (e,), NOKW)
+            for k, v in zip(nd.info, vals):
+                src = c.find(v)
+                if src is None and attrs_of(self.lx):
+                    src = next((r[1] for r in attrs_of(self.lx).values() if r[0] is v), None)
+                self.v[k] = [nid, "set", (src or e,), src, snap(v), ev, None, tick(), None, None]
+        return True
+
+    def tg_(self, nid, d, v):
+        return self.t(nid, d + 1, v)
+
+    def as_(self, nid, v):
+        evs = NODES[nid].kids(self)
+        r = True if v else False
+        ST.lr = None
+        if not r:
+            self.s.append([nid, "assert", evs, None, False, self.ctl, None, tick(), None, None])
+        return r
+
+    def rs(self, nid, v):
+        evs = NODES[nid].kids(self)
+        self.s.append([nid, "raise", evs, evs[0], snap(v), self.ctl, None, tick(), None, None])
+        return v
+
+    # -- functions
+
+    def la(self, nid, f):
+        self.s.append([nid, "def", (), None, None, self.ctl, None, tick(), None, None])
+        return f
+
+    def df(self, nid):
+        self.v[NODES[nid].info] = [nid, "def", (), None, None, self.ctl, None, tick(), None, None]
+
+    def cd(self, nid, cls):
+        nd = NODES[nid]
+        key, names = nd.info
+        ev = [nid, "def", (), None, snap(cls), self.ctl, None, tick(), None, None]
+        self.v[key] = ev
+        d = {}
+        for n, k in names.items():
+            e = self.v.pop(k, None)
+            if e is not None and e[K] != "def":
+                try:
+                    d[n] = (cls.__dict__[n], e)
+                except (KeyError, AttributeError):
+                    pass
+        if d and isinstance(cls, type):
+            attrs_of(cls, True).update(d)
+
+    def dv(self, fid, name, v):
+        FUNCS[fid].defaults[name] = self.s.pop()
+        return v
+
+    def enter(self, fid, params):
+        """Called first thing in every function. self is the module's frame."""
+        fn = FUNCS[fid]
+        f = new_frame(Frame)
+        f.v = {}
+        f.s = []
+        f.m = self
+        if fn.gen:
+            c = STARTS.pop(id(sys._getframe(1)), None)
+        else:
+            c = ST.pend
+            ST.pend = None
+        n = tick()
+        if n > ST.check:
+            housekeep(n)
+        if ST.full:
+            f.ctl = None
+            f.cs = {0: None}
+            return f
+        if c is not None:
+            evs = match(fn, params, c)
+        else:
+            evs = None
+        if evs is None:
+            c = c or ST.opq
+            evs = []
+            for p in params:
+                evs.append(c.find(p) if c is not None else None)
+            if c is not None:
+                if None in evs:
+                    w = tuple([e for e in c.aevs if e is not None])
+                    evs = [
+                        e if e is not None else [pn, "given", w, None, snap(p), c.ev, None, n, None, None]
+                        for e, p, pn in zip(evs, params, fn.params)
+                    ]
+            skip = 0
+        else:
+            skip = evs.pop()
+        ctl = f.ctl = c.ev if c is not None else None
+        f.cs = {0: ctl}
+        v = f.v
+        i = 0
+        for key, p, e, pn in zip(fn.keys, params, evs, fn.params):
+            if i < skip:
+                v[key] = e
+            else:
+                v[key] = [pn, "param", (e,), e, snap(p), ctl, None, n, None, None]
+            i += 1
+        return f
+
+    def re(self, nid, v):
+        evs = NODES[nid].kids(self)
+        r = [nid, "ret", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
+        ST.lr = (v, r)
+        if NODES[nid].info:  # a coroutine; what it gives may arrive in a list, by way of asyncio.gather
+            if len(ST.gave) > 1000:
+                ST.gave.clear()
+            ST.gave[id(v)] = (v, r)
+        return v
+
+    def yv(self, nid, v):
+        evs = NODES[nid].kids(self)
+        ST.ly = (v, [nid, "yield", evs, evs[0], snap(v), self.ctl, None, tick(), None, None])
+        return v
+
+    def yr(self, nid, v):
+        self.s.append([nid, "sent", (), None, snap(v), self.ctl, None, tick(), None, None])
+        return v
+
+    def yi(self, nid, v):
+        evs = NODES[nid].kids(self)
+        self.s.append(evs[0])
+        if v.__class__ in PLAIN:
+            return It(pairs(v, evs[0], self, nid), type(v))
+        return v
+
+    def aw(self, nid, v):
+        e = self.s.pop()
+        lr = ST.lr
+        ST.lr = None
+        src = lr[1] if lr is not None and lr[0] is v else None
+        ev = [nid, "await", (e,), src, snap(v), self.ctl, None, tick(), None, None]
+        if src is None and ST.gave:
+            gave = ST.gave
+            if v.__class__ is list or v.__class__ is tuple:
+                evs = [r[1] if (r := gave.get(id(x))) is not None and r[0] is x else None for x in v]
+                if v.__class__ is list:
+                    new_list(v, evs, ev)
+                else:
+                    ev[E] = tuple(evs)
+            elif (r := gave.get(id(v))) is not None and r[0] is v:
+                ev[S] = r[1]
+        self.s.append(ev)
+        return v
+
+    def hm(self, o, name):
+        """Looks a method up before its arguments are evaluated, so that a missing one is reported in order."""
+        if o.__class__ in PLAIN:
+            getattr(o, name)
+        return o
+
+    def c(self, nid, func, /, *a, **k):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        ev = [nid, "call", evs, None, None, self.ctl, None, tick(), None, None]
+        n, names, star = nd.info
+        if not star:
+            if names:
+                aevs = evs[1 : 1 + n]
+                kevs = dict(zip(names, evs[1 + n :]))
+            else:
+                aevs = evs[1:]
+                kevs = NOKW
+        else:
+            aevs, kevs = spread(ev, evs, n, names)
+        r = call(self, ev, func, a, k, aevs, kevs)
+        if ev[V] is None:
+            ev[V] = snap(r)
+        self.s.append(ev)
+        return r
+
+    def cm(self, nid, o, name, /, *a, **k):
+        nd = NODES[nid]
+        evs = nd.kids(self)
+        ev = [nid, "call", evs, None, None, self.ctl, None, tick(), None, None]
+        n, names, star = nd.info
+        if not star:
+            if names:
+                aevs = evs[1 : 1 + n]
+                kevs = dict(zip(names, evs[1 + n :]))
+            else:
+                aevs = evs[1:]
+                kevs = NOKW
+        else:
+            aevs, kevs = spread(ev, evs, n, names)
+        r = call_method(self, ev, o, name, a, k, aevs, kevs, evs[0])
+        if ev[V] is None:
+            ev[V] = snap(r)
+        self.s.append(ev)
+        return r
+
+    # -- comprehensions
+
+    def sub(self, nid, o):
+        """The frame of a comprehension. Its first iterable was evaluated outside, as in Python."""
+        e = self.s.pop()
+        g = Frame(self.m, self.ctl)
+        g.acc = []
+        g.keys = []
+        g.drop = []
+        g.lq = e
+        g.li = -1
+        g.it0 = (iter(o) if o.__class__ is GENERATOR else o, e)
+        if o.__class__ not in PAIRS and o.__class__ is not GENERATOR:
+            iter(o) if not hasattr(o, "__next__") else None
+        self.gs.append(g)
+        return (g)
+
+    def i0(self, nid):
+        o, e = self.it0
+        return self.rounds(o, e, nid)
+
+    def i1(self, nid, d, o):
+        return self.rounds(o, self.s.pop(), nid)
+
+    def rounds(self, o, e, nid):
+        i = 0
+        for x, xe in pairs(o, e, self, nid):
+            self.lx, self.le, self.li, self.lq = x, xe, i, e
+            yield x
+            i += 1
+
+    def ct(self, nid, d, v):
+        evs = NODES[nid].kids(self)
+        r = True if v else False
+        ST.lr = None
+        ev = [nid, "test", evs, None, r, self.cs[d - 1], None, tick(), None, None]
+        self.cs[d] = self.ctl = ev
+        if not r:
+            self.drop.append(ev)
+        return r
+
+    def ek(self, v):
+        self.keys.append(self.s.pop())
+        return v
+
+    def el(self, v):
+        e = self.s.pop()
+        self.acc.append([e[N], "put", (e,), e, e[V], self.ctl, None, tick(), None, None] if e is not None else None)
+        return v
+
+    def ge(self, nid, v):
+        e = self.s.pop()
+        ST.ly = (v, [nid, "yield", (e,), e, snap(v), self.ctl, None, tick(), None, None])
+        return v
+
+    def cg(self, nid, v):
+        g = self.gs.pop()
+        self.s.append([nid, "gen", (g.it0[1],), None, Snap(("generator", -1, ())), self.ctl, None, tick(), None, None])
+        GENS[id(v)] = weakref.ref(v, lambda _, i=id(v): GENS.pop(i, None)), g
+        return v
+
+    def cl(self, nid, r):
+        g = self.gs.pop()
+        nd = NODES[nid]
+        ST.lr = None
+        ev = [nid, nd.kind, (), None, snap(r), self.ctl, None, tick(), None, None]
+        ev[W] = tuple(g.drop) + (g.it0[1], current(g.it0[0]))
+        acc = g.acc
+        t = r.__class__
+        if t is list:
+            SH[id(r)] = Shadow(r, r[:], acc, ev)
+            ev[P] = tuple(acc)
+        elif t is dict:
+            d = {}
+            if len(acc) == len(r):
+                for (k, v), e, ke in zip(r.items(), acc, g.keys):
+                    d[hk(k)] = (v, e, ke)
+            else:
+                last = {}
+                for e, ke in zip(acc, g.keys):
+                    if ke is not None and ke[V].__class__ in ATOM:
+                        last[ke[V]] = (e, ke)
+                for k, v in r.items():
+                    p = last.get(k) if k.__class__ in ATOM else None
+                    if p is not None:
+                        d[hk(k)] = (v, p[0], p[1])
+            ev[P] = tuple(acc) + tuple(g.keys)
+            SH[id(r)] = Shadow(r, None, d, ev)
+        else:
+            d = {}
+            for e in acc:
+                if e is not None and e[V].__class__ in ATOM:
+                    d.setdefault(e[V], e)
+            ev[P] = tuple(acc)
+            SH[id(r)] = Shadow(r, None, d, ev)
+        self.s.append(ev)
+        return r
+
+
+MARK = ["mark"]
+new_frame = object.__new__
+GENS = {}
+GENERATOR = types.GeneratorType
+
+
+def flat_names(shape):
+    for x in shape:
+        if type(x) is tuple:
+            yield x
+        else:
+            yield from flat_names(x)
+
+
+def spread(ev, evs, n, names):
+    """Argument events for a call with * or ** in it."""
+    aevs = []
+    kevs = {}
+    ps = [evs[0]]
+    for i, e in enumerate(evs[1:]):
+        star = e.__class__ is Star
+        ps.append(e.ev if star else e)
+        if i < n:
+            if star:
+                aevs += e.evs
+            else:
+                aevs.append(e)
+        elif star:
+            kevs.update(e.evs)
+        else:
+            kevs[names[i - n]] = e
+    ev[P] = tuple(ps)
+    return tuple(aevs), kevs
+
+
+def match(fn, params, c):
+    """Events for a function's parameters, if this is the call that c describes. Ends with how many are `self`."""
+    args = c.args
+    pos = fn.pos
+    n = len(pos)
+    na = len(args)
+    off = 0
+    if n:
+        first = params[0]
+        if c.ctor or (first is c.self and c.self is not None and (not na or args[0] is not first or n > na)):
+            off = 1
+        elif na and first is not args[0]:
+            off = 1
+        elif not na and fn.name in ("__init__", "__new__"):
+            off = 1
+    m = min(n - off, na)
+    for i in range(m):
+        if params[i + off] is not args[i]:
+            return None
+    if na > m and fn.var is None:
+        return None
+    evs = []
+    if off:
+        evs.append(c.sev if c.sev is not None else (c.ev if c.ctor else None))
+    kevs = c.kevs
+    for i in range(off, n):
+        if i - off < na:
+            evs.append(c.aevs[i - off])
+        elif pos[i] in kevs:
+            evs.append(kevs[pos[i]])
+        elif pos[i] in c.kw:
+            evs.append(None)
+        else:
+            evs.append(fn.defaults.get(pos[i]))
+    j = n
+    if fn.var is not None:
+        rest = c.aevs[m:]
+        evs.append([c.ev[N], "tuple", rest, None, snap(params[j]), c.ev, None, tick(), rest, None])
+        j += 1
+    for name in fn.kwonly:
+        evs.append(kevs.get(name) if name in c.kw else fn.defaults.get(name))
+        j += 1
+    if fn.kw is not None:
+        d = params[j]
+        e = [c.ev[N], "dict", tuple(kevs.values()), None, snap(d), c.ev, None, tick(), None, None]
+        new_dict(d, {k: (v, kevs.get(k), None) for k, v in d.items()}, e)
+        evs.append(e)
+    evs.append(off)
+    return evs
+
+
+def call(F, ev, func, a, k, aevs, kevs):
+    t = func.__class__
+    if t is FUNCTION or t is BUILTIN or t is type or t is METHOD:
+        m = MODELS.get(func) if t is not METHOD else None
+        if m is not None:
+            return m(F, ev, func, a, k, aevs, kevs)
+        if t is FUNCTION:
+            r = invoke(ev, func, a, k, aevs, kevs)
+            if r.__class__ in STARTED:
+                started(r, ev, a, k, aevs, kevs)
+            return r
+        if t is METHOD:
+            o = func.__self__
+            r = invoke(ev, func, a, k, aevs, kevs, o, None)
+            if r.__class__ in STARTED:
+                started(r, ev, a, k, aevs, kevs, o)
+            return r
+        if t is BUILTIN:
+            o = func.__self__
+            if o is not None and o.__class__ is not MODULE:
+                m = method_model(o.__class__, func.__name__)
+                if m is not None:
+                    return m(F, ev, o, a, k, aevs, kevs, None)
+            return opaque(F, ev, func, a, k, aevs, kevs)
+        if t is type:
+            return invoke(ev, func, a, k, aevs, kevs, None, None, True) if ours(func) else construct(
+                ev, func, a, k, aevs, kevs
+            )
+    if t is LRU:
+        return cached(ev, func, a, k, aevs, kevs)
+    if isinstance(func, type):
+        return construct(ev, func, a, k, aevs, kevs)
+    return opaque(F, ev, func, a, k, aevs, kevs, func)
+
+
+STARTED = frozenset((types.GeneratorType, types.CoroutineType, types.AsyncGeneratorType))
+
+
+def started(r, ev, a, k, aevs, kevs, o=None, oe=None):
+    """A generator or coroutine was made; its body runs later, maybe after other calls."""
+    f = getattr(r, "gi_frame", None) or getattr(r, "cr_frame", None) or getattr(r, "ag_frame", None)
+    if f is not None:
+        STARTS[id(f)] = Call(ev, a, k, aevs, kevs, o, oe)
+
+
+def ours(cls):
+    """Whether calling this class runs an __init__ or __new__ of the program itself."""
+    r = OURS.get(cls)
+    if r is None:
+        f = getattr(cls, "__init__", None)
+        r = OURS[cls] = (
+            f.__class__ is FUNCTION
+            and "__hc0__" in f.__globals__
+            and not hasattr(cls, "__dataclass_fields__")
+        )
+    return r
+
+
+OURS = weakref.WeakKeyDictionary()
+PROPS = {}  # type -> names of its attributes that run code when read
+
+
+def properties(t):
+    out = set()
+    if isinstance(t, type) and t.__module__ != "builtins":
+        for c in t.__mro__:
+            for n, v in c.__dict__.items():
+                if isinstance(v, PROPERTY):
+                    out.add(n)
+    return frozenset(out)
+
+
+def construct(ev, cls, a, k, aevs, kevs):
+    r = invoke(ev, cls, a, k, aevs, kevs, None, None, True)
+    if r.__class__ not in PLAIN:
+        enrich(ev, r, Call(ev, a, k, aevs, kevs))
+    return r
+
+
+def cached(ev, func, a, k, aevs, kevs):
+    """functools.lru_cache: a hit returns what an earlier call computed."""
+    r = invoke(ev, func, a, k, aevs, kevs)
+    try:
+        key = (id(func), tuple([hk(x) for x in a]), tuple([(n, hk(x)) for n, x in k.items()]))
+        if ev[S] is not None and ev[S][K] == "ret":
+            CACHES[key] = (r, ev[S])
+        else:
+            old = CACHES.get(key)
+            if old is not None and old[0] is r:
+                ev[S] = old[1]
+    except TypeError:
+        pass
+    return r
+
+
+def opaque(F, ev, func, a, k, aevs, kevs, self_=None, sev=None):
+    """A function we have no model of: what goes in may matter to what comes out."""
+    nid = ev[N]
+    sizes = None
+    for i, x in enumerate(a):
+        t = x.__class__
+        if t in ATOM:
+            continue
+        if t in PLAIN or id(x) in ATTR:
+            if sizes is None:
+                sizes = []
+                aevs = list(aevs)
+                full = list(aevs)
+            if t in (list, set, deque) or t in DICTS:
+                sizes.append((x, len(x)))
+            full[i] = whole(x, aevs[i], nid, F.ctl)
+        elif x.__class__ is It or type(x) is It or t is GENERATOR:
+            if sizes is None:
+                sizes = []
+                full = list(aevs)
+    r = invoke(ev, func, a, k, aevs, kevs, self_, sev)
+    if sizes is not None:
+        ev[W] = tuple([e for e in full if e is not None and e[K] == "whole"]) + (ev[W] or ())
+        for x, n in sizes:
+            s = SH.get(id(x))
+            if s is not None and s.obj is x:
+                if len(x) != n:
+                    s.cur = [nid, "mut", tuple(aevs), None, None, F.ctl, None, tick(), None, (s.cur,)]
+                if s.hint is None or type(s.hint) is list:
+                    s.hint = {}
+                if len(s.hint) < 1000:
+                    for y, e in zip(a, aevs):
+                        if y is not x and e is not None:
+                            s.hint[id(y)] = (y, e)
+    return r
+
+
+def call_method(F, ev, o, name, a, k, aevs, kevs, oe):
+    t = o.__class__
+    m = method_model(t, name)
+    if m is not None:
+        return m(F, ev, o, a, k, aevs, kevs, oe)
+    if t is MODULE:
+        return call(F, ev, getattr(o, name), a, k, aevs, kevs)
+    if o.__class__ is not type(o):
+        t = type(o)
+    f = getattr(o, name)
+    ft = f.__class__
+    if ft is METHOD:
+        r = invoke(ev, f, a, k, aevs, kevs, f.__self__, oe)
+        if r.__class__ in STARTED:
+            started(r, ev, a, k, aevs, kevs, f.__self__, oe)
+        return r
+    if ft is BUILTIN:
+        w = whole(o, oe, ev[N], F.ctl)
+        r = opaque(F, ev, f, a, k, aevs, kevs, o, oe)
+        if w is not oe and w is not None:
+            ev[W] = (ev[W] or ()) + (w,)
+        return r
+    return call(F, ev, f, a, k, aevs, kevs)
+
+
+TM = {}  # type -> {method name: model}, for the types themselves; models.py fills it
+TM_ALL = {}  # the same, with subclasses worked out
+
+
+def method_model(t, name):
+    d = TM_ALL.get(t)
+    if d is None:
+        d = {}
+        if t in TM:
+            d = TM[t]
+        else:
+            for base in t.__mro__ if isinstance(t, type) else ():
+                if base in TM:
+                    for n, m in TM[base].items():
+                        if getattr(t, n, None) is getattr(base, n, None):
+                            d.setdefault(n, m)
+        TM_ALL[t] = d
+    return d.get(name)
+
+
+MODELS = {}  # function or class -> model; models.py fills it
+import functools  # noqa: E402
+
+PROPERTY = (property, functools.cached_property)
+LRU = type(functools.lru_cache(lambda: 0))
+
+
+def put_dict(o, k, v, ev, ke, new, nid, ctl):
+    s = SH.get(id(o))
+    if s is None or s.obj is not o:
+        s = SH[id(o)] = Shadow(o, None, {}, None)
+    h = hk(k)
+    if new:
+        s.evs[h] = (v, ev, ke)
+        s.cur = [nid, "mut", (ev,), None, None, ctl, None, tick(), None, (s.cur,)]
+    else:
+        old = s.evs.get(h)
+        s.evs[h] = (v, ev, old[2] if old is not None and old[2] is not None else ke)
+
+
+def delete(o, k, ev, evs):
+    t = o.__class__
+    if t is list or t is deque:
+        s = shadow_list(o)
+        del o[k]
+        if t is list:
+            del s.evs[k]
+        s.vals = list(o)
+        if len(s.evs) != len(s.vals):
+            s.evs = [None] * len(s.vals)
+        s.cur = ev
+    elif t in DICTS:
+        del o[k]
+        s = SH.get(id(o))
+        if s is not None and s.obj is o:
+            s.evs.pop(hk(k), None)
+            s.cur = ev
+    else:
+        invoke(ev, operator.delitem, (o, k), NOKW, evs[:2], NOKW, o, evs[0])
+
+
+def getitem(ev, o, k, evs):
+    t = o.__class__
+    if t is list or t is tuple or t is deque:
+        r = o[k]
+        if k.__class__ is not int:
+            if not hasattr(k, "__index__"):
+                return r
+            k = operator.index(k)
+        ev[S] = elem(o, k + len(o) if k < 0 else k, r, evs[0])
+        if ev[S] is None and t is not tuple:
+            ev[W] = (current(o),)
+        return r
+    if t is str:
+        r = o[k]
+        k = operator.index(k)
+        ev[X] = [(0, 1, evs[0], k + len(o) if k < 0 else k)]
+        return r
+    if t in DICTS:
+        n = len(o)
+        if t is defaultdict and k not in o:
+            r = invoke(ev, operator.getitem, (o, k), NOKW, evs, NOKW)
+            if len(o) != n:
+                v = [ev[N], "default", (ev[S],) if ev[S] else (), ev[S], snap(r), ev[C], None, tick(), None, None]
+                ev[S] = v
+                put_dict(o, k, r, v, evs[1], True, ev[N], ev[C])
+            return r
+        r = o[k]
+        ev[S] = dict_get(o, k, r)
+        return r
+    if t in PLAIN:
+        return o[k]
+    r = invoke(ev, operator.getitem, (o, k), NOKW, evs, NOKW, o, evs[0])
+    if ev[S] is None:
+        if isinstance(o, dict):
+            ev[S] = dict_get(o, k, r)
+        elif isinstance(o, tuple) and k.__class__ is int:
+            ev[S] = elem(o, k + len(o) if k < 0 else k, r, evs[0])
+        elif isinstance(o, list) and k.__class__ is int:
+            ev[S] = elem(o, k + len(o) if k < 0 else k, r, evs[0])
+    return r
+
+
+def getslice(ev, o, k, evs):
+    t = o.__class__
+    if t is str:
+        r = o[k]
+        a, b, st = k.indices(len(o))
+        if r:
+            if st == 1:
+                ev[X] = [(0, len(r), evs[0], a)]
+            else:
+                ev[X] = [(i, i + 1, evs[0], j) for i, j in enumerate(range(a, b, st))]
+        else:
+            ev[X] = []
+        return r
+    if t is list or t is tuple:
+        r = o[k]
+        es = all_elems(o, evs[0])[k]
+        if t is list:
+            new_list(r, es, ev)
+        else:
+            ev[E] = tuple(es)
+        ev[W] = (current(o),)
+        return r
+    if t in PLAIN:
+        return o[k]
+    return invoke(ev, operator.getitem, (o, k), NOKW, (evs[0], None), NOKW, o, evs[0])
+
+
+def binary(ev, fn, sym, a, b, evs, F, inplace=False):
+    """An operator on anything but two numbers."""
+    ta, tb = a.__class__, b.__class__
+    if ta not in PLAIN or tb not in PLAIN:
+        r = invoke(ev, fn, (a, b), NOKW, evs, NOKW, a, evs[0])
+        if sym in TESTS and ev[S] is not None and sym in ("in", "not in"):
+            ev[S] = None
+        elif ev[S] is None and ta not in PLAIN and sym in ("==", "!="):
+            wa, wb = whole(a, evs[0], ev[N], ev[C]), whole(b, evs[1], ev[N], ev[C])
+            ev[W] = (wa, wb)
+        return r
+    if ta is str:
+        r = fn(a, b)
+        if sym == "+":
+            n = len(a)
+            ev[X] = [(0, n, evs[0], 0), (n, len(r), evs[1], 0)]
+        elif sym == "%":
+            percent(ev, a, b, evs, r, F)
+        elif sym == "*":
+            n = len(a)
+            if n and len(r) < 100_000:
+                ev[X] = [(i, i + n, evs[0], 0) for i in range(0, len(r), n)]
+        return r
+    if ta in ATOM and tb in ATOM:
+        r = fn(a, b)
+        if tb is str and sym == "*":
+            n = len(b)
+            if n and len(r) < 100_000:
+                ev[X] = [(i, i + n, evs[1], 0) for i in range(0, len(r), n)]
+        return r
+    if sym == "+":
+        if ta is list:
+            ea = all_elems(a, evs[0])
+            if inplace and tb is not list and tb is not tuple:
+                got = list(pairs(b, evs[1], F, ev[N]))
+                b = [x[0] for x in got]
+                eb = [x[1] for x in got]
+            else:
+                eb = all_elems(b, evs[1]) if tb in (list, tuple) else []
+            r = fn(a, b)
+            s = SH.get(id(r)) if inplace else None
+            if s is not None and s.obj is r:
+                s.vals, s.evs = list(r), ea + eb
+                s.cur = [ev[N], "mut", (evs[1],), None, None, ev[C], None, tick(), None, (s.cur,)]
+            else:
+                new_list(r, ea + eb, ev)
+            return r
+        if ta is tuple and tb is tuple:
+            r = fn(a, b)
+            ev[E] = tuple(all_elems(a, evs[0]) + all_elems(b, evs[1]))
+            return r
+        if ta is deque and inplace:
+            ea, eb = all_elems(a, evs[0]), all_elems(b, evs[1]) if tb in (list, tuple, deque) else []
+            r = fn(a, b)
+            if len(ea) + len(eb) == len(r):
+                new_list(r, ea + eb, ev)
+            return r
+    elif sym == "*":
+        if ta in (list, tuple) or tb in (list, tuple):
+            seq, se, times = (a, evs[0], b) if ta in (list, tuple) else (b, evs[1], a)
+            es = all_elems(seq, se)
+            r = fn(a, b)
+            if times.__class__ in (int, bool):
+                if r.__class__ is list:
+                    new_list(r, es * max(times, 0), ev)
+                else:
+                    ev[E] = tuple(es * max(times, 0))
+            return r
+    elif sym in ("in", "not in"):
+        r = fn(a, b)
+        if tb in (list, tuple, set, frozenset, deque) and len(b) <= 2000:
+            ev[W] = (whole(b, evs[1], ev[N], ev[C], 2),)
+        else:
+            ev[W] = (current(b),)
+            if tb in DICTS:
+                e = key_event(b, a)
+                if e is not None:
+                    ev[W] += (e,)
+        return r
+    elif sym in TESTS:
+        r = fn(a, b)
+        if sym not in ("is", "is not"):
+            ev[W] = (whole(a, evs[0], ev[N], ev[C]), whole(b, evs[1], ev[N], ev[C]))
+        return r
+    elif ta in (set, frozenset) or ta in DICTS or tb in (set, frozenset):
+        ea, eb = known(a), known(b)
+        r = fn(a, b)
+        if isinstance(r, (set, frozenset, dict)) and r.__class__ in PLAIN:
+            merged = dict(ea)
+            if sym == "|" and ta in DICTS:
+                merged.update(eb)
+            else:
+                for h, e in eb.items():
+                    merged.setdefault(h, e)
+            keep = {hk(x) for x in r}
+            SH[id(r)] = Shadow(r, None, {h: e for h, e in merged.items() if h in keep}, ev)
+            ev[W] = (whole(a, evs[0], ev[N], ev[C], 1), whole(b, evs[1], ev[N], ev[C], 1))
+        return r
+    return fn(a, b)
+
+
+TESTS = frozenset(("==", "!=", "<", "<=", ">", ">=", "in", "not in", "is", "is not"))
+
+
+def known(o):
+    s = SH.get(id(o))
+    return s.evs if s is not None and s.obj is o and type(s.evs) is dict else {}
+
+
+# Filled in by text.py, which needs this module first.
+percent = formatted = None
