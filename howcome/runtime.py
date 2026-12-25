@@ -1218,9 +1218,33 @@ def rounds_later(F, nid, o, e):
     return Later(F, nid, it, e) if hasattr(type(it), "__anext__") else o
 
 
+def run_out(it, i, nid, ev):
+    """An iterator gave nothing more. If it gave nothing at all, somebody may have gone through it before."""
+    if i:
+        try:
+            r = weakref.ref(it)
+        except TypeError:  # such as a map or a zip; it holds little when it is at its end
+            r = lambda: it
+        while len(DONE) > 1000:
+            del DONE[next(iter(DONE))]
+        DONE[id(it)] = r, [nid, "used", (), None, None, None, None, tick(), None, None]
+    elif ev is not None:
+        d = DONE.get(id(it))
+        if d is not None and d[0]() is it:
+            ev[W] = (ev[W] or ()) + (d[1],)
+
+
 def it_ours(o, ev, F, nid):
+    i = 0
+
     def step():
-        v = next(o)
+        nonlocal i
+        try:
+            v = next(o)
+        except StopIteration:
+            run_out(o, i, nid, ev)
+            raise
+        i += 1
         ly, ST.ly = ST.ly, None
         return v, ly[1] if ly is not None and ly[0] is v else None
 
@@ -1310,11 +1334,6 @@ def it_file(o, ev, F, nid):
 def it_other(it, ev, F, nid):
     """Generators and iterators of any other kind."""
     i = 0
-    gen = type(it) is GENERATOR
-    if gen and it.gi_frame is None and ev is not None:
-        d = DONE.get(id(it))
-        if d is not None and d[0]() is it:
-            ev[W] = (ev[W] or ()) + (d[1],)
 
     def step():
         nonlocal i
@@ -1324,8 +1343,7 @@ def it_other(it, ev, F, nid):
         try:
             v = next(it)
         except StopIteration:
-            if gen and i:
-                DONE[id(it)] = weakref.ref(it), [nid, "used", (), None, None, None, None, tick(), None, None]
+            run_out(it, i, nid, ev)
             raise
         ly, lr = ST.ly, ST.lr
         ST.ly = ST.lr = None
@@ -1540,6 +1558,7 @@ class Frame:
         "q",  # values waiting to be assigned: (value, event)
         "w",  # events of the context managers just entered
         "wv",  # and what they gave, if that goes to more than a name
+        "at_line",  # where the error happened that was caught last
         "wok",  # whether the body of the last with ran to its end
         "gs",  # frames of comprehensions being evaluated
         "cvs",  # middle values of chained comparisons
@@ -1550,6 +1569,7 @@ class Frame:
         "how",  # how its last round ended
         "acc",
         "keys",
+        "hks",  # what the elements of a set or the keys of a dict are filed under
         "drop",
         "own",  # the event of the generator that this is the frame of
         "it0",  # comprehensions: events of the elements, of the keys, of failed tests, first iterable
@@ -1708,6 +1728,12 @@ class Frame:
         self.s.append([nid, "bool", evs, last, snap(r), self.ctl, None, tick(), None, None])
         return r
 
+    def fr(self, v):
+        """An operand of `and` and `or` that is a variable: as it is now."""
+        if type(v) not in ATOM:
+            self.s[-1] = fresh(self.s[-1], v)
+        return v
+
     def blt(self, nid, r):
         """The same where only the truth of the result matters."""
         evs = self.since_mark()
@@ -1807,6 +1833,10 @@ class Frame:
         else:
             v = glance(r)
         ev = [nid, "attr", evs, src, v, self.ctl, None, tick(), None, None]
+        if rt in PLAIN and rt not in ATOM and rt not in FIXED and src is not None and not isinstance(o, type) and t is not MODULE:
+            a = attrs_of(o)
+            if a is None or name not in a:
+                ev[X] = ("class",)  # all objects share it
         if rt is dict and name == "__dict__":
             as_dict(o, r, ev)
         self.s.append(ev)
@@ -2086,6 +2116,8 @@ class Frame:
             if i >= len(v):
                 return
             y, ye = v[i], evs[i]
+            if type(y) in PLAIN and type(y) not in ATOM:
+                ye = grown(ye, y)
             if type(x) is tuple:
                 if ye is None:
                     self.v[x[0]] = [x[1], "set", (whole_ev,), None, snap(y), ctl, None, tick(), None, None]
@@ -2115,6 +2147,8 @@ class Frame:
         if type(v) in (list, tuple):
             vals, evs = list(v), all_elems(v, e)
         else:
+            if not iterable(type(v)):
+                raise TypeError(f"cannot unpack non-iterable {type(v).__name__} object")
             it = pairs(v, e, self, nid)
             got = list(it if star >= 0 else itertools.islice(it, n + 1))
             vals, evs = [x[0] for x in got], [x[1] for x in got]
@@ -2329,28 +2363,33 @@ class Frame:
         """These could have changed here and did not."""
         if ST.full:
             return
-        names, attrs = NODES[nid].info
+        own, of_objs, elsewhere = NODES[nid].info
         g = self.ctl
         v = self.v
-        for k, kn, key in names:
-            old = v.get(k)
+        for f, (k, place, key) in zip([self] * len(own) + list(objs[len(of_objs) :]), own + elsewhere):
+            old = f.v.get(k)
             if k == "yield":
                 if old is not None and g is not None:
                     old.append(g)
-            elif old is not None:
-                v[k] = [kn, "kept", (v.get(key),) if key else (), old, old[V], g, None, tick(), old[E], None]
-        for o, (name, kn, key) in zip(objs, attrs):
+            elif old is not None and (place := self.place(place)):
+                f.v[k] = [place, "kept", (v.get(key),) if key else (), old, old[V], g, None, tick(), old[E], None]
+        for o, (name, place, key) in zip(objs, of_objs):
+            place = self.place(place)
+            if place is None:
+                continue
             a = attrs_of(o)
             if a is None or name not in a:  # it may have a value from the class
                 t = next((c[name] for c in map(attrs_of, type(o).__mro__) if c and name in c), None)
-                if t is not None and t[1] is not None:
-                    attrs_of(o, True)[name] = (t[0], [kn, "kept", (), t[1], t[1][V], g, None, tick(), t[1][E], None])
+                a = attrs_of(o, True) if t is not None else None
             else:
-                t = a.get(name)
-                if t is not None:
-                    old = t[1]
-                    if old is not None:
-                        a[name] = (t[0], [kn, "kept", (v.get(key),) if key else (), old, old[V], g, None, tick(), old[E], None])
+                t = a[name]
+            if t is not None and t[1] is not None:
+                old = t[1]
+                a[name] = (t[0], [place, "kept", (v.get(key),) if key else (), old, old[V], g, None, tick(), old[E], None])
+
+    def place(self, place):
+        """After an error, the first of these statements that did not get to its end."""
+        return place if type(place) is int else next((n for end, n in place if end >= self.at_line), None)
 
     def im(self, nid, module, *vals):
         for (key, name, member), v in zip(NODES[nid].info, vals):
@@ -2420,6 +2459,8 @@ class Frame:
             housekeep(n)
         if ST.full:
             c = e = w = None
+        if type(x) in PLAIN and type(x) not in ATOM:
+            e = grown(e, x)
         ev = [nid, "iter", (self.lq,), e, snap(x), c, self.li, n, None, w]
         if type(shape) is tuple:
             self.v[shape[0]] = ev
@@ -2471,6 +2512,7 @@ class Frame:
         self.gs.clear()
         self.cvs.clear()
         ST.lr = ST.pend = None
+        self.at_line = e.__traceback__.tb_lineno if e.__traceback__ is not None else 0
         nd = NODES[nid]
         h = [nid, "caught", (ev,), ev, ev[V], self.cs[d - 1], None, tick(), None, None]
         if nd.info is not None:
@@ -2610,7 +2652,9 @@ class Frame:
             if i < skip or e is not None and e[K] == "given":
                 v[key] = e
             else:
-                x = ("default",) if e is not None and e is fn.defaults.get(key) else None
+                x = None
+                if e is not None and (e is fn.defaults.get(key) or (key == fn.var or key == fn.kw) and not p):
+                    x = ("default",)
                 v[key] = [pn, "param", (e,), e, snap(p), ctl, x, n, None, None]
             i += 1
         return f
@@ -2746,6 +2790,7 @@ class Frame:
         g = Frame(self.m, self.ctl)
         g.acc = []
         g.keys = []
+        g.hks = []
         g.drop = []
         g.lq = e
         g.li = -1
@@ -2758,6 +2803,7 @@ class Frame:
         g = Frame(self.m, self.ctl)
         g.acc = []
         g.keys = []
+        g.hks = []
         g.drop = []
         g.it0 = (o, self.s.pop(), None)
         self.gs.append(g)
@@ -2777,11 +2823,12 @@ class Frame:
         return self.rounds(pairs(o, e, self, nid), e)
 
     def rounds(self, them, e):
-        i = 0
+        i, c = 0, self.ctl
         for x, xe in them:
             self.lx, self.le, self.li, self.lq = x, xe, i, e
             yield x
             i += 1
+            self.ctl = c  # the next element does not depend on the tests of this one
 
     def ct(self, nid, d, v):
         evs = NODES[nid].kids(self)
@@ -2795,7 +2842,12 @@ class Frame:
             self.drop.append(ev)
         return r
 
+    def es(self, v):
+        self.hks.append(hk(v))
+        return self.el(v)
+
     def ek(self, v):
+        self.hks.append(hk(v))
         self.keys.append(self.s.pop())
         return v
 
@@ -2824,9 +2876,13 @@ class Frame:
         ST.lr = None
         ev = [nid, nd.kind, (), None, snap(r), self.ctl, None, tick(), None, None]
         ev[W] = tuple(g.drop) + (g.it0[1], current(g.it0[0]))
+        if not g.acc and g.it0[1] is not None and g.it0[1][W]:  # was it used up?
+            ev[W] += tuple([e for e in g.it0[1][W] if e is not None and e[K] == "used"])
         acc = g.acc
         t = type(r)
         if t is list:
+            if len(r) > 1 and r[0] is r[1] and type(r[0]) in PLAIN:  # [row for _ in range(3)]
+                acc = [aliased(ev, x, e) for x, e in zip(r, acc)]
             SH[id(r)] = Shadow(r, r[:], acc, ev)
             if len(r) > 500:
                 big(len(r))
@@ -2837,21 +2893,18 @@ class Frame:
                 for (k, v), e, ke in zip(r.items(), acc, g.keys):
                     d[hk(k)] = (v, e, ke)
             else:
-                last = {}
-                for e, ke in zip(acc, g.keys):
-                    if ke is not None and type(ke[V]) in ATOM:
-                        last[ke[V]] = (e, ke)
+                last = {h: (e, ke) for h, e, ke in zip(g.hks, acc, g.keys)}
                 for k, v in r.items():
-                    p = last.get(k) if type(k) in ATOM else None
+                    p = last.get(hk(k))
                     if p is not None:
                         d[hk(k)] = (v, p[0], p[1])
             ev[P] = tuple(acc) + tuple(g.keys)
             SH[id(r)] = Shadow(r, None, d, ev)
         else:
             d = {}
-            for e in acc:
-                if e is not None and type(e[V]) in ATOM:
-                    d.setdefault(e[V], e)
+            for h, e in zip(g.hks, acc):
+                if e is not None:
+                    d.setdefault(h, e)
             ev[P] = tuple(acc)
             SH[id(r)] = Shadow(r, None, d, ev)
         self.s.append(ev)
@@ -3239,7 +3292,10 @@ def delete(o, k, ev, evs):
     t = type(o)
     if t is list or t is deque:
         s = shadow_list(o)
+        n = len(o)
         del o[k]
+        if len(o) == n:  # a slice with nothing in it
+            return
         if t is list:
             del s.evs[k]
         s.vals = list(o)
@@ -3326,6 +3382,35 @@ def aliased(ev, x, e):
     return [ev[N], "alias", (e,), e, e[V], ev[C], None, tick(), e[E], None]
 
 
+def twins(o, r, ev):
+    """r is a copy of o, but not of what is in it: notes that with each list, dict and so on that is now in both."""
+    a, b = SH.get(id(o)), SH.get(id(r))
+    if a is None or b is None or a.obj is not o or type(a.evs) is not type(b.evs) or len(r) > 2000:
+        return
+    inner = lambda x, e: e is not None and type(x) in PLAIN and type(x) not in ATOM and type(x) not in FIXED
+    twin = lambda e: [ev[N], "twin", (e,), e, e[V], ev[C], None, tick(), e[E], None]
+    if type(b.evs) is list:
+        if len(a.evs) == len(r):
+            for i, (x, e) in enumerate(zip(r, b.evs)):
+                if inner(x, e):
+                    a.evs[i] = b.evs[i] = twin(e)
+    else:
+        for h, t in list(b.evs.items()):
+            if type(t) is tuple and h in a.evs and inner(t[0], t[1]):
+                a.evs[h] = b.evs[h] = (t[0], twin(t[1]), t[2])
+
+
+def shared_by(e):
+    """The event that put this object in several places, if there is one."""
+    for _ in range(6):
+        if e is None:
+            break
+        if e[K] in ("twin", "alias") or e[X] == ("class",):
+            return e
+        e = e[S]
+    return None
+
+
 def getslice(ev, o, k, evs):
     t = type(o)
     if t is str:
@@ -3347,6 +3432,8 @@ def getslice(ev, o, k, evs):
         else:
             ev[E] = tuple(es)
         ev[W] = (current(o),)
+        if t is list and k == slice(None):
+            twins(o, r, ev)
         return r
     if t in PLAIN:
         return o[k]
@@ -3401,7 +3488,8 @@ def binary(ev, fn, sym, a, b, evs, F, inplace=False):
             s = SH.get(id(r)) if inplace else None
             if s is not None and s.obj is r:
                 s.vals, s.evs = list(r), ea + eb
-                s.cur = [ev[N], "mut", (evs[1],), None, None, ev[C], None, tick(), None, (s.cur,)]
+                if b:
+                    s.cur = [ev[N], "mut", (evs[1],), None, None, ev[C], None, tick(), None, (s.cur,)]
             else:
                 new_list(r, ea + eb, ev)
             return r
@@ -3448,15 +3536,19 @@ def binary(ev, fn, sym, a, b, evs, F, inplace=False):
     return fn(a, b)
 
 
+def simple(x):
+    return type(x) in ATOM or type(x) is tuple and all([type(y) in ATOM for y in x])
+
+
 def found(a, b, e):
     """The event of the element of b, a list or the like, that is or equals a."""
     if type(b) in (set, frozenset) or type(b) in DICTS:
         return key_event(b, a)
     if type(b) in (list, tuple, deque) and len(b) <= 2000:
         for i, x in enumerate(b):
-            if x is a or type(x) in ATOM and type(a) in ATOM and x == a:
+            if x is a or simple(x) and simple(a) and x == a:
                 return all_elems(b, e)[i]
-            if type(x) not in ATOM or type(a) not in ATOM:
+            if not simple(x) or not simple(a):
                 return None  # comparing them could run code of the program
     return None
 

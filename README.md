@@ -35,7 +35,7 @@ How come 42.20? (line 5 of the output)
      only because `member` was True
   5  line 27, round 4 of the loop on line 24: total += cost
      46.89 += 0.0
-     4 rounds, each +=: 29.0  12.899999999999999  4.99  0.0
+     4 times: += 29.0  += 12.899999999999999  += 4.99  += 0.0
   6  line 25, round 4 of the loop on line 24: cost = qty * price
      cost = 0.0 * 9.0
   7  line 24, round 4: for item, qty, price in orders

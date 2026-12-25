@@ -1490,3 +1490,77 @@ import json, io
 print(json.load(io.StringIO('{"a": {"b": 1, "b": 2}}'), object_hook=lambda d: [d]))
 open("f.json", "w").write('{"a": {"b": 1}} x')
 with open("f.json") as f: json.load(f, object_hook=dict)
+---
+class P: pass
+p = P()
+try:
+    p.a, b = None
+except TypeError as e:
+    print(e)
+try: p.a, p.b = 5, 6, 7
+except ValueError as e: print(e)
+try: p.a, p.b, p.c = [1]
+except ValueError as e: print(e)
+try: p.a, *p.b, p.c = [1]
+except ValueError as e: print(e)
+try: p.a, *p.b = 5
+except TypeError as e: print(e)
+---
+try: print({**None})
+except TypeError as e: print(e)
+try: print({"a": 1, **[1]})
+except TypeError as e: print(e)
+try: print(dict(**None))
+except TypeError as e: print(e)
+---
+class P: a = 0
+p = P()
+for i in range(3):
+    if i > 5: p.a = 1
+    if i == 1: del p
+    if i > 7: p.b = 2
+print("ok")
+---
+class P: a = 0
+def f(c):
+    if c:
+        p = P()
+    else:
+        q = 1
+    if c > 5: p.a = 1
+    try:
+        z = P()
+        1/0
+        y = P()
+    except ZeroDivisionError as e:
+        if c > 9: y.a = 1; e.k = 2
+    if c > 9: y.x = 1
+    if c > 9: e.x = 1
+    while c < 0:
+        r = P()
+    if c > 9: r.x = 1
+    with open("/dev/null") as fh:
+        w = P()
+        if c > 9: w.x = 1; fh.x = 3
+    for z in ():
+        pass
+    if c > 9: z.x = 1
+    class K:
+        m = P()
+        if c > 9: m.a = 1; w.a = 1
+    return K.m.a
+print(f(0), f(1))
+---
+g = None
+class P: a = 0
+def h():
+    global g
+    if len("a") > 3: g.a = 1
+h()
+def gen():
+    x = P()
+    if (yield): x.a = 1
+    print(x.a)
+k = gen(); next(k)
+try: k.send(0)
+except StopIteration: print("over")

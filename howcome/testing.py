@@ -38,6 +38,8 @@ def heard(text, m, name=None):
     at = 0
     for line in text.split("\n"):
         core = line.strip()
+        if len(core) == 1 and name and not at and m[P]:  # KeyError: 7
+            SAID[f"{name}: {core}"] = (m[P][0], -1, None)
         if len(core) > 1:
             SAID.pop(core, None)
             SAID[core] = (m, at + line.index(core), None if at else name)

@@ -355,6 +355,8 @@ def m_list(F, ev, func, a, k, aevs, kevs):
     r = list(vals)
     ev[W] = (current(a[0]),)
     new_list(r, es, ev)
+    if type(a[0]) is list:
+        rt.twins(a[0], r, ev)
     return r
 
 
@@ -436,6 +438,8 @@ def m_dict(F, ev, func, a, k, aevs, kevs):
         h = hk(x)
         d[h] = (v, e, d[h][2] if h in d else ke)
     new_dict(r, d, ev)
+    if a and type(a[0]) in rt.DICTS:
+        rt.twins(a[0], r, ev)
     return r
 
 
@@ -699,7 +703,10 @@ def lst(o):
 def put(ev, F, v, e, one=True):
     """An event for an element that a call puts into a container. `one` if it is what the call was given, and not one of many."""
     at = ev[P][0] if ev[P] else None
-    at = at[P][1:] if at is not None and at[K] == "sub" else None  # in groups[k].append(v), it is k that decided where v went
+    shared = rt.shared_by(at)
+    at = at[P][1:] if at is not None and at[K] == "sub" else ()  # in groups[k].append(v), it is k that decided where v went
+    if shared is not None:
+        at = (*at, shared)
     return [ev[N], "put", (None, e) if one else (e,), e, snap(v), F.ctl, None, tick(), None, at or None]
 
 
@@ -744,7 +751,8 @@ def l_extend(F, ev, o, a, k, aevs, kevs, oe):
     if len(s.vals) != len(o):
         n = len(s.vals) - len(o)
         s.vals, s.evs = s.vals[n:], s.evs[n:]
-    grew(s, ev, F, [*es, aevs[0], current(a[0])])
+    if es:
+        grew(s, ev, F, [*es, aevs[0], current(a[0])])
     if error is not None:
         raise error
 
@@ -833,6 +841,8 @@ def l_change(name):
         else:
             o.clear(*a, **k)
             s.vals, s.evs = [], []
+            if not n:
+                return
         ST.lr = None
         s.cur = [ev[N], "mut", aevs, None, None, F.ctl, None, tick(), None, (s.cur, w)]
         if name == "remove" and type(old[i]) in ATOM:
@@ -859,6 +869,7 @@ def l_copy(F, ev, o, a, k, aevs, kevs, oe):
     r = o.copy()
     new_list(r, all_elems(o, oe), ev)
     ev[W] = (current(o),)
+    rt.twins(o, r, ev)
     return r
 
 
@@ -872,6 +883,10 @@ def l_ask(name):
             same = [e for v, e in zip(o, all_elems(o, oe)) if type(v) in ATOM and v == a[0]]
             if len(same) == r:
                 ev[X] = ("el", same)
+        elif name == "index":
+            e = rt.found(a[0], o, oe)
+            if e is not None:
+                ev[X] = ("el", [e])
         return r
 
     return m
@@ -1017,6 +1032,7 @@ def d_copy(F, ev, o, a, k, aevs, kevs, oe):
     r = o.copy()
     new_dict(r, dict(rt.known(o)), ev)
     ev[W] = (current(o),)
+    rt.twins(o, r, ev)
     return r
 
 
@@ -1025,8 +1041,9 @@ def d_clear(F, ev, o, a, k, aevs, kevs, oe):
     old = [hk(x) for x in itertools.islice(o, 1000)]
     o.clear()
     s.evs = {}
-    grew(s, ev, F, ())
-    s.took(*old)
+    if old:
+        grew(s, ev, F, ())
+        s.took(*old)
 
 
 TM[dict] = {
@@ -1126,7 +1143,8 @@ def s_update(F, ev, o, a, k, aevs, kevs, oe):
                 new.append(p)
         if error is not None:
             raise error
-    grew(s, ev, F, [*new, *aevs, *map(current, a)])
+    if new:
+        grew(s, ev, F, [*new, *aevs, *map(current, a)])
 
 
 def s_drop(name):
@@ -1145,8 +1163,9 @@ def s_drop(name):
                 return r
             old = (hk(a[0]),)
             s.evs.pop(old[0], None)
-        grew(s, ev, F, aevs)
-        s.took(*old)
+        if old:
+            grew(s, ev, F, aevs)
+            s.took(*old)
         return r
 
     return m
@@ -1235,6 +1254,8 @@ def m_copy(F, ev, func, a, k, aevs, kevs):
         ev[S] = aevs[0]
     else:
         copy_shadow(a[0], r, ev, func is copy.deepcopy)
+        if func is copy.copy:
+            rt.twins(a[0], r, ev)
         if type(r) is tuple:
             ev[S] = aevs[0]
     ev[W] = (current(a[0]),)

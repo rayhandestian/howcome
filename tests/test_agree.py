@@ -40,7 +40,7 @@ console.log(real(JSON.stringify({ found: found && [found.a, found.b, found.e], a
   return {
     token: [k.a, k.b, k.e],
     steps: steps.map((s) => [
-      s.kind, s.root, s.because ? (s.left ? 2 : 1) : 0, s.because ? s.of : -1, (s.kept ?? []).length,
+      s.kind, s.root, s.because ? (s.left ? 2 : s.path[0].out ? 3 : 1) : 0, s.because ? s.of : -1, (s.kept ?? []).length,
       s.kind === "input" ? "" : t.pieces(s.root).map((q) => q.text).join(""),
       t.brief(t.nodes[t.node(s.root).stmt]), (t.excerpt(s) ?? []).join(""), t.inner(s), t.times(s.path[0].e), t.fills(s.root).n, t.filter(s), t.sieved(s), t.origins(s).map((o) => [o.how, o.q, o.who]),
     ]),

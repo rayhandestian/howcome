@@ -386,7 +386,8 @@ class Rewriter:
         nd = self.node(e, "bool", "and" if isinstance(e.op, ast.And) else "or")
         parts, ch = [], []
         for v in e.values:
-            parts.append(self.push(v))
+            part = self.push(v)
+            parts.append(self.F("fr", part, at=v) if isinstance(v, ast.Name) else part)
             ch.append(self.last)
         nd.ch = tuple(ch)
         if e not in self.truths:
@@ -835,7 +836,7 @@ class Rewriter:
             nd.ch = (self.last,)
             new = ast.GeneratorExp(elt, gens)
         else:
-            elt = self.F("el", self.push(e.elt), at=e.elt)
+            elt = self.F("es" if isinstance(e, ast.SetComp) else "el", self.push(e.elt), at=e.elt)
             nd.ch = (self.last,)
             new = type(e)(elt, gens)
         self.scope, self.depth = saved
@@ -1050,7 +1051,7 @@ class Rewriter:
     def s_Return(self, s):
         f = self.func
         if s.value is None and (getattr(f, "hc_async_gen", False) or getattr(f, "hc_gen", False)):
-            return self.skip(({"yield": s}, {}), None, s) + [s]  # nothing more will come
+            return self.skip(({"yield": [s]}, {}), None, s) + [s]  # nothing more will come
         nd = self.node(s, "return")
         nd.info = isinstance(f, ast.AsyncFunctionDef)
         self.begin(nd)
@@ -1120,13 +1121,14 @@ class Rewriter:
         return [s]
 
     def changes(self, stmts):
-        """What these statements may assign: {name: node}, {(parameter, attribute): node}."""
+        """What these statements may assign: {name: [statement]}, {(object, attribute, item): [statement]}."""
         memo = self.changes_memo.get(id(stmts[0]) if stmts else 0)
         if not stmts:
             return {}, {}
         if memo and memo[0] == len(stmts):
             return memo[1]
         names, attrs = {}, {}
+        note = lambda d, key, s: d.setdefault(key, []).append(s)
 
         def root(t):
             while isinstance(t, (ast.Subscript, ast.Attribute)):
@@ -1137,15 +1139,15 @@ class Rewriter:
             """d["name"], self.d["name"] and d[name] are told apart from other items."""
             r, item = t.value, item_key(t.slice)
             if isinstance(r, ast.Attribute) and isinstance(r.value, ast.Name):
-                attrs.setdefault((r.value.id, r.attr, item), s)
+                note(attrs, (r.value.id, r.attr, item), s)
             elif isinstance(r, ast.Name):
-                names.setdefault((r.id, item) if item else r.id, s)
+                note(names, (r.id, item) if item else r.id, s)
             elif isinstance(root(t), ast.Name):
-                names.setdefault(root(t).id, s)
+                note(names, root(t).id, s)
 
         def target(t, s):
             if isinstance(t, ast.Name):
-                names.setdefault(t.id, s)
+                note(names, t.id, s)
             elif isinstance(t, (ast.Tuple, ast.List)):
                 for x in t.elts:
                     target(x, s)
@@ -1154,7 +1156,7 @@ class Rewriter:
             elif isinstance(t, ast.Subscript):
                 inside(t, s)
             elif isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name):
-                attrs.setdefault((t.value.id, t.attr, None), s)
+                note(attrs, (t.value.id, t.attr, None), s)
 
         for s in sorted(body_walk(stmts), key=lambda s: s.lineno):
             if isinstance(s, ast.Assign):
@@ -1177,17 +1179,17 @@ class Rewriter:
                     continue
                 for c in ast.walk(e):
                     if isinstance(c, ast.NamedExpr):
-                        names.setdefault(c.target.id, s)
+                        note(names, c.target.id, s)
                     elif isinstance(c, (ast.Yield, ast.YieldFrom)):
-                        names.setdefault("yield", s)  # what a generator gives is noted like a variable
+                        note(names, "yield", s)  # what a generator gives is noted like a variable
                     elif isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr in MUTATORS:
                         v = c.func.value
                         if isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name):
-                            attrs.setdefault((v.value.id, v.attr, None), s)
+                            note(attrs, (v.value.id, v.attr, None), s)
                         elif isinstance(v, ast.Subscript):
                             inside(v, s)
                         elif isinstance(root(v), ast.Name):
-                            names.setdefault(root(v).id, s)
+                            note(names, root(v).id, s)
         self.changes_memo[id(stmts[0])] = (len(stmts), (names, attrs))
         return names, attrs
 
@@ -1197,29 +1199,38 @@ class Rewriter:
         if instead is not None:
             names = {k: s for k, s in names.items() if k not in instead[0]}
             attrs = {k: s for k, s in attrs.items() if k not in instead[1]}
-        info = []
 
-        def note(s, name, item):
-            nd = self.node(s, kind, name)
-            if type(item) is str:
-                nd.info = (item,)
-            return nd.id, self.key(item[0]) if type(item) is tuple else None
+        def note(stmts, name, item):
+            """The place, and the variable that has the key. After an error, the place depends on where that happened."""
+            places = []
+            for s in stmts if isinstance(at, ast.ExceptHandler) else stmts[:1]:
+                nd = self.node(s, kind, name)
+                if type(item) is str:
+                    nd.info = (item,)
+                places.append((s.end_lineno, nd.id))
+            place = tuple(places) if isinstance(at, ast.ExceptHandler) else places[0][1]
+            return place, self.key(item[0]) if type(item) is tuple else None
 
-        for name, s in names.items():
+        own, objs, of_objs, frames, elsewhere = [], [], [], [], []
+        for name, stmts in names.items():
             name, item = name if type(name) is tuple else (name, None)
             k = name if name == "yield" else self.key(name)
             if k is not None:
-                info.append((k, *note(s, name, item)))
-        objs, ainfo = [], []
-        for (obj, attr, item), s in attrs.items():
+                own.append((k, *note(stmts, name, item)))
+                continue
+            how, owner = self.scope.resolve(name)
+            if how != "c":  # a variable of the module, or of a function around this one
+                elsewhere.append((name, *note(stmts, name, item)))
+                frames.append(self.name(owner.var if how == "l" else "__hc0__", at))
+        for (obj, attr, item), stmts in attrs.items():
             if obj in self.bound and self.key(obj) is not None:
-                ainfo.append((self.mangle(attr), *note(s, attr, item)))
+                of_objs.append((self.mangle(attr), *note(stmts, attr, item)))
                 objs.append(self.name(obj, at))
-        if not info and not ainfo:
+        if not own and not of_objs and not elsewhere:
             return []
         nd = self.node(at, "skip")
-        nd.info = (tuple(info), tuple(ainfo))
-        return [self.stmt_call("sk", self.num(nd.id, at), *objs, at=at)]
+        nd.info = (tuple(own), tuple(of_objs), tuple(elsewhere))
+        return [self.stmt_call("sk", self.num(nd.id, at), *objs, *frames, at=at)]
 
     def settle(self, d, jumps, at):
         """After a branch: what comes next no longer depends on it, unless it could have jumped away."""

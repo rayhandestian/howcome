@@ -91,8 +91,18 @@ DOTS = {list: "[...]", tuple: "(...)", dict: "{...}", set: "set(...)", frozenset
 BUSY = set()  # (thread, id) of the containers that are being written out
 
 
+def by_way_of(put, ps):
+    """What is in a tuple or list has its own events. This adds the line that put the whole of it where it is."""
+    made = {}
+    for _, _, e, _ in ps:
+        if e is not None and id(e) not in made:
+            made[id(e)] = [put[rt.N], "inside", (e,), e, e[rt.V], put[rt.C], None, tick(), e[rt.E], None]
+    return [(a, b, e and made[id(e)], o) for a, b, e, o in ps]
+
+
 def container(v, ev, F, nid, depth):
     t = type(v)
+    ev = rt.grown(ev, v)
     if t is dict:
         left, right = "{", "}"
         items = [(k, key_event(v, k), x, dict_get(v, k, x)) for k, x in v.items()]
@@ -118,7 +128,10 @@ def container(v, ev, F, nid, depth):
                 out.append(mark)
                 parts.append((n, n + 2, shape, -1))
                 n += 2
-            r, ps = repr_of(it[j], it[j + 1] if it[j + 1] is not None else ev, F, nid, depth + 1)
+            e = it[j + 1]
+            r, ps = repr_of(it[j], e if e is not None else ev, F, nid, depth + 1)
+            if e is not None and e[rt.K] in ("put", "set") and type(it[j]) in DOTS:
+                ps = by_way_of(e, ps)
             out.append(r)
             parts += shift(ps, n)
             n += len(r)

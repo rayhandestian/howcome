@@ -10,6 +10,146 @@ import pytest
 from helpers import Tale, record
 
 CASES = {
+    'list in an and': (
+        "stack = []\nstack.append(4)\nprint('top is 4' if stack and stack[-1] == 4 else 'no')\n",
+        'top',
+        ['if [4] and 4 == 4 else', 'line 2: stack.append(4)'],
+    ),
+    'line that did run in a try': (
+        "val = 0\ntry:\n    val = int('9')\n    val = int('q')\nexcept ValueError:\n    pass\nprint(val)\n",
+        '9',
+        ["line 3: val = int('9')", 'line 4 could have changed it after this, but ValueError'],
+    ),
+    'tuples in a set': (
+        "xs = []\nfor i in (1, 2, 3):\n    xs.append((i * 10, 't'))\ncells = {p for p in xs}\nprint(sorted(cells))\n",
+        '20',
+        ['line 3, round 2 of the loop on line 2', '2 * 10'],
+    ),
+    'tuple in a list': (
+        "xs = []\nfor i in (1, 2, 3):\n    xs.append((i, 't'))\nif (1, 't') in xs:\n    print('there')\n",
+        'there',
+        ['line 3, round 1 of the loop on line 2'],
+    ),
+    'sum with a changed element': (
+        'bins = [0, 0, 0]\nbins[1] = 5\nprint(sum(bins))\n',
+        '5',
+        ['line 2: bins[1] = 5'],
+    ),
+    'changed after it was stored': (
+        'out = []\ncur = [1]\nout.append(cur)\ncur.pop()\nprint(out)\n',
+        '[]',
+        ['line 4: cur.pop()'],
+    ),
+    'changes without effect': (
+        'xs = []\nxs.clear()\nxs.append(1)\nxs.extend([])\nxs.clear()\nprint(len(xs))\n',
+        '0',
+        ['the last of 2 changes of its size by then, on lines 3, 5'],
+    ),
+    'not changed yet': (
+        "lo = 0\nfor mid in [7, 2]:\n    if mid < 5:\n        lo = mid\n    print('lo', lo)\n    break\n",
+        'lo 0',
+        ['line 4 did not change it, because `mid < 5` was False on line 3'],
+    ),
+    'left out of a set': (
+        "often = {w for w, n in [('ant', 5), ('bee', 1)] if n > 2}\nprint('ja' if 'bee' in often else 'nein')\n",
+        'nein',
+        ['it was left out there, because `n > 2` was False on line 1', '1 > 2'],
+    ),
+    'nothing for *rest': (
+        'def show(a, *rest):\n    return rest\nprint(show(1))\n',
+        '()',
+        ['rest = () by default, because the call on line 3 does not give it', '!gave ()'],
+    ),
+    'default that was returned': (
+        "def get(d, key, default=None):\n    if key not in d:\n        return default\n    return d[key]\nages = {'ann': 31, 'bob': 40}\ndel ages['bob']\nprint(get(ages, 'bob'))\n",
+        'None',
+        ['default = None by default', 'line 3 ran because `key not in d` was True on line 2', "line 6: del ages['bob']"],
+    ),
+    'nested loops that found nothing': (
+        'def g(rows, want):\n    for row in rows:\n        for cell in row:\n            if cell == want:\n                return True\n    return False\nprint(g([[1, 2], [3]], 9))\n',
+        'False',
+        ['`for row in rows` on line 2 came to its end after 2 rounds', '`for cell in row` on line 3 came to its end after 1 round', '`cell == want` was False on line 4'],
+    ),
+    'errors that ended nothing': (
+        "def h(xs):\n    for x in xs:\n        try:\n            return int(x)\n        except ValueError:\n            pass\n    return None\nprint(h(['a', 'b']))\n",
+        'None',
+        ['nothing ended it early, because ValueError'],
+    ),
+    'branch before a break': (
+        "status = 'idle'\nfor ev in ['x', 'go', 'stop']:\n    if ev == 'stop':\n        break\n    if ev == 'start':\n        status = 'running'\nprint(status)\n",
+        'idle',
+        ["line 6 did not change it, because `ev == 'start'` was False on line 5, 2 times"],
+    ),
+    'global not set': (
+        'best = None\ndef scan(xs):\n    global best\n    for x in xs:\n        if x > 10:\n            best = x\nscan([1, 2])\nprint(best)\n',
+        'None',
+        ['line 6 did not change it, because `x > 10` was False on line 5, 2 times'],
+    ),
+    'nonlocal not set': (
+        'def outer():\n    found = []\n    def inner(x):\n        if x > 5:\n            found.append(x)\n    inner(2)\n    return found\nprint(outer())\n',
+        '[]',
+        ['line 5 did not change it, because `x > 5` was False on line 4'],
+    ),
+    'nothing added to nothing': (
+        "from collections import defaultdict\nrates = {'GPB': 1.15}\nowed = defaultdict(float)\nfor name, cur in [('Dee', 'GBP')]:\n    owed[name] += 75 * rates.get(cur, 0)\nprint(owed['Dee'])\n",
+        '0',
+        ["there is no 'GBP' in it"],
+    ),
+    'key into a table': (
+        "def medal(place):\n    return {1: 'gold', 2: 'silver'}[place]\nprint(medal(2))\n",
+        'silver',
+        ["gave 'silver'", 'given as place = 2 by the call on line 3'],
+    ),
+    'clipped': (
+        'def clip(v):\n    return max(0, min(v, 60))\nprint(clip(70))\n',
+        '60',
+        ['min(70, 60) gave 60', 'given as v = 70'],
+    ),
+    'used up in a comprehension': (
+        'xs = iter([1, 2])\nmax(xs)\nprint([x for x in xs])\n',
+        '[]',
+        ['it was used up by then: line 2 had gone through all of it'],
+    ),
+    'shallow copy': (
+        "src = {'a': [1]}\nc = src.copy()\nc['a'].append(2)\nprint(src)\n",
+        '2',
+        ["line 3: c['a'].append(2)", "c['a'] is in both: line 2 made a copy, but not of what is in it: c = src.copy()"],
+    ),
+    'list of the class': (
+        "class Cart:\n    items = []\n    def put(self, x):\n        self.items.append(x)\na, b = Cart(), Cart()\na.put('pen')\nprint(b.items)\n",
+        'pen',
+        ['self.items belongs to the class, and all its objects share it: line 2: items = []'],
+    ),
+    'counted, not summed': (
+        'xs = [1, 7]\nxs.append(3)\nprint(sum(1 for x in xs))\n',
+        '3',
+        ['line 2: xs.append(3)'],
+    ),
+    'tuple put into a list': (
+        "history = []\ndef refuse(amount):\n    history.append(('refused', amount))\nrefuse(200)\nprint(history)\n",
+        '200',
+        ["line 3: history.append(('refused', amount))", 'given as amount = 200'],
+    ),
+    'two lines that add': (
+        'score = 0\nfor r in [5, 3, 5, 5]:\n    if r == 5:\n        score += 10\n    else:\n        score += r\nprint(score)\n',
+        '33',
+        ['the last 2 times: += 10  += 10'],
+    ),
+    'comment inside a statement': (
+        "rows = []\nrows.append({'name': 'x',    # shown first\n             'size': 5 + 1})\nprint(rows[0]['size'])\n",
+        '6',
+        ["rows.append({'name': 'x', 'size': 5 + 1})", '!shown first'],
+    ),
+    'index of an assignment': (
+        'best = [[0] * 3 for _ in range(3)]\nfor i in range(2):\n    best[i + 1][i] = i * 7\nprint(best[2][1])\n',
+        '7',
+        ['best[1 + 1][1] = 1 * 7'],
+    ),
+    'end of a long while': (
+        'def find(n):\n    i = 0\n    while i < n:\n        if i * i == 50:\n            return i\n        i += 1\n    return -1\nprint(find(9))\n',
+        '-1',
+        ['line 7 ran because `i < n` was False on line 3', '9 < 9', 'more steps round'],
+    ),
     'suppressed error': (
         'from contextlib import suppress\nn = 5\nwith suppress(ValueError):\n    if n != 1:\n        raise ValueError("bad")\ntotal = 3 * 7\nprint("total", total)\n',
         'total 21',
@@ -58,7 +198,7 @@ CASES = {
     'length of a text': (
         'out = ""\nfor ch in "a1b22c":\n    if ch.isalpha():\n        out += ch * 2\nprint(len(out))\n',
         '6',
-        ['line 4, round 6', "3 rounds, each +=: 'aa'  'bb'  'cc'", '!could have changed'],
+        ['line 4, round 6', "3 times: += 'aa'  += 'bb'  += 'cc'", '!could have changed'],
     ),
     'the same line again': (
         'best = 0\nfor x in [9, 1]:\n    if x > 5:\n        best = x\nprint(best)\n',
@@ -249,7 +389,7 @@ CASES = {
     "while": (
         "i = 0\nwhile i < 5:\n    i += 2\nprint(i)\n",
         "6",
-        ["4 += 2", "3 rounds, each +=: 2  2  2", "line 3 ran because `i < 5` was True on line 2"],
+        ["4 += 2", "3 times: += 2  += 2  += 2", "line 3 ran because `i < 5` was True on line 2"],
     ),
     "while True": (
         "n = 1\nwhile True:\n    n *= 3\n    if n > 20:\n        break\nprint(n)\n",
@@ -280,7 +420,7 @@ CASES = {
     "added up by key": (
         "d = {}\nfor w, n in [('a', 1), ('b', 2), ('a', 3)]:\n    d.setdefault(w, [0])\n    d[w][0] += n\nprint(d['a'][0])\n",
         "4",
-        ["1 += 3", "2 rounds, each +=: 1  3"],
+        ["1 += 3", "2 times: += 1  += 3"],
     ),
     "minus": ("x = -3\nprint(x ** 2)\n", "9", ["(-3) ** 2"]),
     "starred": ("a = [1, 2]\nprint(*a, sep='-')\n", "2", ["line 1: a = [1, 2]"]),
