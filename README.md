@@ -1,0 +1,103 @@
+<img src="docs/img/howcome.gif" alt="The output of a small billing program, next to its code and the file it reads. A click on the total opens a numbered trail through the code. It ends in the file, at a letter l that was typed instead of the digit 1.">
+
+# howcome
+
+**Click anything your Python program printed. See where it came from.**
+
+The bill says 42.20 and that looks low. Click it, and howcome walks back: the discount, the sum, the round that added nothing, the `float()` that failed quietly, and the one character in `orders.csv` that caused it. Someone typed `l` for `1`.
+
+```
+pip install git+https://github.com/rayhandestian/howcome
+howcome bill.py
+```
+
+The program runs as it always does. Then its output opens in the browser, and you can ask about any piece of it: a number, a word, one character, an error message, a cell on a drawn board. There is nothing to add to the code, and nothing else to install.
+
+**[Try it in the browser](https://rayhandestian.github.io/howcome/)**, on the examples or on a program of your own.
+
+## In a terminal
+
+`--why` prints the same answer as text. That also suits a coding agent, which can ask instead of adding print statements and running again.
+
+```
+BILL_ANSWER
+```
+
+More ways to use it:
+
+| | |
+|---|---|
+| `howcome shop.py march.csv` | arguments go to the program, and so does what you type |
+| `howcome -m pytest tests/test_shop.py` | a module, as with `python -m` |
+| `howcome --why "total" shop.py` | the last place where the output says that |
+| `howcome --at 3:17 shop.py` | what is at line 3, column 17 of the output |
+| `howcome -o report.html shop.py` | one file with everything in it, to send to somebody |
+| `howcome --json trace.json shop.py` | the raw recording ([format](docs/FORMAT.md)) |
+
+## It knows why nothing changed
+
+<img align="right" width="380" src="docs/img/life.png" alt="Conway's Game of Life drawn in text. One dead cell of the last board is marked, and the cells of the first board that decided it are lit.">
+
+The hard questions about a program are about what did *not* happen. Why is it still `False`? Why was nothing found? Why is this line of the program grey?
+
+When a branch is not taken, howcome notes which variables it would have changed. When a loop finds nothing, the answer says how many rounds it went and which test never came true. Click a line that never ran, and it says why not.
+
+On the right is Conway's Game of Life. The marked cell of the last board is empty, and a trace of the drawn character would end at the `" "` in the code. The lit cells are the ones on the first board that made it empty.
+
+It works in the other direction as well: click a word in an input file to see which output it ended up in.
+
+<br clear="right">
+
+## Is it right?
+
+An explanation that is sometimes wrong is worse than none, so most of the work went into checking. Everything here can be repeated with the scripts in [`tests/`](tests).
+
+**Does the program still do the same thing?** COMPARE_PARAGRAPH
+
+**Are the answers true?** There is a way to find out without trusting howcome. Change one literal in a program, run it with plain Python, and see which words of the output changed. For each of those, howcome's answer, recorded before the change, has to name that literal. TRUTH_PARAGRAPH
+
+**Do they help?** QUIX_PARAGRAPH
+
+## What it cannot do
+
+- **It is slow.** A recorded program takes 30 to 250 times as long, simple loops being at the lower end. A few million steps are fine, training a network is not.
+- **It needs memory:** about 250 MB for every million steps that some output depends on. At 2 GB (`--memory`) it starts to forget weaker causes.
+- **It sees only your code.** Files beside the program are recorded. Installed packages and C code are not, so a result of `numpy` is said to come from all that went in. About 260 builtins and library functions are modelled exactly.
+- **Text that a library prints by itself** is linked to the call that printed it, and no further.
+- **The numbered trail is one path among many.** Where a value has several causes, howcome guesses which one you want ([how](docs/HOW-IT-WORKS.md#which-way-the-trail-goes)). All the others are underlined, one click away.
+- **Programs that look at themselves** can tell that they are recorded, for instance by reading their own bytecode or frames.
+
+## How it works
+
+The program is parsed, and every operation is wrapped in a call that performs it and notes which earlier results went into it. The values stay ordinary Python values, so `type(x)`, `x is y` and C code see nothing unusual. For text, howcome keeps track of single characters through slicing, joining, formatting, regular expressions, `csv` and `json`. That is how a click on a digit can end at a digit in a file.
+
+[How it works](docs/HOW-IT-WORKS.md) has the details, in four pages of plain words.
+
+## Who had the idea
+
+Amy Ko and Brad Myers, in 2004. Their Whyline, first for the teaching language Alice and later [for Java](https://doi.org/10.1145/1368088.1368130), let people ask "why did" and "why didn't" questions about what a program showed. In a [study](https://doi.org/10.1145/1518701.1518942), those who had it solved debugging tasks three times as often and twice as fast.
+
+Others have gone parts of the way. [Pernosco](https://pernos.co) follows a value back through a recorded native program and is wonderful at it. [noWorkflow](https://github.com/gems-uff/noworkflow) records the provenance of Python scripts for scientists, statement by statement. Andreas Zeller's [Fuzzing Book](https://www.fuzzingbook.org/html/InformationFlow.html) tracks characters with a special string class. [Cyberbrain](https://github.com/laike9m/Cyberbrain) showed how variables change inside one function. As far as I could find, howcome is the first to answer for any character that an ordinary Python script printed.
+
+## Working on it
+
+```
+python3 -m pytest                          # needs pytest, and Node for the tests that compare page and terminal
+python3 tools/build_site.py                # makes the built files in docs/
+python3 tools/film.py                      # films the animation above; needs Playwright, Chrome and ffmpeg
+python3 tests/corpus/truth.py --all DIR    # changes literals in all programs under DIR and checks the answers
+```
+
+| | |
+|---|---|
+| [`howcome/rewrite.py`](howcome/rewrite.py) | turns a program into one that records itself |
+| [`howcome/runtime.py`](howcome/runtime.py) | what the rewritten program calls |
+| [`howcome/models.py`](howcome/models.py), [`text.py`](howcome/text.py) | what library functions do with their arguments |
+| [`howcome/trace.py`](howcome/trace.py) | packs what the output depends on |
+| [`howcome/viewer/model.js`](howcome/viewer/model.js), [`tell.py`](howcome/tell.py) | find the trail, for the page and for the terminal |
+
+## Made by
+
+Claude, an AI model by Anthropic (Opus 5.6), in one long session in December 2026. It chose the project, wrote the code, the tests, the site and this page, and other instances of Claude tried to break it. No person has reviewed it. If an answer is wrong, please [open an issue](https://github.com/rayhandestian/howcome/issues) with the smallest program that shows it.
+
+[MIT](LICENSE). The typefaces in the page are IBM Plex, under the [SIL Open Font License](howcome/viewer/fonts/OFL.txt).

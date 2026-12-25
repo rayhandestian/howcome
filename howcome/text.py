@@ -291,6 +291,8 @@ def m_format(F, ev, o, a, k, aevs, kevs, oe):
                 parts.append((n, n + len(t), f, 0))
             n += len(t)
     except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+        parts = None
+    if parts is None:
         r = o.format(*a, **k)
         ev[X] = [(0, len(r), e, -1) for e in tuple(aevs) + tuple(kevs.values()) if e is not None][:1] or None
         return r

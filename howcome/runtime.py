@@ -48,8 +48,23 @@ DICTS = frozenset((dict, defaultdict, OrderedDict, Counter))
 FUNCTION = types.FunctionType
 METHOD = types.MethodType
 MODULE = types.ModuleType
+FRAME = types.FrameType
 BUILTIN = types.BuiltinFunctionType
 HERE = __file__.rpartition("/")[0] if "/" in __file__ else __file__.rpartition("\\")[0]
+
+
+def iterable(t):
+    return hasattr(t, "__iter__") and t.__iter__ is not None or hasattr(t, "__getitem__")
+
+
+def user_frames(f):
+    """The frames of the program from f outwards, without the recorder's and what runs the recorder."""
+    while f is not None:
+        if not f.f_code.co_filename.startswith(HERE):
+            yield f
+            if f.f_code.co_name == "<module>" and f.f_globals.get("__hc0__") is MAIN:
+                return
+        f = f.f_back
 
 
 class State:
@@ -70,6 +85,9 @@ class State:
         self.thread = get_ident()
         self.sent = None  # what was just given to generator.send
         self.gave = {}  # id of a value -> (value, event of the coroutine's return)
+        self.callees = []  # of calls with * or ** that are being put together
+        self.depth = 0  # how many calls are in progress, as the program would count them
+        self.deepest = 1000
 
 
 ST = State()
@@ -487,7 +505,7 @@ def attrs_of(obj, make=False):
         return None
     i = id(obj)
     try:
-        r = weakref.ref(obj, lambda _, i=i: ATTR.pop(i, None))
+        r = weakref.ref(obj, lambda _, i=i, pop=ATTR.pop: pop(i, None))
     except TypeError:
         r = obj
     d = {}
@@ -659,9 +677,13 @@ def invoke(ev, fn, args, kw, aevs, kevs=NOKW, self_=None, sev=None, ctor=False):
     outer = ST.opq
     ST.opq = ST.pend = c = Call(ev, args, kw, aevs, kevs, self_, sev, ctor)
     ST.lr = None
+    ST.depth += 1
     try:
+        if ST.depth >= ST.deepest and ST.depth - 1 < ST.deepest:
+            too_deep()
         r = fn(*args, **kw)
     finally:
+        ST.depth -= 1
         ST.opq = outer
         ST.pend = None
     lr = ST.lr
@@ -673,6 +695,14 @@ def invoke(ev, fn, args, kw, aevs, kevs=NOKW, self_=None, sev=None, ctor=False):
     if ev[S] is None and not ctor:
         enrich(ev, r, c)
     return r
+
+
+def too_deep():
+    """Python's limit counts frames, and there are several of the recorder's to each of the program's.
+
+    So the real limit is set higher, and the one that the program knows is kept here.
+    """
+    raise RecursionError("maximum recursion depth exceeded")
 
 
 def text_parts(r, args, aevs):
@@ -1073,6 +1103,8 @@ def exception_event(e):
         ev[S] = evs[0]
     try:
         e.__hc__ = ev
+        if rec is not None and type(rec.get("a")) is tuple:
+            e.__hca__ = rec["a"]
     except AttributeError:
         pass
     return ev
@@ -1094,6 +1126,8 @@ def node_at(tb):
     """The statement on the line where the traceback points."""
     path, line = tb.tb_frame.f_code.co_filename, tb.tb_lineno
     best = 0
+    if line is None:
+        return best
     from .nodes import FILES
 
     for n in NODES:
@@ -1331,6 +1365,10 @@ class Frame:
             self.s.append(ev)
             return r
         r = getattr(o, name)
+        if name == "f_back" and t is FRAME:
+            fs = user_frames(o)
+            next(fs, None)
+            r = next(fs, None)
         if ST.lr is not None:  # a __getattr__ of the program's own
             if ST.lr[0] is r:
                 src = ST.lr[1]
@@ -1415,14 +1453,49 @@ class Frame:
         if type(v) in (list, tuple):
             self.s.append(Star(e, [x if x is not None else e for x in all_elems(v, e)]))
             return v
+        if not iterable(type(v)):
+            raise TypeError(f"Value after * must be an iterable, not {type(v).__name__}")
         got = list(pairs(v, e, self, nid))
         self.s.append(Star(e, [x[1] for x in got]))
         return [x[0] for x in got]
+
+    def sf(self, nid, f, name=None):
+        """The function of a call with * or ** in it, for the messages about those."""
+        ST.callees.append((self, f, name, {n for n in NODES[nid].info[1] if n}))
+        return f
+
+    def callee(self):
+        """(how Python names the function of the call that is being put together, its keywords so far)"""
+        for F, f, name, names in reversed(ST.callees):
+            if F is self:
+                if name is not None:
+                    f = f.fn if type(f) is Bound else getattr(f, name, f)
+                q = getattr(f, "__qualname__", None)
+                m = getattr(f, "__module__", None)
+                return (str(f) if q is None else q if m in (None, "builtins") else f"{m}.{q}") + "()", names
+        return "function", set()
+
+    def sc(self, nid, v):
+        """A * argument of a call."""
+        t = type(v)
+        if t is not list and t is not tuple and not iterable(t):
+            raise TypeError(f"{self.callee()[0]} argument after * must be an iterable, not {t.__name__}")
+        return self.st(nid, v)
 
     def sd(self, nid, v):
         return self.sd1(nid, v)
 
     def sd1(self, nid, v):
+        """A ** argument of a call."""
+        if ST.callees:
+            fn, names = self.callee()
+            if not is_a(v, dict) and not hasattr(v, "keys"):
+                raise TypeError(f"{fn} argument after ** must be a mapping, not {type(v).__name__}")
+            if is_a(v, dict):
+                for k in v:
+                    if k in names:
+                        raise TypeError(f"{fn} got multiple values for keyword argument '{k}'")
+                    names.add(k)
         e = NODES[nid].kids(self)[0] if NODES[nid].plan else self.s.pop()
         if is_a(v, dict):
             self.s.append(Star(e, {k: dict_get(v, k, v[k]) or e for k in list(v)}))
@@ -1533,6 +1606,8 @@ class Frame:
         shape = nd.info
         star = any(type(x) is tuple and x[0] == "*" for x in shape)
         if type(v) is not tuple and type(v) is not list:
+            if not iterable(type(v)):
+                raise TypeError(f"cannot unpack non-iterable {type(v).__name__} object")
             it = pairs(v, e, self, nid)
             if not star:
                 it = itertools.islice(it, len(shape) + 1)
@@ -2137,6 +2212,8 @@ class Frame:
         else:
             ev = [nid, "call", evs, None, None, self.ctl, None, tick(), None, None]
             aevs, kevs = spread(ev, evs, n, names)
+            if ST.callees:
+                ST.callees.pop()
         r = call(self, ev, func, a, k, aevs, kevs)
         if ev[V] is None:
             ev[V] = snap(r)
@@ -2160,6 +2237,8 @@ class Frame:
         else:
             ev = [nid, "call", evs, None, None, self.ctl, None, tick(), None, None]
             aevs, kevs = spread(ev, evs, n, names)
+            if ST.callees:
+                ST.callees.pop()
         fn = None
         if type(o) is Bound:
             o, fn = o.obj, o.fn

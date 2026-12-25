@@ -557,6 +557,8 @@ class Tale:
         if nd.kind == "assert":
             src = re.sub(r"\s+", " ", self.source(self.nodes[nd.ch[0]]))
             return f"`assert {src}` held"
+        if nd.kind == "if" and src.startswith("assert "):  # pytest's version of an assert
+            return f"`{src}` failed"
         if nd.kind == "case":
             return f"`case {src}` matched"
         return f"`{src}` was {self.text(c)}"
@@ -576,7 +578,11 @@ class Tale:
         return out[::-1]
 
     def find(self, text=None, line=None, col=None):
-        """The token where the output says `text` (the last place), or at a line and column of the screen."""
+        """The token where the output says `text`, or at a line and column of the screen.
+
+        Takes the last place whose origin is known. None if the text is not there, False if its origin is not known.
+        """
+        seen = False
         for oi, (name, out, _, _) in enumerate(self.outs):
             if line is not None:
                 if name != "stdout":
@@ -595,16 +601,20 @@ class Tale:
                 where = range(i, i + len(text))
             rank = lambda t: self.fixed(t) + 1 if self.fixed(t) else 999
             best, found = 0, None
-            for p in where:
-                t = self.token(oi, p) if p < len(out) else None
-                n = 0 if not t else 1 if out[p] in EDGE else rank(t)
-                if n > best:
-                    best, found = n, t
-                if n == 999 or n and line is not None:
-                    break
+            seen = True
+            while found is None and where:
+                for p in where:
+                    t = self.token(oi, p) if p < len(out) else None
+                    n = 0 if not t else 1 if out[p] in EDGE else rank(t)
+                    if n > best:
+                        best, found = n, t
+                    if n == 999 or n and line is not None:
+                        break
+                i = out.rfind(text, 0, where[0]) if line is None else -1
+                where = range(i, i + len(text)) if i >= 0 else ()
             if found:
                 return oi, found
-        return None
+        return False if seen else None
 
     def fixed(self, t):
         """For a piece of output that is written out in the statement that put the text together: how far away that is."""
@@ -762,7 +772,8 @@ class Tale:
             for c in self.under(s["root"]):
                 if self.k[c] == "called":
                     break
-                if self.condition(c) and not any(z["because"] and z["path"][0][0] == c for z in steps):
+                own = self.node(c).l0 == st.l0 and self.node(c).c0 == st.c0  # an assert that pytest took apart
+                if self.condition(c) and not own and not any(z["because"] and z["path"][0][0] == c for z in steps):
                     res.append(f"{pad}{paint('only because ' + self.test_words(c), '35')}")
                     break
         else:

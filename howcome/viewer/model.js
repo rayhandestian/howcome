@@ -428,13 +428,12 @@ class Trace {
     return { n, lines };
   }
 
-  // Where the output says some text, the last time: {out, pos}. A word that was worked out
+  // Where the output says some text, the last place whose origin is known: {out, pos}. A word that was worked out
   // is taken before one that is written out in the statement that put the text together.
   find(text) {
     for (let out = 0; out < this.outs.length; out++) {
-      const i = this.outs[out].text.lastIndexOf(text);
-      if (i < 0) continue;
       let best = 0, found = null;
+      for (let i = this.outs[out].text.lastIndexOf(text); i >= 0 && !found; i = i ? this.outs[out].text.lastIndexOf(text, i - 1) : -1)
       for (let pos = i; pos < i + text.length && best < 999; pos++) {
         const t = this.token(out, pos);
         const n = !t ? 0 : /[\s,;|"'()[\]{}<>]/.test(this.outs[out].text[pos]) ? 1 : this.fixed(t) ? this.fixed(t) + 1 : 999;

@@ -5,6 +5,7 @@ kept. The format is described in docs/FORMAT.md.
 """
 
 import os
+import re
 import traceback
 
 from . import runtime as rt
@@ -183,12 +184,28 @@ def source_of(source, pos):
     return lines[0][b:] + " …"
 
 
+CODES = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def plain(text, ev):
+    """A piece of output without the codes that colour it on a terminal."""
+    parts, n, at = [], 0, 0
+    for m in [*CODES.finditer(text), None]:
+        a = m.start() if m else len(text)
+        if a > at:
+            parts.append((n, n + a - at, ev, at))
+            n += a - at
+        at = m.end() if m else 0
+    text = CODES.sub("", text)
+    return text, ev and [ev[N], "written", (), None, text, None, parts, rt.tick(), None, None]
+
+
 def pack(result, title=None):
     """The whole trace as a dictionary."""
     outs = {}
     for name, chunks in result.outs.items():
         if chunks or name not in ("stdout", "stderr"):
-            outs[name] = chunks
+            outs[name] = [plain(t, e) if "\x1b" in t else (t, e) for t, e in chunks]
     if result.error is not None:
         outs["error"] = error_chunks(result.error[0])
     roots = [ev for chunks in outs.values() for _, ev in chunks]
@@ -295,7 +312,7 @@ def pack(result, title=None):
 
     return {
         "howcome": 1,
-        "title": title or (short(FILES[0][0]) if FILES else ""),
+        "title": title or (short(os.path.abspath(result.title)) if (result.title or "").endswith(".py") else result.title or ""),
         "files": files,
         "sources": [{"name": s.name if not os.path.isabs(s.name) else short(s.name), "text": s.text} for s in result.srcs],
         "outs": [

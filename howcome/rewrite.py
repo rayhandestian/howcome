@@ -14,6 +14,7 @@ the node's *plan*, which the rewriter works out here.
 """
 
 import ast
+import importlib.util
 import operator
 import sys
 
@@ -125,6 +126,17 @@ def escapes(stmts, loop_only=False, raising=True):
         if isinstance(s, ast.Break) or (isinstance(s, ast.Continue) and not loop_only):
             return True
     return False
+
+
+ITERABLE = sys.version_info >= (3, 13)  # what Python blames when iterating fails in a comprehension: this, or all of it
+MAY_RAISE = {"ta", "tl", "ts", "sa", "ss", "ss3", "az", "dl", "dk", "da"}  # the others only take notes
+
+
+def head(at):
+    """The first line of a statement. Python counts a call that spans lines as being on the last of them too."""
+    if at.end_lineno == at.lineno:
+        return at
+    return ast.Pass(lineno=at.lineno, col_offset=at.col_offset, end_lineno=at.lineno, end_col_offset=at.col_offset + 1)
 
 
 class Rewriter:
@@ -368,6 +380,8 @@ class Rewriter:
 
     def display(self, e, kind):
         nd = self.node(e, kind)
+        for x in e.elts:
+            x.within = e
         elts = self.operands(nd, e.elts)
         if isinstance(e, ast.Set):
             new = ast.Set(elts)
@@ -378,7 +392,9 @@ class Rewriter:
     def x_Starred(self, e):
         nd = self.node(e, "star")
         v = self.operands(nd, [e.value])[0]
-        return nd, ast.copy_location(ast.Starred(self.F("st", self.num(nd.id, e), v, at=e), ast.Load()), e)
+        at = getattr(e, "within", e)  # what Python blames if the value cannot be iterated over
+        method = "sc" if isinstance(at, ast.Call) else "st"
+        return nd, ast.copy_location(ast.Starred(self.F(method, self.num(nd.id, e), v, at=at), ast.Load()), e)
 
     def x_Dict(self, e):
         nd = self.node(e, "dict")
@@ -501,18 +517,22 @@ class Rewriter:
         args = list(e.args) + [k.value if k.arg is not None else self.double_star(k) for k in e.keywords]
         star = any(isinstance(a, ast.Starred) for a in e.args) or any(k.arg is None for k in e.keywords)
         nd.info = (len(e.args), tuple(self.mangle(k.arg) if k.arg else None for k in e.keywords), star)
+        for a in args:
+            a.within = e
         if isinstance(f, ast.Attribute):
             nd.label = self.mangle(f.attr)
             exprs = [f.value] + args
             out = self.operands(nd, exprs)
             obj, method = out[0], "cm"
+            if star:
+                obj = self.F("sf", self.num(nd.id, e), obj, self.num(nd.label, e), at=e)
             if not all(is_simple(a) for a in args):
                 obj = self.F("hm", obj, self.num(nd.label, e), at=e)
             head = [obj, self.num(nd.label, e)]
         else:
             nd.label = f.id if isinstance(f, ast.Name) else None
             out = self.operands(nd, [f] + args)
-            head, method = [out[0]], "c"
+            head, method = [self.F("sf", self.num(nd.id, e), out[0], at=e) if star else out[0]], "c"
         rest = out[1:]
         n = len(e.args)
         c = self.F(method, self.num(nd.id, e), *head, *rest[:n], at=e)
@@ -528,7 +548,7 @@ class Rewriter:
     def x_DoubleStar(self, e):
         nd = self.node(e, "star")
         v = self.operands(nd, [e.value])[0]
-        return nd, self.F("sd1", self.num(nd.id, e), v, at=e)
+        return nd, self.F("sd1", self.num(nd.id, e), v, at=getattr(e, "within", e))
 
     def frame_reader(self, e):
         nd = self.node(e, "call", e.func.id)
@@ -720,10 +740,10 @@ class Rewriter:
             loop.label = self.target_name(g.target)
             if i == 0:
                 loop.ch = (first_ch,)
-                it = self.F("i0", self.num(loop.id, e), at=e)
+                it = self.F("i0", self.num(loop.id, e), at=g.iter if ITERABLE else e)
             else:
                 self.in_iterable += 1
-                it = self.F("i1", self.num(loop.id, e), self.num(self.depth, e), self.push(g.iter), at=e)
+                it = self.F("i1", self.num(loop.id, e), self.num(self.depth, e), self.push(g.iter), at=g.iter if ITERABLE else e)
                 self.in_iterable -= 1
                 loop.ch = (self.last,)
             target = g.target
@@ -797,6 +817,8 @@ class Rewriter:
         return None
 
     def stmt_call(self, method, *args, at):
+        if method not in MAY_RAISE:
+            at = head(at)
         return ast.copy_location(ast.Expr(self.F(method, *args, at=at)), at)
 
     def store(self, t):
@@ -852,19 +874,19 @@ class Rewriter:
                 shape = self.target_shape(t)
                 if shape is not None:
                     nd.info = shape
-                    s.value = self.F("un", n, self.operands(nd, [s.value])[0], at=s)
+                    s.value = self.F("un", n, self.operands(nd, [s.value])[0], at=t)
                     return [s]
             if isinstance(t, ast.Attribute):
                 nd.label = self.mangle(t.attr)
                 v, o = self.operands(nd, [s.value, t.value])
-                return [self.stmt_call("sa", n, v, o, at=s)]
+                return [self.stmt_call("sa", n, v, o, at=t)]
             if isinstance(t, ast.Subscript):
                 k = t.slice
                 if isinstance(k, ast.Slice):
                     args = self.operands(nd, [s.value, t.value] + self.slice_parts(k))
-                    return [self.stmt_call("ss3", n, *args, at=s)]
+                    return [self.stmt_call("ss3", n, *args, at=t)]
                 args = self.operands(nd, [s.value, t.value, k])
-                return [self.stmt_call("ss", n, *args, at=s)]
+                return [self.stmt_call("ss", n, *args, at=t)]
         out = [self.stmt_call("tp", n, self.operands(nd, [s.value])[0], at=s)]
         for i, t in enumerate(s.targets):
             if i < len(s.targets) - 1:
@@ -911,14 +933,14 @@ class Rewriter:
         if isinstance(t, ast.Attribute):
             old.label = nd.label = self.mangle(t.attr)
             o = self.operands(old, [t.value])
-            first = self.F("a1", self.num(old.id, s), *o, at=s)
+            first = self.F("a1", self.num(old.id, s), *o, at=t)
         elif isinstance(t.slice, ast.Slice):
             old.kind = "slice"
             o = self.operands(old, [t.value] + self.slice_parts(t.slice))
-            first = self.F("a3", self.num(old.id, s), *o, at=s)
+            first = self.F("a3", self.num(old.id, s), *o, at=t)
         else:
             o = self.operands(old, [t.value, t.slice])
-            first = self.F("a2", self.num(old.id, s), *o, at=s)
+            first = self.F("a2", self.num(old.id, s), *o, at=t)
         v = self.push(s.value)
         nd.ch = (old.id, self.last)
         nd.plan = 2
@@ -976,12 +998,12 @@ class Rewriter:
                 for x in t.elts:
                     one(x)
             elif isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Slice):
-                out.append(self.stmt_call("dl", self.num(nd.id, t), *self.operands(nd, [t.value] + self.slice_parts(t.slice)), at=s))
+                out.append(self.stmt_call("dl", self.num(nd.id, t), *self.operands(nd, [t.value] + self.slice_parts(t.slice)), at=t))
             elif isinstance(t, ast.Subscript):
-                out.append(self.stmt_call("dk", self.num(nd.id, t), *self.operands(nd, [t.value, t.slice]), at=s))
+                out.append(self.stmt_call("dk", self.num(nd.id, t), *self.operands(nd, [t.value, t.slice]), at=t))
             elif isinstance(t, ast.Attribute):
                 nd.label = self.mangle(t.attr)
-                out.append(self.stmt_call("da", self.num(nd.id, t), *self.operands(nd, [t.value]), at=s))
+                out.append(self.stmt_call("da", self.num(nd.id, t), *self.operands(nd, [t.value]), at=t))
             else:
                 out.append(ast.copy_location(ast.Delete([t]), s))
 
@@ -1120,7 +1142,7 @@ class Rewriter:
             new = ast.Assign([cs(ast.Store())], ctl(ast.Load()))
         else:
             new = ast.Assign([ctl(ast.Store())], cs(ast.Load()))
-        return [self.place(new, at)]
+        return [self.place(new, head(at))]
 
     def guard(self, stmts, nd, how):
         """Notes which node decides whether these statements run."""
@@ -1329,6 +1351,26 @@ class DoubleStar(ast.expr):
     def __init__(self, value):
         super().__init__()
         self.value = value
+
+
+def decoded(source):
+    return importlib.util.decode_source(source) if isinstance(source, bytes) else source
+
+
+def rewrite_tree(tree, source, path):
+    """Rewrites a tree in place that somebody else has worked on already: pytest."""
+    for nd in ast.walk(tree):
+        if getattr(nd, "lineno", None) is not None and getattr(nd, "end_lineno", None) is None:
+            nd.end_lineno, nd.end_col_offset = nd.lineno, nd.col_offset
+    r = Rewriter(path, source, tree)
+    r.module()
+    # One assert has become many statements that all stand in the same place. They count as one.
+    first = {}
+    for nd in NODES[r.first :]:
+        if nd.stmt == nd.id:
+            nd.stmt = first.setdefault(nd.pos, nd.id)
+    for nd in NODES[r.first :]:
+        nd.stmt = NODES[nd.stmt].stmt
 
 
 def rewrite(source, path):

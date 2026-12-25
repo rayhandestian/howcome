@@ -417,6 +417,7 @@ function mount(root, data, options = {}) {
     if (T.k[c] === "caught") return { text: T.show(c, 90), tail: `was caught on line ${nd.l0}` };
     if (T.k[c] === "end") return { text: T.source(nd).replace(/\s+/g, " "), tail: T.text(c) === "0" ? "had nothing to go through" : `came to its end after ${plural(T.text(c), "round")}` };
     if (nd.kind === "assert") return { text: "assert " + T.source(T.nodes[nd.ch[0]]).replace(/\s+/g, " "), tail: "held" };
+    if (nd.kind === "if" && /^assert\s/.test(T.source(nd))) return { text: T.source(nd).replace(/\s+/g, " "), tail: "failed" }; // pytest's version of an assert
     if (nd.kind === "case") return { text: "case " + T.source(nd), tail: "matched" };
     return { text: T.source(nd).replace(/\s+/g, " "), tail: `was ${T.text(c)}` };
   }
@@ -425,8 +426,10 @@ function mount(root, data, options = {}) {
     // The conditions a step ran under, leaving out the one the trail is about to go through.
     const seen = new Set(S.steps.filter((s) => s.because).map((s) => s.path[0].e));
     const list = T.under(step.root);
+    const st = T.nodes[T.node(step.root).stmt];
     const out = [];
     for (const c of list) {
+      if (T.k[c] === "test" && T.node(c).l0 === st.l0 && T.node(c).c0 === st.c0) continue; // an assert that pytest took apart
       const k = T.k[c];
       if (k === "called") break;
       if (k === "iter") {

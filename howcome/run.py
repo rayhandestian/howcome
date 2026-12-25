@@ -5,6 +5,7 @@ import gc
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import inspect
 import logging
 import os
 import sys
@@ -12,7 +13,7 @@ import traceback
 import types
 import warnings
 
-from . import models, rewrite
+from . import models, rewrite, testing
 from . import runtime as rt
 from .models import FILES_IN, OUTF, StdinFile, Tee, stdin_source
 from .runtime import ATTR, MODF, SH, ST, Frame, Source
@@ -34,12 +35,27 @@ class Finder(importlib.abc.MetaPathFinder):
     def find_spec(self, name, path, target=None):
         if name.partition(".")[0] == "howcome":
             return None
+        if name == "_pytest.assertion.rewrite":
+            return self.pytest(name, path)
         spec = importlib.machinery.PathFinder.find_spec(name, path, target)
         if spec is None or not isinstance(spec.loader, importlib.machinery.SourceFileLoader):
             return None
         if not spec.origin or not self.mine(spec.origin):
             return None
         spec.loader = Loader(spec.loader.name, spec.loader.path)
+        return spec
+
+
+    def pytest(self, name, path):
+        spec = importlib.machinery.PathFinder.find_spec(name, path)
+        if spec is not None and hasattr(spec.loader, "exec_module"):
+            load = spec.loader.exec_module
+
+            def exec_module(module):
+                load(module)
+                testing.join_pytest(module, self, install, LINES[0].ran)
+
+            spec.loader.exec_module = exec_module
         return spec
 
 
@@ -65,6 +81,7 @@ def install(module):
 
 
 KEEP = []
+ROOM = 7  # frames of the recorder and the program for one of the program's own
 LINES = [None]
 
 
@@ -110,6 +127,25 @@ def hide_from_callers():
             raise ValueError("call stack is not deep enough")
         return f
 
+    def getrecursionlimit():
+        return ST.deepest
+
+    def setrecursionlimit(limit, /):
+        set_limit(max(limit * ROOM, limit + 1000) if limit < 200_000 else limit)
+        ST.deepest = limit
+
+    def walk_stack(f):
+        for f in rt.user_frames(f or getframe(1)):
+            yield f, f.f_lineno
+
+    def getouterframes(frame, context=1):
+        out = []
+        for f in rt.user_frames(frame):
+            info = inspect.getframeinfo(f, context)
+            more = {"positions": info.positions} if hasattr(info, "positions") else {}
+            out.append(inspect.FrameInfo(f, *info, **more))
+        return out
+
     def _getframemodulename(depth=0):
         f = seen(depth)
         return None if f is None else f.f_globals.get("__name__")
@@ -130,12 +166,20 @@ def hide_from_callers():
     internal = getattr(logging, "_is_internal_frame", None)
     if internal is not None:
         logging._is_internal_frame = lambda f: internal(f) or f.f_code.co_filename.startswith(rt.HERE)
+    set_limit, limit = sys.setrecursionlimit, sys.getrecursionlimit
+    old = traceback.walk_stack, inspect.getouterframes
+    ST.deepest = limit()
+    sys.setrecursionlimit, sys.getrecursionlimit = setrecursionlimit, getrecursionlimit
+    setrecursionlimit(ST.deepest)
+    traceback.walk_stack, inspect.getouterframes = walk_stack, getouterframes
     sys._getframe = _getframe
     if name_of is not None:
         sys._getframemodulename = _getframemodulename
 
     def undo():
         sys._getframe = getframe
+        sys.setrecursionlimit, sys.getrecursionlimit = set_limit, limit
+        traceback.walk_stack, inspect.getouterframes = old
         warnings.warn = warn
         if internal is not None:
             logging._is_internal_frame = internal
@@ -182,6 +226,7 @@ class Result:
     """What a recorded run left behind."""
 
     def __init__(self):
+        self.title = None
         self.outs = {}
         self.srcs = []
         self.error = None  # (exception, its event)
@@ -220,32 +265,52 @@ def setup_argv(argv):
     rt.new_list(sys.argv, es, ST.argv)
 
 
-def run(source, path, argv=(), name="__main__", roots=None, package=None):
-    """Runs source as a program. Output goes to the real sys.stdout as usual, and is recorded."""
+def find_module(name):
+    """(path, package) of what `python -m name` would run. Imports the packages it is in, like python does."""
+    spec = importlib.util.find_spec(name)
+    if spec is not None and spec.submodule_search_locations:
+        spec = importlib.util.find_spec(name + ".__main__")
+    if spec is None or not spec.origin or not spec.origin.endswith(".py"):
+        raise NoModule(name)
+    return spec.origin, spec.parent
+
+
+class NoModule(Exception):
+    pass
+
+
+def run(source, path, argv=(), roots=None, module=None):
+    """Runs source as a program. Output goes to the real sys.stdout as usual, and is recorded.
+
+    With `module`, runs that module instead, and source and path are not used.
+    """
     reset()
     first = rt.tick()
-    where = os.path.abspath(path)  # as python itself has it, for __file__ and tracebacks
+    name = module
+    where = os.path.abspath(path or name)  # as python itself has it, for __file__ and tracebacks
     result = Result()
     stdout, stderr, old_argv, old_main = sys.stdout, sys.stderr, sys.argv, sys.modules.get("__main__")
     limit = sys.getrecursionlimit()
-    finder = Finder(roots or [os.path.dirname(os.path.abspath(path))])
+    finder = Finder(roots or [os.path.dirname(where)])
     lines = LINES[0] = Lines()
-    lines.ran[where] = set()
-    module = types.ModuleType(name)
+    module = types.ModuleType("__main__")
     module.__file__ = where
     module.__builtins__ = builtins
-    module.__package__ = package
+    module.__package__ = None
     result.module = module
-    sys.argv = [path, *argv]
+    sys.argv = [path or where, *argv]
     setup_argv(sys.argv)
-    try:
-        code, _ = rewrite.rewrite(source, where)
-    except SyntaxError as e:
-        sys.argv = old_argv
-        e.__traceback__ = None  # it is about the program, not about how it was read
-        result.error = (e, None)
-        result.code = 1
-        return result
+    code = None
+    if not name:
+        try:
+            lines.ran[where] = set()
+            code, _ = rewrite.rewrite(source, where)
+        except SyntaxError as e:
+            sys.argv = old_argv
+            e.__traceback__ = None  # it is about the program, not about how it was read
+            result.error = (e, None)
+            result.code = 1
+            return result
     f = rt.MAIN = install(module)
     sys.stdout, sys.stderr = Tee(stdout, "stdout"), Tee(stderr, "stderr")
     OUTF.clear()
@@ -259,11 +324,22 @@ def run(source, path, argv=(), name="__main__", roots=None, package=None):
     sys.meta_path.insert(0, finder)
     show_recorder = hide_recorder()
     show_callers = hide_from_callers()
-    sys.setrecursionlimit(max(limit * 3, 3000))
+    deaf = testing.listen()
     collecting = gc.isenabled()
     gc.disable()
     lines.start()
     try:
+        if name:
+            where, module.__package__ = find_module(name)
+            module.__file__ = sys.argv[0] = where
+            with open(where, "rb") as s:
+                source = importlib.util.decode_source(s.read())
+            if finder.mine(where):
+                lines.ran[where] = set()
+                code, _ = rewrite.rewrite(source, where)
+            else:  # an installed program, such as pytest; only what it runs of ours is recorded
+                code = compile(source, where, "exec", dont_inherit=True)
+        result.title = name or path
         exec(code, module.__dict__)
     except SystemExit as e:
         c = e.code
@@ -289,10 +365,11 @@ def run(source, path, argv=(), name="__main__", roots=None, package=None):
         lines.stop()
         if collecting:
             gc.enable()
-        sys.setrecursionlimit(limit)
         sys.meta_path.remove(finder)
+        deaf()
         show_recorder()
         show_callers()
+        sys.setrecursionlimit(limit)
         for g in (sys.stdout, sys.stderr):
             try:
                 g.flush()

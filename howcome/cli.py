@@ -34,24 +34,6 @@ def parser():
     return p
 
 
-class Nowhere:
-    """Swallows the program's output with --quiet."""
-
-    encoding, errors, closed = "utf-8", "strict", False
-
-    def write(self, s):
-        return len(s)
-
-    def flush(self):
-        pass
-
-    def isatty(self):
-        return False
-
-    def fileno(self):
-        raise OSError("not a real file")
-
-
 def main(argv=None):
     try:
         return ask(argv)
@@ -60,12 +42,25 @@ def main(argv=None):
         return 1
 
 
+def more_stack():
+    """Deep recursion takes several times the stack when it is recorded, on Python 3.10 above all."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        want = 120 << 20
+        if 0 <= soft < want and (hard < 0 or hard >= want):
+            resource.setrlimit(resource.RLIMIT_STACK, (want, hard))
+    except (ImportError, OSError, ValueError):
+        pass
+
+
 def ask(argv):
     p = parser()
     o = p.parse_args(argv)
     from . import runtime
     from .report import page
-    from .run import run
+    from .run import NoModule, run
     from .tell import Tale
     from .trace import error_text, pack
 
@@ -81,33 +76,31 @@ def ask(argv):
     if o.memory:
         runtime.ST.budget = o.memory * 20_000
     say = lambda s: print(s, file=sys.stderr)
-    package = None
+    source = None
     if o.module:
         sys.path.insert(0, os.getcwd())
-        spec = importlib.util.find_spec(o.program)
-        if spec is not None and spec.submodule_search_locations:
-            spec = importlib.util.find_spec(o.program + ".__main__")
-        if spec is None or not spec.origin or not spec.origin.endswith(".py"):
-            say(f"howcome: there is no Python module {o.program}")
-            return 2
-        path, package = spec.origin, spec.parent
-        roots = [os.getcwd()]
     else:
-        path, roots = o.program, None
-        if not os.path.isfile(path):
-            say(f"howcome: there is no file {path}")
+        if not os.path.isfile(o.program):
+            say(f"howcome: there is no file {o.program}")
             return 2
-        sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
-    with open(path, "rb") as f:
-        source = importlib.util.decode_source(f.read())
+        sys.path.insert(0, os.path.dirname(os.path.abspath(o.program)))
+        with open(o.program, "rb") as f:
+            source = importlib.util.decode_source(f.read())
 
+    more_stack()
     keep = sys.stdout, sys.stderr
     if o.quiet:
-        sys.stdout = sys.stderr = Nowhere()
+        sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
     try:
-        result = run(source, path, o.args, roots=roots, package=package)
+        if o.module:
+            result = run(None, None, o.args, roots=[os.getcwd()], module=o.program)
+        else:
+            result = run(source, o.program, o.args)
     finally:
         sys.stdout, sys.stderr = keep
+    if result.error is not None and isinstance(result.error[0], NoModule):
+        say(f"howcome: there is no Python module {o.program}")
+        return 2
     if result.error is not None:
         broken = result.error[1] is None and isinstance(result.error[0], SyntaxError)
         if broken or not o.quiet and not result.reported:
@@ -145,7 +138,7 @@ def ask(argv):
     if not out:
         folder = os.path.join(tempfile.gettempdir(), "howcome")
         os.makedirs(folder, exist_ok=True)
-        out = os.path.join(folder, os.path.splitext(os.path.basename(path))[0] + ".html")
+        out = os.path.join(folder, os.path.splitext(os.path.basename(o.program))[0] + ".html")
     with open(out, "w", encoding="utf-8") as f:
         f.write(page(trace, o.why))
     say(f"howcome: {os.path.relpath(out) if o.output else out}")

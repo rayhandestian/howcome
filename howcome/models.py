@@ -27,7 +27,7 @@ import weakref
 from collections import Counter, OrderedDict, defaultdict, deque
 
 from . import runtime as rt
-from . import text
+from . import testing, text
 from .runtime import (
     ATOM,
     C,
@@ -771,11 +771,11 @@ def l_change(name):
                 s.evs = s.evs[n - by :] + s.evs[: n - by]
             return
         if name == "remove":
-            try:
-                i = o.index(*a)
-            except (ValueError, TypeError):
-                return o.remove(*a, **k)
+            old = list(o)
             o.remove(*a, **k)
+            i = next((i for i, x in enumerate(o) if x is not old[i]), len(o))
+            if len(o) != n - 1:
+                return
             del s.vals[i], s.evs[i]
         else:
             o.clear(*a, **k)
@@ -1295,6 +1295,10 @@ class Tee(io.TextIOBase):
                 parts = rt.text_parts(s.strip("\n"), args, aevs) or rt.text_made_of(s, args, aevs)
                 if parts:
                     e[X] = parts
+            if testing.SAID and (e is None or not e[X]):
+                parts = testing.said(s)
+                if parts:
+                    e = [0, "written", (), None, s, None, parts, tick(), None, None]
             emit(self._name, s, e)
         return self._real.write(s)
 
@@ -1468,7 +1472,7 @@ def opened(f, path, F, ev, newline=None):
         FILES_IN[id(f)] = FileIn(f, src)
         ev[X] = ("file", src.id)
     elif f.writable():
-        OUTF[id(f)] = (weakref.ref(f, lambda _, i=id(f): OUTF.pop(i, None)), name)
+        OUTF[id(f)] = (weakref.ref(f, lambda _, i=id(f), pop=OUTF.pop: pop(i, None)), name)
         if f.mode[:1] in "wx":
             ST.outs[name] = []
 
