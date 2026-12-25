@@ -765,6 +765,33 @@ class Trace {
     return -1;
   }
 
+  // The test that let nothing through, if that is why something in this step came out empty, and how often.
+  sieved(step) {
+    for (const { e } of step.path) {
+      const empty = this.isEmpty(e);
+      for (const q of [e, ...this.p[e]]) {
+        const w = q >= 0 ? (this.w[q] || []).filter((r) => r >= 0) : [];
+        let left = [];
+        if (["listcomp", "setcomp", "dictcomp"].includes(this.k[q])) {
+          if (this.isEmpty(q)) left = w.filter((r) => this.k[r] === "test");
+        } else {
+          const d = w.find((r) => this.k[r] === "drop");
+          if (empty && d !== undefined) left = this.p[d].filter((r) => r >= 0 && this.k[r] === "test");
+        }
+        if (left.length) return [left.at(-1), left.filter((r) => this.n[r] === this.n[left.at(-1)]).length];
+      }
+    }
+    return null;
+  }
+
+  // Whether nothing is in it, or it is what was asked for in case there is nothing.
+  isEmpty(e) {
+    const x = this.x[e], t = this.text(e);
+    if (x && x.el && !x.el.length) return true;
+    if (this.k[e] === "call" && ["next", "max", "min"].includes(this.node(e).label) && this.s[e] >= 0) return this.p[e].slice(2).includes(this.s[e]);
+    return this.isText(e) ? t === "" : ["[]", "()", "{}", "set()", "frozenset()", "deque([])"].includes(t);
+  }
+
   // Where the object came from that a value was read from: who sorted, picked or shared it. [{how, q, who}]
   origins(step, told = new Set()) {
     const out = [];
@@ -825,6 +852,7 @@ class Trace {
 
   // Whether there is more to a call than the constants it was given.
   isOpaque(e) {
+    if ((this.w[e] || []).some((q) => q >= 0 && this.k[q] === "drop")) return false; // a generator of the program itself
     const given = this.p[e].slice(1).filter((q) => q >= 0);
     return !given.length || !given.every((q) => this.isConstant(q) && this.k[q] !== "def" && this.k[q] !== "import");
   }

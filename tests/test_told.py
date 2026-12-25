@@ -275,6 +275,21 @@ CASES = {
         "last 4",
         ["last = 4", "line 6, round 3: async for t in ticks()", "t = 4", "2 * 2 gave 4"],
     ),
+    "nothing passes": (
+        "xs = [1, 2]\nfound = [x for x in xs if x > 5]\nprint('found', len(found))\n",
+        "found 0",
+        ["found = []", "nothing got through, because `x > 5` was False, 2 times"],
+    ),
+    "nothing given": (
+        "def big(xs):\n    for x in xs:\n        if x > 5:\n            yield x\nprint(sum(big([1, 2])))\nprint(next((x for x in [3] if x < 0), 'none'))\n",
+        "none",
+        ["nothing got through, because `x < 0` was False", "!nothing to go through"],
+    ),
+    "nothing summed": (
+        "def big(xs):\n    for x in xs:\n        if x > 5:\n            yield x\nprint(sum(big([1, 2])))\n",
+        "0",
+        ["nothing got through, because `x > 5` was False on line 3, 2 times", "!does not see"],
+    ),
     "file written and read": (
         "import os\nwith open('n.txt', 'w') as f:\n    f.write(str(len('abc') + 4) + '\\n')\nwith open('n.txt') as f:\n    n = int(f.read())\n"
         "os.remove('n.txt')\nprint('n is', n)\n",

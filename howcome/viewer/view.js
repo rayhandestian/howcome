@@ -614,9 +614,16 @@ function mount(root, data, options = {}) {
       const t = T.source(nd).replace(/\s+/g, " ");
       if (t !== code && t.length < 90) li.append(h("code", { class: "vals" }, t, h("i", {}, " gave "), chip(e, "on", () => {}, T.show(e, 60))));
     }
+    const sieved = T.sieved(step);
+    if (sieved) {
+      const [g, n] = sieved;
+      const { text, tail } = condition(g);
+      const there = T.node(g).l0 === nd.l0 ? "" : ` on ${where(T.node(g)).replace(/^Line/, "line")}`;
+      li.append(h("p", { class: "because" }, "nothing got through, because ", chip(g, "why", () => turn(i, g, true), text), ` ${tail}${there}${n > 1 ? `, ${n} times` : ""}`));
+    }
     for (const { e } of step.path) {
       if (T.x[e] && T.x[e].absent && T.p[e][1] >= 0) li.append(h("p", { class: "note" }, "There is no ", chip(T.p[e][1], "", () => turn(i, T.p[e][1]), T.show(T.p[e][1])), " in it", T.x[e].absent === 1 ? "." : [", but there is ", h("code", {}, T.x[e].absent), "."]));
-      if (T.x[e] && T.x[e].el && !T.x[e].el.length) li.append(h("p", { class: "note" }, "There was nothing to go through."));
+      if (!sieved && T.x[e] && T.x[e].el && !T.x[e].el.length) li.append(h("p", { class: "note" }, "There was nothing to go through."));
       const used = (T.w[e] || []).find((q) => q >= 0 && T.k[q] === "used");
       if (used !== undefined) li.append(h("p", { class: "note" }, "It was used up by then: ", where(T.node(used)).replace(/^Line/, "line"), " had gone through all of it."));
     }

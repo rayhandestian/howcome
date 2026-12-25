@@ -186,7 +186,11 @@ def thin_out():
     ST.thin = True
     sweep()
     for o in gc.get_objects():
-        if type(o) is list and len(o) == 10 and type(o[K]) is str and type(o[P]) is tuple:
+        if type(o) is not list or len(o) != 10 or type(o[K]) is not str:
+            continue
+        if o[K] == "drop" and type(o[P]) is list:
+            o[P].clear()
+        elif type(o[P]) is tuple:
             if type(o[T]) is int and type(o[N]) is int:
                 o[W] = None
                 if o[S] is not None and o[K] == "call":
@@ -2052,7 +2056,10 @@ class Frame:
         v = self.v
         for k, kn in names:
             old = v.get(k)
-            if old is not None:
+            if k == "yield":
+                if old is not None and g is not None:
+                    old.append(g)
+            elif old is not None:
                 v[k] = [kn, "kept", (), old, old[V], g, None, tick(), old[E], None]
         for o, (name, kn) in zip(objs, attrs):
             a = attrs_of(o)
@@ -2257,6 +2264,9 @@ class Frame:
         if fn.gen:
             c = STARTS.pop(id(getframe(1)), None)
             f.own = c.ev if c is not None else None
+            if c is not None and not ST.full:
+                left_out = f.v["yield"] = []
+                c.ev[W] = (*(c.ev[W] or ()), [c.ev[N], "drop", left_out, None, None, None, None, tick(), None, None])
         else:
             c = ST.pend
             ST.pend = None
@@ -2478,7 +2488,7 @@ class Frame:
         ST.lr = None
         ev = [nid, "test", evs, None, r, self.cs[d - 1], None, tick(), None, None]
         self.cs[d] = self.ctl = ev
-        if not r:
+        if not r and not ST.full:
             self.drop.append(ev)
         return r
 
@@ -2499,7 +2509,8 @@ class Frame:
     def cg(self, nid, v):
         g = self.gs.pop()
         o, e, _ = g.it0
-        g.own = [nid, "gen", (e,), None, Snap(("generator", -1, ())), self.ctl, None, tick(), None, (current(o),)]
+        left_out = [nid, "drop", g.drop, None, None, None, None, tick(), None, None]  # g.drop will still grow
+        g.own = [nid, "gen", (e,), None, Snap(("generator", -1, ())), self.ctl, None, tick(), None, (current(o), left_out)]
         self.s.append(g.own)
         GENS[id(v)] = weakref.ref(v, lambda _, i=id(v): GENS.pop(i, None)), g
         return v

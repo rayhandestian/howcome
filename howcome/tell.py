@@ -777,11 +777,16 @@ class Tale:
                     res.append(f"{pad}{re.sub(chr(10) + ' *', ' ', self.source(nd))} gave {paint(self.show(e0), '33')}")
                 elif filled and filled != code:
                     res.append(f"{pad}{filled}")
+            sieved = self.sieved(s)
+            if sieved:
+                t, n = sieved
+                where = "" if self.node(t).l0 == nd.l0 else f" on {at(self.node(t))}"
+                res.append(f"{pad}{paint(f'nothing got through, because {self.test_words(t)}{where}' + (f', {n} times' if n > 1 else ''), '35')}")
             for x in s["path"]:
                 if self.x[x[0]].__class__ is dict and "absent" in self.x[x[0]] and self.p[x[0]][1] >= 0:
                     near = self.x[x[0]]["absent"]
                     res.append(f"{pad}there is no {paint(self.show(self.p[x[0]][1]), '33')} in it" + (f", but there is {near}" if near != 1 else ""))
-                if self.x[x[0]].__class__ is dict and self.x[x[0]].get("el") == []:
+                if not sieved and self.x[x[0]].__class__ is dict and self.x[x[0]].get("el") == []:
                     res.append(f"{pad}there was nothing to go through")
                 used = next((q for q in self.w[x[0]] or () if q >= 0 and self.k[q] == "used"), None)
                 if used is not None:
@@ -845,6 +850,8 @@ class Tale:
 
     def opaque(self, e):
         """Whether there is more to a call than the constants it was given."""
+        if any(q >= 0 and self.k[q] == "drop" for q in self.w[e] or ()):
+            return False  # a generator of the program itself
         given = [q for q in self.p[e][1:] if q >= 0]
         return not given or not all(self.constant(q) and self.k[q] not in ("def", "import") for q in given)
 
@@ -875,6 +882,31 @@ class Tale:
             if self.k[p[0]] in ("put", "yield") and c >= 0 and self.k[c] == "test" and self.node(c).kind in ("test", "call") and self.condition(c):
                 return c
         return -1
+
+    def sieved(self, step):
+        """The test that let nothing through, if that is why something in this step came out empty, and how often."""
+        for p in step["path"]:
+            e = p[0]
+            empty = self.empty(e)
+            for q in (e, *self.p[e]):
+                w = [r for r in self.w[q] or () if r >= 0] if q >= 0 else []
+                if self.k[q] in ("listcomp", "setcomp", "dictcomp"):
+                    left = [r for r in w if self.k[r] == "test"] if self.empty(q) else []
+                else:
+                    d = next((r for r in w if self.k[r] == "drop"), -1)
+                    left = [r for r in self.p[d] if r >= 0 and self.k[r] == "test"] if empty and d >= 0 else []
+                if left:
+                    return left[-1], sum(1 for r in left if self.n[r] == self.n[left[-1]])
+        return None
+
+    def empty(self, e):
+        """Whether nothing is in it, or it is what was asked for in case there is nothing."""
+        x, t = self.x[e], self.text(e)
+        if x.__class__ is dict and x.get("el") == []:
+            return True
+        if self.k[e] == "call" and self.node(e).label in ("next", "max", "min") and self.s[e] >= 0:
+            return self.s[e] in self.p[e][2:]
+        return t == "" if self.t[e] == 1 else t in ("[]", "()", "{}", "set()", "frozenset()", "deque([])")
 
     def origins(self, step, told):
         """Where the object came from that a value was read from: who sorted, picked or shared it. [(how, event, source)]"""

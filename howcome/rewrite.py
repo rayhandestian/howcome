@@ -989,7 +989,7 @@ class Rewriter:
     def s_Return(self, s):
         f = self.func
         if s.value is None and (getattr(f, "hc_async_gen", False) or getattr(f, "hc_gen", False)):
-            return [s]
+            return self.skip(({"yield": s}, {}), None, s) + [s]  # nothing more will come
         nd = self.node(s, "return")
         nd.info = isinstance(f, ast.AsyncFunctionDef)
         self.begin(nd)
@@ -1110,6 +1110,8 @@ class Rewriter:
                 for c in ast.walk(e):
                     if isinstance(c, ast.NamedExpr):
                         names.setdefault(c.target.id, s)
+                    elif isinstance(c, (ast.Yield, ast.YieldFrom)):
+                        names.setdefault("yield", s)  # what a generator gives is noted like a variable
                     elif isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr in MUTATORS:
                         v = c.func.value
                         if isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name):
@@ -1127,7 +1129,7 @@ class Rewriter:
             attrs = {k: s for k, s in attrs.items() if k not in instead[1]}
         info = []
         for name, s in names.items():
-            k = self.key(name)
+            k = name if name == "yield" else self.key(name)
             if k is not None:
                 info.append((k, self.node(s, kind, name).id))
         objs, ainfo = [], []
