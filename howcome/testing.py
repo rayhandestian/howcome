@@ -30,7 +30,11 @@ def remember(e):
         return
     if not ev[N] or not text or len(text) > 20_000:
         return
-    m = message(e, ev, text)
+    heard(text, message(e, ev, text))
+
+
+def heard(text, m):
+    """Notes a text with its event, to recognise its lines when somebody writes them later."""
     at = 0
     for line in text.split("\n"):
         core = line.strip()

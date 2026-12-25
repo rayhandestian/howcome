@@ -57,12 +57,12 @@ CASES = {
     "list grows": (
         "import statistics\nxs = []\nfor v in (3, 9, 4):\n    xs.append(v)\nprint(statistics.median(xs))\n",
         "4",
-        ["xs.append(v)", "the last of 3 changes to it by then, on line 4", "v = 4"],
+        ["xs.append(v)", "the last of 3 changes of its size by then, on line 4", "v = 4"],
     ),
     "how many": (
         "words = 'a b c'.split()\nseen = set()\nfor w in words:\n    seen.add(w)\nprint(len(seen))\n",
         "3",
-        ["seen.add(w)", "the last of 3 changes to it by then, on line 4"],
+        ["seen.add(w)", "the last of 3 changes of its size by then, on line 4"],
     ),
     "in a dictionary": ("d = {}\nd['a'] = 1\nprint('a' in d)\n", "True", ["'a' in {'a': 1}", "line 2: d['a'] = 1"]),
     "largest addend": (
@@ -144,6 +144,103 @@ CASES = {
         "from decimal import Decimal\nCENT = Decimal('0.01')\nprice = Decimal('2.505')\nprint(price.quantize(CENT))\n",
         "2.50",
         ["price = Decimal('2.505')", "!CENT = Decimal"],
+    ),
+    "sorted as text": (
+        "rows = [{'who': 'ana', 'start': '3/1'}, {'who': 'ben', 'start': '11/2'}]\nrows.sort(key=lambda r: r['start'])\nprint('oldest:', rows[0]['who'])\n",
+        "ben",
+        ["line 2 put rows[0] there: rows.sort(key=lambda r: r['start'])", "line 1: rows"],
+    ),
+    "chosen": (
+        "people = [('ann', 3), ('bob', 9)]\nbest = max(people, key=lambda p: p[1])\nprint(best[0])\n",
+        "bob",
+        ["line 2 chose best: best = max(people, key=lambda p: p[1])"],
+    ),
+    "chosen by a test": (
+        "best = ('none', 0)\nfor name, age in [('ann', 3), ('bob', 9), ('cid', 4)]:\n    if age > best[1]:\n        best = (name, age)\nprint(best[0])\n",
+        "bob",
+        ["line 4 set best: best = (name, age), because `age > best[1]` was True", "name = 'bob'"],
+    ),
+    "missing key": (
+        "stock = {'nut': 7}\nwanted = 'Nut'\nprint(stock.get(wanted, 0))\n",
+        "0",
+        ["there is no 'Nut' in it, but there is 'nut'", "line 2: wanted = 'Nut'"],
+    ),
+    "used up": (
+        "g = (i * i for i in range(3))\nprint(sum(g))\nprint('again', sum(g))\n",
+        "again 0",
+        ["there was nothing to go through", "it was used up by then: line 2 had gone through all of it"],
+    ),
+    "all": (
+        "words = ['three', 'one', 'seven']\nprint(all(len(w) > 3 for w in words))\n",
+        "False",
+        ["3 > 3 gave False", "len('one') gave 3"],
+    ),
+    "filtered": ("print([x for x in range(10) if x % 2])\n", "7", ["picked because `x % 2` was True"]),
+    "asked its own class": (
+        "class B:\n    def __init__(self, xs): self.xs = xs\n    def __contains__(self, x): return x in self.xs\nb = B([1, 9])\nprint(9 in b)\n",
+        "True",
+        ["line 3: return x in self.xs", "return 9 in [1, 9]"],
+    ),
+    "same list twice": (
+        "m = [[0] * 2] * 3\nm[0][1] = 5\nprint(m[2][1])\n",
+        "5",
+        ["m[2] is shared: line 1 put the same one in several places: m = [[0] * 2] * 3", "m[0][1] = 5"],
+    ),
+    "shared default": (
+        "def add(x, cart=[]):\n    cart.append(x)\n    return cart\nadd('a')\nprint(len(add('b')))\n",
+        "2",
+        ["add('b') is the default on line 1, which was made once and is shared by all calls"],
+    ),
+    "not empty any more": (
+        "def f(goal):\n    path = []\n    while goal:\n        path.append(goal)\n        goal -= 1\n    return path[::-1]\nif f(3) is None:\n    print('no')\nelse:\n    print('steps')\n",
+        "steps",
+        ["return [1, 2, 3]", "path.append(goal)", "!path = []"],
+    ),
+    "the test that mattered": (
+        "error = 'none'\nleft = 3\nwhile left > 0:\n    left -= 1\n    if left == 5:\n        error = 'stuck'\nprint(error)\n",
+        "none",
+        ["line 6 did not change it, because `left == 5` was False on line 5, 3 times"],
+    ),
+    "break": (
+        "found = None\nfor i, x in enumerate([4, 20, 3]):\n    if x > 10:\n        found = i\n        break\nprint(found)\n",
+        "1",
+        ["only because `x > 10` was True", "i = 1", "!could have changed"],
+    ),
+    "its own round": (
+        "rows = [{'score': ''}, {'score': '7'}]\nfor row in rows:\n    if not row['score']:\n        continue\n    print(int(row['score']))\n",
+        "7",
+        ["because `not row['score']` was False", "!was True"],
+    ),
+    "number before word": ("d = {'a': 1 + 1}\nprint(d)\n", "'a': 2", ["How come 2?"]),
+    "two of the same": (
+        "a = {'x': 1, 'y': [1, 2]}\nb = {'x': 1, 'y': [1, 3]}\nprint(a == b)\n",
+        "False",
+        ["{'x': 1, 'y': [1, 2]} == {'x': 1, 'y': [1, 3]}"],
+    ),
+    "reduce": (
+        "import functools\nprint(functools.reduce(lambda a, b: a * b, [2, 3, 7]))\n",
+        "42",
+        ["6 * 7", "2 * 3"],
+    ),
+    "changed field": (
+        "from dataclasses import dataclass\n@dataclass\nclass Item:\n    name: str\n    qty: int\na = Item('nut', 22)\na.qty += 100\nprint(a)\n",
+        "122",
+        ["line 7: a.qty += 100", "22 += 100"],
+    ),
+    "which element": (
+        "import itertools\nxs = [\n    101,\n    102,\n    103,\n    104,\n    105,\n    106,\n]\nprint(list(itertools.pairwise(xs))[2])\n",
+        "103",
+        ["«103»"],
+    ),
+    "from a set": (
+        "ids = [\n    1,\n    2,\n    3,\n    4,\n    5,\n]\nlate = {5: 'eli', 4: 'max'}\nprint(set(ids) - {1, 2} - late.keys())\n",
+        "3",
+        ["«3»"],
+    ),
+    "asserts": (
+        "def f(n):\n    assert n > 2, 'small'\n    return n * 2\nassert f(3) == 6\nprint('fine')\n",
+        "fine",
+        ["only because `assert f(3) == 6` held"],
     ),
 }  # fmt: skip
 

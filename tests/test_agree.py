@@ -42,7 +42,7 @@ console.log(JSON.stringify({ found: found && [found.a, found.b, found.e], answer
     steps: steps.map((s) => [
       s.kind, s.root, s.because ? (s.left ? 2 : 1) : 0, s.because ? s.of : -1, (s.kept ?? []).length,
       s.kind === "input" ? "" : t.pieces(s.root).map((q) => q.text).join(""),
-      t.brief(t.nodes[t.node(s.root).stmt]), (t.excerpt(s) ?? []).join(""), t.inner(s), t.times(s.path[0].e), t.fills(s.root).n,
+      t.brief(t.nodes[t.node(s.root).stmt]), (t.excerpt(s) ?? []).join(""), t.inner(s), t.times(s.path[0].e), t.fills(s.root).n, t.filter(s), t.origins(s).map((o) => [o.how, o.q, o.who]),
     ]),
     runs: t.runs(steps),
   };
@@ -98,7 +98,7 @@ def compare(trace, tmp_path, text=None):
             [s["kind"], s["root"], s["because"], s["of"] if s["because"] else -1, len(s["kept"]),
              "" if s["kind"] == "input" else "".join(q if q.__class__ is str else q[1] for q in tale.pieces(s["root"])),
              tale.brief(tale.nodes[tale.node(s["root"]).stmt]), "".join(tale.excerpt(s) or ()), tale.inner(s),
-             tale.times(s["path"][0][0]), tale.fills(s["root"])[0]]
+             tale.times(s["path"][0][0]), tale.fills(s["root"])[0], tale.filter(s), [list(o) for o in tale.origins(s, set())]]
             for s in steps
         ]  # fmt: skip
         assert js["steps"] == mine

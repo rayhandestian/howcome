@@ -27,6 +27,7 @@ and never answers with a stale origin.
 import gc
 import itertools
 import operator
+import re
 import sys
 import types
 import weakref
@@ -49,6 +50,7 @@ FUNCTION = types.FunctionType
 METHOD = types.MethodType
 MODULE = types.ModuleType
 FRAME = types.FrameType
+GENERATOR = types.GeneratorType
 BUILTIN = types.BuiltinFunctionType
 HERE = __file__.rpartition("/")[0] if "/" in __file__ else __file__.rpartition("\\")[0]
 
@@ -94,6 +96,7 @@ ST = State()
 SH = {}  # id of a container -> Shadow
 ATTR = {}  # id of an object -> [reference, {attribute: (value, event)}]
 MODF = {}  # id of a module -> its Frame
+DONE = {}  # id of a generator that has run out -> (reference, event of the loop that used it up)
 STARTS = {}  # id of a generator's Python frame -> the call that made it
 CACHES = {}  # (id of an lru_cache function, arguments) -> event
 NOKW = {}
@@ -209,13 +212,18 @@ def snap(v, depth=1):
     return f(v, depth)
 
 
-def glance(x):
+def glance(x, depth=1):
     """An even smaller picture, for things inside other things."""
     t = type(x)
     if t in ATOM:
         return x
     if t is list or t is tuple or t is set or t in DICTS:
-        return Snap(("dict" if t in DICTS else t.__name__, len(x), ()))
+        n = len(x)
+        if n > 3 or n and depth <= 0:
+            return Snap(("dict" if t in DICTS else t.__name__, n, ()))
+        if t in DICTS:
+            return Snap(("dict", n, [(glance(k, 0), glance(v, 0)) for k, v in list(x.items())]))
+        return Snap((t.__name__, n, [v if type(v) in ATOM else glance(v, 0) for v in list(x)]))
     f = SNAPS.get(t)
     if f is None:
         f = SNAPS[t] = snapper(t)
@@ -284,6 +292,8 @@ def snapper(t):
         if issubclass(t, tuple) and t.__iter__ is tuple.__iter__ and hasattr(t, "_fields"):
             return lambda v, depth: Snap((name, -1, list(zip(t._fields, map(glance, v))) if depth else ()))
     small = Snap((name, -1, ()))
+    if "__hc0__" not in getattr(sys.modules.get(getattr(t, "__module__", None)), "__dict__", ()) and not hasattr(t, "__dataclass_fields__"):
+        return lambda v, depth: small  # the insides of a library's objects say little
     get = object.__getattribute__
     for c in getattr(t, "__mro__", None) or ():
         if "__dict__" in c.__dict__ and type(c.__dict__["__dict__"]) is property:
@@ -583,14 +593,26 @@ def fresh(e, o):
         d = attrs_of(o)
         if d and "*" in d:
             return whole(o, e, e[N], None)
-    v, cur, t = snap(o), current(o), e
-    while t[K] == "kept":  # that it was not replaced does not mean it stayed the same
-        t = t[S]
-    if cur is not None and cur[K] == "mut" and cur[T] > t[T]:
-        return [e[N], "now", (), e, v, None, None, tick(), None, (cur,)]
+    v = snap(o)
+    n = grown(e, o, v)
+    if n is not e:
+        return n
     if v == e[V] or v[0] == "=":
         return e
     return [e[N], "now", (), e, v, None, None, tick(), e[E], None]
+
+
+def grown(e, o, v=None):
+    """The part of fresh() that costs next to nothing: whether something was added to or taken from a container."""
+    cur = current(o)
+    if cur is None or cur[K] != "mut" or e is None:
+        return e
+    t = e
+    while t[K] == "kept":  # that it was not replaced does not mean it stayed the same
+        t = t[S]
+    if cur[T] <= t[T]:
+        return e
+    return [e[N], "now", (), e, v or snap(o), None, None, tick(), None, (cur,)]
 
 
 def fresh_all(evs, vals, first=0):
@@ -692,6 +714,8 @@ def invoke(ev, fn, args, kw, aevs, kevs=NOKW, self_=None, sev=None, ctor=False):
         if lr[0] is r and not ctor:
             ev[S] = lr[1]
             return r
+        if type(r) is bool:  # such as a != b, answered by an __eq__ of the program
+            ev[W] = (ev[W] or ()) + (lr[1],)
     if ev[S] is None and not ctor:
         enrich(ev, r, c)
     return r
@@ -712,6 +736,26 @@ def text_parts(r, args, aevs):
             i = a.find(r)
             if i >= 0 and (len(r) > 1 or a.count(r) == 1):
                 return [(0, len(r), e, i)]
+    return None
+
+
+def woven(r, args, aevs, at=0):
+    """The parts of a text that has the words of an argument in the same order, but other space between them:
+    wrapped, indented, or filled."""
+    for a, e in zip(args, aevs):
+        if type(a) is not str or e is None or len(a) < 8:
+            continue
+        parts, i, n, total = [], at, 0, 0
+        for m in WORDS.finditer(r):
+            total += 1
+            w = m.group()
+            j = a.find(w, i, i + 200 + len(w))
+            if j >= 0:
+                parts.append((m.start(), m.end(), e, j))
+                i = j + len(w)
+                n += 1
+        if n > 1 and n >= 0.8 * total:
+            return parts
     return None
 
 
@@ -736,6 +780,7 @@ def text_made_of(r, args, aevs):
     return sorted(parts, key=lambda p: p[0]) or None
 
 
+WORDS = re.compile(r"\S+")
 HANDED = frozenset("result get get_nowait gather wait_for run map as_completed".split())
 
 
@@ -761,6 +806,9 @@ def enrich(ev, r, c):
             ev[S] = gave(ev, r)
         return
     args, aevs = c.args, c.aevs
+    if c.kw:
+        args = (*args, *c.kw.values())
+        aevs = (*aevs, *[c.kevs.get(k) for k in c.kw])
     if t is str:
         for a, e in zip(args, aevs):
             if a is r and e is not None:
@@ -772,7 +820,7 @@ def enrich(ev, r, c):
             if e is not None:
                 ev[S] = e
             elif len(r) < 10_000:
-                parts = text_made_of(r, args, aevs)
+                parts = woven(r, args, aevs) or text_made_of(r, args, aevs)
                 if parts:
                     at = 0
                     ev[X] = []
@@ -798,9 +846,10 @@ def enrich(ev, r, c):
                 if type(x) is str:
                     if text is not None and x:
                         j = text[0].find(x, at)
-                        if j >= 0:
-                            e = [ev[N], "str", (ev,), None, x, ev[C], [(0, len(x), text[1], j)], tick(), None, None]
-                            at = j + len(x)
+                        ps = [(0, len(x), text[1], j)] if j >= 0 else woven(x, text[:1], text[1:], at)
+                        if ps:
+                            e = [ev[N], "str", (ev,), None, x, ev[C], ps, tick(), None, None]
+                            at = ps[-1][3] + ps[-1][1] - ps[-1][0]
                 elif type(x) not in NUM and x is not None:
                     e = c.find(x)
                 if e is None and type(x) is not list:
@@ -1024,11 +1073,18 @@ def it_file(o, ev, F, nid):
 def it_other(it, ev, F, nid):
     """Generators and iterators of any other kind."""
     i = 0
+    gen = type(it) is GENERATOR
+    if gen and it.gi_frame is None and ev is not None:
+        d = DONE.get(id(it))
+        if d is not None and d[0]() is it:
+            ev[W] = (ev[W] or ()) + (d[1],)
     while True:
         ST.ly = ST.lr = None
         try:
             v = next(it)
         except StopIteration:
+            if gen and i:
+                DONE[id(it)] = weakref.ref(it), [nid, "used", (), None, None, None, None, tick(), None, None]
             return
         ly, lr = ST.ly, ST.lr
         ST.lr = None
@@ -1175,6 +1231,7 @@ class Frame:
         "le",
         "li",
         "lq",  # loop: value, its event, round, event of the iterable
+        "how",  # how its last round ended
         "acc",
         "keys",
         "drop",
@@ -1394,6 +1451,10 @@ class Frame:
     def su(self, nid, o, k):
         nd = NODES[nid]
         evs = nd.kids(self)
+        if type(o) not in ATOM:
+            e = grown(evs[0], o)
+            if e is not evs[0]:
+                evs = (e, *evs[1:])
         ev = [nid, "sub", evs, None, None, self.ctl, None, tick(), None, None]
         r = getitem(ev, o, k, evs)
         ev[V] = snap(r)
@@ -1402,6 +1463,8 @@ class Frame:
 
     def sl(self, nid, o, lo, hi, st):
         evs = NODES[nid].kids(self)
+        if type(o) not in ATOM:
+            evs = (grown(evs[0], o), *evs[1:])
         ev = [nid, "slice", evs, None, None, self.ctl, None, tick(), None, None]
         r = getslice(ev, o, slice(lo, hi, st), evs)
         ev[V] = snap(r)
@@ -1431,6 +1494,10 @@ class Frame:
                 evs = flat
                 break
         t = type(r)
+        if t is tuple or t is list:
+            evs = fresh_all(evs, r)
+            if len(ev[P]) == len(evs):
+                ev[P] = tuple(evs)
         if t is tuple:
             ev[E] = tuple(evs)
         elif t is list:
@@ -1475,7 +1542,7 @@ class Frame:
                 return (str(f) if q is None else q if m in (None, "builtins") else f"{m}.{q}") + "()", names
         return "function", set()
 
-    def sc(self, nid, v):
+    def sv(self, nid, v):
         """A * argument of a call."""
         t = type(v)
         if t is not list and t is not tuple and not iterable(t):
@@ -1937,20 +2004,22 @@ class Frame:
 
     def it(self, nid, o):
         nd = NODES[nid]
-        evs = nd.kids(self)
-        e = evs[0]
+        e = grown(nd.kids(self)[0], o)
         i = 0
-        c = self.ctl
+        c = self.how = self.ctl
         for self.lx, self.le in pairs(o, e, self, nid):
             self.li = i
             self.lq = e
             yield self.lx
             i += 1
-        w = (current(o),) if self.ctl is c else (current(o), self.ctl)
+            self.how = self.ctl  # how the round ended
+            self.ctl = c  # the next element is not found because of that
+        w = (current(o),) if self.how is c else (current(o), self.how)
         self.ctl = [nid, "end", (e,), None, i, c, None, tick(), None, w]
 
     def ia(self, nid, o):
         self.lq = NODES[nid].kids(self)[0]
+        self.how = self.ctl
         self.li = 0
         self.le = None
         self.lx = None
@@ -1962,7 +2031,7 @@ class Frame:
         x, e = self.lx, self.le
         n = tick()
         c = self.cs[d - 1]
-        w = (self.ctl,) if brk and self.ctl is not c else None
+        w = (self.how,) if brk and self.how is not c else None
         if n > ST.check:
             housekeep(n)
         if ST.full:
@@ -2081,7 +2150,9 @@ class Frame:
             attrs_of(cls, True).update(d)
 
     def dv(self, fid, name, v):
-        FUNCS[fid].defaults[name] = self.s.pop()
+        e = self.s.pop()
+        fn = FUNCS[fid]
+        fn.defaults[name] = e and aliased([fn.params[fn.keys.index(name)], "", (), None, None, self.ctl], v, e)
         return v
 
     def enter(self, fid, params):
@@ -2252,7 +2323,7 @@ class Frame:
 
     def sub(self, nid, o):
         """The frame of a comprehension. Its first iterable was evaluated outside, as in Python."""
-        e = self.s.pop()
+        e = grown(self.s.pop(), o)
         g = Frame(self.m, self.ctl)
         g.acc = []
         g.keys = []
@@ -2267,7 +2338,7 @@ class Frame:
         return self.rounds(self.it0[2], self.it0[1])
 
     def i1(self, nid, d, o):
-        e = self.s.pop()
+        e = grown(self.s.pop(), o)
         return self.rounds(pairs(o, e, self, nid), e)
 
     def rounds(self, them, e):
@@ -2574,7 +2645,7 @@ def changed(o, ev, evs):
         return
     d = attrs_of(o, True)
     old = d.get("*")
-    e = [ev[N], "mut", tuple(evs), None, None, ev[C], None, tick(), None, (old[1],) if old else None]
+    e = [ev[N], "mut", tuple(evs), None, None, ev[C], ("foreign",), tick(), None, (old[1],) if old else None]
     d["*"] = (None, e)
 
 
@@ -2603,6 +2674,10 @@ def call_method(F, ev, o, name, a, k, aevs, kevs, oe, fn=None):
             if type(r) in STARTED:
                 started(r, ev, a, k, aevs, kevs, f.__self__, oe)
             return r
+    if ft is BUILTIN and is_a(o, type):
+        m = MODELS.get(f)
+        if m is not None:
+            return m(F, ev, f, a, k, aevs, kevs)
     if ft is BUILTIN or ft is METHOD:
         w = whole(o, oe, ev[N], F.ctl)
         r = opaque(F, ev, f, a, k, aevs, kevs, o, oe)
@@ -2742,6 +2817,13 @@ def unknown(ev, o, e):
         ev[W] = (ev[W] or ()) + (whole(o, e, ev[N], ev[C]),)
 
 
+def aliased(ev, x, e):
+    """The event of an object that is now in several places at once, if that could make a difference."""
+    if e is None or type(x) in ATOM or type(x) is tuple:
+        return e
+    return [ev[N], "alias", (e,), e, e[V], ev[C], None, tick(), e[E], None]
+
+
 def getslice(ev, o, k, evs):
     t = type(o)
     if t is str:
@@ -2775,10 +2857,12 @@ def getslice(ev, o, k, evs):
 def binary(ev, fn, sym, a, b, evs, F, inplace=False):
     """An operator on anything but two numbers."""
     ta, tb = type(a), type(b)
+    if (ta in VIEWS or tb in VIEWS) and sym in "&|-^" and ta in SETS and tb in SETS:
+        return join_sets(ev, fn, a, b, evs)
     if ta not in PLAIN or tb not in PLAIN:
         r = invoke(ev, fn, (a, b), NOKW, evs, NOKW, a, evs[0])
-        if sym in TESTS and ev[S] is not None and sym in ("in", "not in"):
-            ev[S] = None
+        if sym in ("in", "not in") and ev[S] is not None:
+            ev[S], ev[W] = None, (ev[W] or ()) + (ev[S],)
         elif ev[S] is None and ta not in PLAIN and sym in ("==", "!="):
             wa, wb = whole(a, evs[0], ev[N], ev[C]), whole(b, evs[1], ev[N], ev[C])
             ev[W] = (wa, wb)
@@ -2833,6 +2917,8 @@ def binary(ev, fn, sym, a, b, evs, F, inplace=False):
         if ta in (list, tuple) or tb in (list, tuple):
             seq, se, times = (a, evs[0], b) if ta in (list, tuple) else (b, evs[1], a)
             es = all_elems(seq, se)
+            if times.__class__ is int and times > 1:
+                es = [aliased(ev, x, e) for x, e in zip(seq, es)]
             r = fn(a, b)
             if type(times) in (int, bool):
                 if type(r) is list:
@@ -2857,20 +2943,24 @@ def binary(ev, fn, sym, a, b, evs, F, inplace=False):
             ev[W] = (whole(a, evs[0], ev[N], ev[C]), whole(b, evs[1], ev[N], ev[C]))
         return r
     elif ta in (set, frozenset) or ta in DICTS or tb in (set, frozenset):
-        ea, eb = known(a), known(b)
-        r = fn(a, b)
-        if is_a(r, (set, frozenset, dict)) and type(r) in PLAIN:
-            merged = dict(ea)
-            if sym == "|" and ta in DICTS:
-                merged.update(eb)
-            else:
-                for h, e in eb.items():
-                    merged.setdefault(h, e)
-            keep = {hk(x) for x in r}
-            SH[id(r)] = Shadow(r, None, {h: e for h, e in merged.items() if h in keep}, ev)
-            ev[W] = (whole(a, evs[0], ev[N], ev[C], 1), whole(b, evs[1], ev[N], ev[C], 1))
-        return r
+        return join_sets(ev, fn, a, b, evs, sym == "|" and ta in DICTS)
     return fn(a, b)
+
+
+VIEWS = {type({}.keys()), type({}.items())}
+SETS = VIEWS | {set, frozenset}
+
+
+def join_sets(ev, fn, a, b, evs, later=False):
+    """a | b, a & b and so on: every element of the result comes from one of the two. With `later`, from b if it can."""
+    ea, eb = known(a), known(b)
+    r = fn(a, b)
+    if type(r) in PLAIN and is_a(r, (set, frozenset, dict)):
+        merged = {**ea, **eb} if later else {**eb, **ea}
+        keep = {hk(x) for x in r}
+        SH[id(r)] = Shadow(r, None, {h: e for h, e in merged.items() if h in keep}, ev)
+        ev[W] = (whole(a, evs[0], ev[N], ev[C], 1), whole(b, evs[1], ev[N], ev[C], 1))
+    return r
 
 
 TESTS = frozenset(("==", "!=", "<", "<=", ">", ">=", "in", "not in", "is", "is not"))

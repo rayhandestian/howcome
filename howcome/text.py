@@ -8,7 +8,9 @@ as a whole, written out (a number, say).
 
 import re
 import string
-from collections import defaultdict, deque
+import sys
+import types
+from collections import Counter, OrderedDict, defaultdict, deque, namedtuple
 
 from . import runtime as rt
 from .runtime import (
@@ -51,6 +53,19 @@ def repr_of(v, ev, F, nid, depth=0):
     if t in ATOM:
         r = repr(v)
         return r, [(0, len(r), ev, -1)]
+    parts = spelled(v, ev) if t not in (list, tuple, set, frozenset, dict) else None
+    if parts:
+        ps, n, out = [], 0, []
+        for p in parts:
+            if type(p) is not str:
+                p, inner = repr_of(p[0], p[1] if p[1] is not None else ev, F, nid, depth + 1)
+                ps += shift(inner, n)
+            elif p:
+                ps.append((n, n + len(p), ev, -1))
+            out.append(p)
+            n += len(p)
+        r = repr(v)
+        return r, ps if "".join(out) == r else [(0, len(r), ev, -1)]
     if depth < 20 and (t in (list, tuple, set, frozenset) or t is dict) and len(v) < 20_000:
         if t is dict:
             left, right = "{", "}"
@@ -97,6 +112,67 @@ def repr_of(v, ev, F, nid, depth=0):
     return r, [(0, len(r), e, 0)]
 
 
+def spelled(v, ev, depth=0):
+    """How the standard library writes out its own kinds of objects and dataclasses:
+    a list of texts and (value, event), or None if it cannot be told without running code of the program."""
+    t = type(v)
+    if depth > 6 or not isinstance(t, type):
+        return None
+    pairs_, name = None, t.__name__
+    if t is OrderedDict or t is Counter or t is defaultdict:
+        items = v.most_common() if t is Counter else list(v.items())
+        if not v and t is not defaultdict:
+            return [name + "()"]
+        out = [f"defaultdict({v.default_factory!r}, {{" if t is defaultdict else name + ("([" if t is OrderedDict and OLD else "({")]
+        for i, (k, x) in enumerate(items):
+            old = t is OrderedDict and OLD
+            out += [", " * (i > 0) + "(" * old, (k, key_event(v, k)), ", " if old else ": ", (x, dict_get(v, k, x)), ")" * old]
+        out.append("])" if t is OrderedDict and OLD else "})")
+    elif t is deque:
+        out = ["deque(["]
+        for i, (x, e) in enumerate(zip(v, all_elems(v, ev))):
+            out += [", " * (i > 0), (x, e)]
+        out.append("])" if v.maxlen is None else f"], maxlen={v.maxlen})")
+    elif t is types.SimpleNamespace:
+        pairs_, name = [(k, x, rt.attr_event(v, k, x)) for k, x in vars(v).items()], "namespace"
+    elif "__dataclass_fields__" in t.__dict__ and getattr(unwrapped(t.__repr__), "co_filename", "") == "<string>":
+        name = t.__qualname__
+        pairs_ = [(f.name, getattr(v, f.name), None) for f in t.__dataclass_fields__.values() if f.repr and f._field_type.name == "_FIELD"]
+        pairs_ = [(n, x, rt.attr_event(v, n, x)) for n, x, _ in pairs_]
+    elif issubclass(t, tuple) and "_fields" in t.__dict__ and getattr(unwrapped(t.__repr__), "co_filename", "") == NAMEDTUPLE:
+        pairs_ = list(zip(t._fields, v, all_elems(v, ev)))
+    else:
+        return None
+    if pairs_ is not None:
+        out = [name + "("]
+        for i, (n, x, e) in enumerate(pairs_):
+            out += [", " * (i > 0) + n + "=", (x, e)]
+        out.append(")")
+    if all(type(p) is str or plain(p[0], depth) for p in out):
+        return out
+    return None
+
+
+OLD = sys.version_info < (3, 12)  # OrderedDict([('a', 1)])
+NAMEDTUPLE = getattr(namedtuple, "__code__").co_filename
+
+
+def unwrapped(f):
+    return getattr(getattr(f, "__wrapped__", f), "__code__", None)
+
+
+def plain(v, depth=0):
+    """Whether repr(v) runs no code of the program."""
+    t = type(v)
+    if t in ATOM or t.__name__ in rt.SPOKEN and t.__module__.partition(".")[0] in rt.STANDARD:
+        return True
+    if depth > 6:
+        return False
+    if t in (list, tuple, set, frozenset, dict):
+        return len(v) <= 2000 and all(plain(x, depth + 1) for x in v) and (t is not dict or all(plain(x, depth + 1) for x in v.values()))
+    return spelled(v, None, depth + 1) is not None
+
+
 def text_of(v, ev, F, nid):
     """str(v), and an event that knows where its characters came from."""
     t = type(v)
@@ -106,7 +182,7 @@ def text_of(v, ev, F, nid):
     if t in ATOM:
         r = str(v)
         e[X] = [(0, len(r), ev, -1)]
-    elif t in (list, tuple, set, frozenset, dict):
+    elif t in (list, tuple, set, frozenset, dict) or t.__str__ is object.__str__ and spelled(v, ev) is not None:
         r, e[X] = repr_of(v, ev, F, nid)
     elif isinstance(v, BaseException) and t.__str__ is BaseException.__str__ and len(v.args) == 1 and type(v.args[0]) is str:
         r = v.args[0]

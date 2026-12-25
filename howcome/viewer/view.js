@@ -417,6 +417,7 @@ function mount(root, data, options = {}) {
     if (T.k[c] === "caught") return { text: T.show(c, 90), tail: `was caught on line ${nd.l0}` };
     if (T.k[c] === "end") return { text: T.source(nd).replace(/\s+/g, " "), tail: T.text(c) === "0" ? "had nothing to go through" : `came to its end after ${plural(T.text(c), "round")}` };
     if (nd.kind === "assert") return { text: "assert " + T.source(T.nodes[nd.ch[0]]).replace(/\s+/g, " "), tail: "held" };
+    if (nd.kind === "call") return { text: T.source(nd).replace(/\s+/g, " "), tail: "let it through" }; // filter(), takewhile()
     if (nd.kind === "if" && /^assert\s/.test(T.source(nd))) return { text: T.source(nd).replace(/\s+/g, " "), tail: "failed" }; // pytest's version of an assert
     if (nd.kind === "case") return { text: "case " + T.source(nd), tail: "matched" };
     return { text: T.source(nd).replace(/\s+/g, " "), tail: `was ${T.text(c)}` };
@@ -552,7 +553,7 @@ function mount(root, data, options = {}) {
     } else if (k === "exc") {
       const w = v.any ? v.el : h("code", { class: "vals" }, T.source(nd));
       // Right after "ran because X was caught", X need not be said again.
-      if (!S.steps[i - 1]?.because) w.append(h("i", {}, " raised "), h("mark", { class: "why" }, T.show(step.root, 200)));
+      if (!S.steps[i - 1]?.because) w.append(h("i", {}, " raised "), h("mark", { class: "why" }, T.show(step.path[0].e, 200)));
       li.append(w);
     } else if (nd.kind === "sub" || nd.kind === "attr") {
       const e = step.path[0].e;
@@ -565,9 +566,18 @@ function mount(root, data, options = {}) {
       const t = T.source(nd).replace(/\s+/g, " ");
       if (t !== code && t.length < 90) li.append(h("code", { class: "vals" }, t, h("i", {}, " gave "), chip(e, "on", () => {}, T.show(e, 60))));
     }
-    if (T.k[step.root] === "mut") {
-      const { n, lines } = T.fills(step.root);
-      if (n > 1) li.append(h("p", { class: "note" }, `The last of ${n} changes to it by then, on ${lines.size > 1 ? "lines" : "line"} ${[...lines.keys()].sort((a, b) => a - b).join(", ")}.`));
+    for (const { e } of step.path) {
+      if (T.x[e] && T.x[e].absent && T.p[e][1] >= 0) li.append(h("p", { class: "note" }, "There is no ", chip(T.p[e][1], "", () => turn(i, T.p[e][1]), T.show(T.p[e][1])), " in it", T.x[e].absent === 1 ? "." : [", but there is ", h("code", {}, T.x[e].absent), "."]));
+      if (T.x[e] && T.x[e].el && !T.x[e].el.length) li.append(h("p", { class: "note" }, "There was nothing to go through."));
+      const used = (T.w[e] || []).find((q) => q >= 0 && T.k[q] === "used");
+      if (used !== undefined) li.append(h("p", { class: "note" }, "It was used up by then: ", where(T.node(used)).replace(/^Line/, "line"), " had gone through all of it."));
+    }
+    li.append(...origins(step, i));
+    const mut = step.path.find((p) => T.k[p.e] === "mut");
+    if (mut) {
+      const { n, lines } = T.fills(mut.e);
+      const what = T.x[mut.e] && T.x[mut.e].foreign ? "changes to it" : "changes of its size";
+      if (n > 1) li.append(h("p", { class: "note" }, `The last of ${n} ${what} by then, on ${lines.size > 1 ? "lines" : "line"} ${[...lines.keys()].sort((a, b) => a - b).join(", ")}.`));
     }
     for (const q of T.inner(step)) {
       const v = values(step, i, q);
@@ -581,7 +591,30 @@ function mount(root, data, options = {}) {
     const r = rounds(step, i);
     if (r) li.append(r);
     li.append(...u.conds);
+    const f = T.filter(step);
+    if (f >= 0 && !S.steps.some((s) => s.because && s.path[0].e === f)) {
+      const { text, tail } = condition(f);
+      li.append(h("p", { class: "because" }, "picked because ", chip(f, "why", () => turn(i, f, true), text), " " + tail));
+    }
     return li;
+  }
+
+  // Who sorted, picked or shared the object that a value was read from.
+  function origins(step, i) {
+    const told = new Set();
+    for (const s of S.steps.slice(0, i)) T.origins(s, told);
+    return T.origins(step, told).map(({ how, q, who }) => {
+      const nd = T.node(q);
+      const at = where(nd), name = h("code", {}, who);
+      const code = chip(q, "", () => turn(i, q), T.brief(T.nodes[nd.stmt]));
+      const c = how === "set" ? condition(T.c[q]) : null;
+      return h("p", { class: "note" }, ...{
+        sorted: [at, " put ", name, " there: ", code],
+        chosen: [at, " chose ", name, ": ", code],
+        set: c && [at, " set ", name, ": ", code, ", because ", chip(T.c[q], "why", () => turn(i, T.c[q], true), c.text), " " + c.tail],
+        alias: nd.kind === "param" ? [name, ` is the default on ${at.replace(/^Line/, "line")}, which was made once and is shared by all calls.`] : [name, " is shared: ", at.replace(/^Line/, "line"), " put the same one in several places: ", code],
+      }[how]);
+    });
   }
 
   function drawTrail(jump) {

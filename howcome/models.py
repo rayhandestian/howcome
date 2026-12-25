@@ -10,6 +10,7 @@ import collections
 import copy
 import csv
 import dataclasses
+import functools
 import heapq
 import io
 import itertools
@@ -847,6 +848,35 @@ TM[deque] = {
 TM[tuple] = {"index": l_ask("index"), "count": l_ask("count")}
 
 
+@model(dict.fromkeys)
+def m_fromkeys(F, ev, func, a, k, aevs, kevs):
+    if not a or k:
+        return func(*a, **k)
+    keys, es = gather(a[0], aevs[0], F, ev)
+    r = func(keys, *a[1:])
+    ST.lr = None
+    v, e = (a[1], aevs[1]) if len(a) > 1 else (None, None)
+    if len(r) > 1:
+        e = rt.aliased(ev, v, e)
+    rt.new_dict(r, {hk(x): (v, e, xe) for x, xe in zip(keys, es)}, ev)
+    return r
+
+
+def like(o, k):
+    """A key that o does have, and that somebody looking for k may have meant."""
+    t = type(k)
+    if t is str:
+        s = k.strip()
+        others = [s, s.lower(), s.upper(), s.capitalize(), s.title(), s.casefold()]
+        if s.lstrip("-").isdigit():
+            others.append(int(s))
+    elif t is int or t is float:
+        others = [str(k)]
+    else:
+        return None
+    return next((repr(x) for x in others if x != k and x in o), None)
+
+
 def d_get(F, ev, o, a, k, aevs, kevs, oe):
     r = o.get(*a, **k)
     if a and a[0] in o:
@@ -856,6 +886,7 @@ def d_get(F, ev, o, a, k, aevs, kevs, oe):
         if len(a) > 1:
             ev[S] = aevs[1]
         ev[W] = (current(o),)
+        ev[X] = ("absent", like(o, a[0])) if a else None
     ST.lr = None
     return r
 
@@ -866,6 +897,8 @@ def d_pop(F, ev, o, a, k, aevs, kevs, oe):
     here = len(o) != n
     ev[S] = dict_get(o, a[0], r) if here else aevs[1] if len(a) > 1 else None
     ev[W] = (current(o),)
+    if not here:
+        ev[X] = ("absent", like(o, a[0]))
     if here:
         s = rt.shadow_dict(o)
         s.evs.pop(hk(a[0]), None)
@@ -1306,6 +1339,9 @@ class Tee(io.TextIOBase):
         for x in lines:
             self.write(x)
 
+    def __del__(self):
+        pass  # the real one closes itself
+
     def flush(self):
         self._real.flush()
 
@@ -1337,6 +1373,7 @@ class Tee(io.TextIOBase):
         return self._real.reconfigure(**k)
 
 
+rt.SNAPS[Tee] = lambda v, depth: rt.Snap(("=", 0, "sys." + v._name))
 ST_MUTE = []
 
 
@@ -1358,7 +1395,8 @@ def m_print(F, ev, func, a, k, aevs, kevs):
             return
     name = out_name(f)
     buf = BUFS.get(id(f))
-    if (name is None and buf is None) or not set(k) <= {"sep", "end", "file", "flush"}:
+    captured = type(f).__module__ == "_pytest.capture"  # pytest shows it later, if the test fails
+    if (name is None and buf is None and not captured) or not set(k) <= {"sep", "end", "file", "flush"}:
         return rt.opaque(F, ev, func, a, k, aevs, kevs)
     sep, end = k.get("sep"), k.get("end")
     if (sep is not None and type(sep) is not str) or (end is not None and type(end) is not str):
@@ -1366,11 +1404,26 @@ def m_print(F, ev, func, a, k, aevs, kevs):
     sep = " " if sep is None else sep
     end = "\n" if end is None else end
     out, parts, n = [], [], 0
+
+    def write():
+        t = "".join(out)
+        p = [ev[N], "print", (None,) + tuple(aevs) + tuple(kevs.values()), None, t, F.ctl, parts, tick(), None, None]
+        if name is not None:
+            emit(name, t, p)
+        elif buf is not None:
+            buf[1].append((t, p))
+        else:
+            testing.heard(t, p)
+        real_write(f, t)
+
     for i, (v, e) in enumerate(zip(a, aevs)):
         if i and sep:
             out.append(sep)
             parts.append((n, n + len(sep), kevs.get("sep"), 0 if "sep" in kevs else -1))
             n += len(sep)
+        if out and type(v) not in ATOM and not text.plain(v):
+            write()  # a __str__ of the program's own may print, or fail, and Python has written this much by then
+            out, parts, n = [], [], 0
         t, e = text.text_of(v, e, F, ev[N])
         out.append(t)
         if t:
@@ -1379,13 +1432,7 @@ def m_print(F, ev, func, a, k, aevs, kevs):
     if end:
         out.append(end)
         parts.append((n, n + len(end), kevs.get("end"), 0 if "end" in kevs else -1))
-    t = "".join(out)
-    p = [ev[N], "print", (None,) + tuple(aevs) + tuple(kevs.values()), None, t, F.ctl, parts, tick(), None, None]
-    if name is not None:
-        emit(name, t, p)
-    else:
-        buf[1].append((t, p))
-    real_write(f, t)
+    write()
     if k.get("flush"):
         f.flush()
 
@@ -2306,5 +2353,186 @@ def m_combos(func):
 
 for _f in (itertools.product, itertools.permutations, itertools.combinations, itertools.combinations_with_replacement):
     m_combos(_f)
+
+def tested(F, ev, f, v, e):
+    """bool(f(v)) for a predicate: a test that things can depend on."""
+    c = e
+    r = v
+    if f is not None:
+        c = [ev[N], "callback", (None, e), None, None, F.ctl, None, tick(), None, None]
+        r = call(F, c, f, (v,), NOKW, (e,), NOKW)
+        c[V] = snap(r)
+        ST.lr = None
+    return [ev[N], "test", (c,), None, bool(r), F.ctl, None, tick(), None, None]
+
+
+def picked(ev, v, e, t):
+    return [ev[N], "put", (e,), e, e[V] if e is not None else snap(v), t, None, tick(), None, None]
+
+
+def m_picking(func, gen):
+    """takewhile and the like: elements of an iterable, picked by a function."""
+
+    @model(func)
+    def m(F, ev, f, a, k, aevs, kevs):
+        if len(a) != 2 or k:
+            return rt.opaque(F, ev, func, a, k, aevs, kevs)
+        return ours(F, ev, func, gen(F, ev, a[0], pairs(a[1], aevs[1], F, ev[N])))
+
+
+def takewhile(F, ev, f, inner):
+    for v, e in inner:
+        t = tested(F, ev, f, v, e)
+        if not t[V]:
+            return
+        yield v, picked(ev, v, e, t)
+
+
+def dropwhile(F, ev, f, inner):
+    t = None
+    for v, e in inner:
+        if t is None or t[V]:
+            t = tested(F, ev, f, v, e)
+        if not t[V]:
+            yield v, picked(ev, v, e, t)
+
+
+def filterfalse(F, ev, f, inner):
+    for v, e in inner:
+        t = tested(F, ev, f, v, e)
+        if not t[V]:
+            yield v, picked(ev, v, e, t)
+
+
+m_picking(itertools.takewhile, takewhile)
+m_picking(itertools.dropwhile, dropwhile)
+m_picking(itertools.filterfalse, filterfalse)
+
+
+@model(itertools.compress)
+def m_compress(F, ev, func, a, k, aevs, kevs):
+    if len(a) != 2 or k:
+        return rt.opaque(F, ev, func, a, k, aevs, kevs)
+    data, wanted = [pairs(o, e, F, ev[N]) for o, e in zip(a, aevs)]
+
+    def gen():
+        for (v, e), (w, we) in zip(data, wanted):
+            t = tested(F, ev, None, w, we)
+            if t[V]:
+                yield v, picked(ev, v, e, t)
+
+    return ours(F, ev, func, gen())
+
+
+@model(itertools.islice)
+def m_islice(F, ev, func, a, k, aevs, kevs):
+    if len(a) < 2 or k:
+        return rt.opaque(F, ev, func, a, k, aevs, kevs)
+    # Python's own islice decides which pairs of value and event to take.
+    return ours(F, ev, func, itertools.islice(pairs(a[0], aevs[0], F, ev[N]), *a[1:]))
+
+
+def tuples(ev, F, native):
+    """Turns tuples of (value, event) into (tuple of values, its event)."""
+    nid = ev[N]
+    for t in native:
+        es = tuple([x[1] for x in t])
+        v = tuple([x[0] for x in t])
+        yield v, [nid, "tuple", es, None, snap(v), F.ctl, None, tick(), es, None]
+
+
+@model(itertools.zip_longest)
+def m_zip_longest(F, ev, func, a, k, aevs, kevs):
+    if not set(k) <= {"fillvalue"}:
+        return rt.opaque(F, ev, func, a, k, aevs, kevs)
+    fill = (k.get("fillvalue"), kevs.get("fillvalue"))
+    return ours(F, ev, func, tuples(ev, F, itertools.zip_longest(*[pairs(o, e, F, ev[N]) for o, e in zip(a, aevs)], fillvalue=fill)))
+
+
+for _n in ("pairwise", "batched"):
+    if hasattr(itertools, _n):
+
+        @model(getattr(itertools, _n))
+        def m_groups(F, ev, func, a, k, aevs, kevs):
+            if not a:
+                return rt.opaque(F, ev, func, a, k, aevs, kevs)
+            return ours(F, ev, func, tuples(ev, F, func(pairs(a[0], aevs[0], F, ev[N]), *a[1:], **k)))
+
+
+@model(itertools.groupby)
+def m_groupby(F, ev, func, a, k, aevs, kevs):
+    if not a or len(a) > 2 or not set(k) <= {"key"}:
+        return rt.opaque(F, ev, func, a, k, aevs, kevs)
+    key = a[1] if len(a) > 1 else k.get("key")
+    last = [None]
+
+    def of(x):
+        v, e = x
+        if key is None:
+            last[0] = e
+            return v
+        c = last[0] = [ev[N], "callback", (None, e), None, None, F.ctl, None, tick(), None, None]
+        r = call(F, c, key, (v,), NOKW, (e,), NOKW)
+        c[V] = snap(r)
+        ST.lr = None
+        return r
+
+    def gen():
+        for v, group in itertools.groupby(pairs(a[0], aevs[0], F, ev[N]), of):
+            g = [ev[N], "item", (ev,), None, rt.Snap(("_grouper", -1, ())), F.ctl, None, tick(), None, None]
+            t = (v, It(group, type(group)))
+            yield t, [ev[N], "tuple", (last[0], g), None, snap(t), F.ctl, None, tick(), (last[0], g), None]
+
+    return ours(F, ev, func, gen())
+
+
+@model(itertools.accumulate)
+def m_accumulate(F, ev, func, a, k, aevs, kevs):
+    if not a or len(a) > 2 or not set(k) <= {"func", "initial"}:
+        return rt.opaque(F, ev, func, a, k, aevs, kevs)
+    f = (a[1] if len(a) > 1 else k.get("func")) or operator.add
+    start = k.get("initial")
+    return ours(F, ev, func, folded(F, ev, f, pairs(a[0], aevs[0], F, ev[N]), (start, kevs.get("initial")) if start is not None else None))
+
+
+def folded(F, ev, f, inner, start=None):
+    """The results of putting elements together one after the other: accumulate() and reduce()."""
+    acc = start
+    if acc is not None:
+        yield acc
+    for v, e in inner:
+        if acc is None:
+            acc = v, e
+        else:
+            x = [ev[N], "folded", (acc[1], e), None, None, F.ctl, None, tick(), None, None]
+            r = call(F, x, f, (acc[0], v), NOKW, (acc[1], e), NOKW)
+            x[V] = snap(r)
+            ST.lr = None
+            acc = r, x
+        yield acc
+
+
+@model(functools.reduce)
+def m_reduce(F, ev, func, a, k, aevs, kevs):
+    if not 1 < len(a) <= 3 or k:
+        return rt.opaque(F, ev, func, a, k, aevs, kevs)
+    acc = None
+    for acc in folded(F, ev, a[0], pairs(a[1], aevs[1], F, ev[N]), (a[2], aevs[2]) if len(a) > 2 else None):
+        pass
+    if acc is None:
+        raise TypeError("reduce() of empty iterable with no initial value")
+    ev[S] = acc[1]
+    ST.lr = None
+    return acc[0]
+
+
+@model(heapq.merge)
+def m_merge(F, ev, func, a, k, aevs, kevs):
+    if not set(k) <= {"key", "reverse"}:
+        return rt.opaque(F, ev, func, a, k, aevs, kevs)
+    key = k.get("key")
+    of = operator.itemgetter(0) if key is None else lambda x: key(x[0])
+    return ours(F, ev, types.GeneratorType, heapq.merge(*[pairs(o, e, F, ev[N]) for o, e in zip(a, aevs)], key=of, reverse=k.get("reverse", False)))
+
 
 _ = (P, Shadow, builtins, collections)

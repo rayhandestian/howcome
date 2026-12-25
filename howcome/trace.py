@@ -267,6 +267,10 @@ def pack(result, title=None):
                 cols["x"].append({"in": list(x[1:])})
             elif x[0] == "el":
                 cols["x"].append({"el": [ref(e) for e in x[1]]})
+            elif x[0] == "absent":
+                cols["x"].append({"absent": x[1] or 1})
+            elif x[0] == "foreign":
+                cols["x"].append({"foreign": 1})
             elif x[0] == "file":
                 cols["x"].append({"file": x[1]})
             else:

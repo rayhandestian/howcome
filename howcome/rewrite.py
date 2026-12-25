@@ -393,7 +393,7 @@ class Rewriter:
         nd = self.node(e, "star")
         v = self.operands(nd, [e.value])[0]
         at = getattr(e, "within", e)  # what Python blames if the value cannot be iterated over
-        method = "sc" if isinstance(at, ast.Call) else "st"
+        method = "sv" if isinstance(at, ast.Call) else "st"
         return nd, ast.copy_location(ast.Starred(self.F(method, self.num(nd.id, e), v, at=at), ast.Load()), e)
 
     def x_Dict(self, e):
