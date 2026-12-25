@@ -2156,7 +2156,8 @@ class Frame:
             if len(vals) < n:
                 raise ValueError(f"not enough values to unpack (expected {n}, got {len(vals)})")
             if len(vals) > n:
-                raise ValueError(f"too many values to unpack (expected {n})")
+                got = f", got {len(v)}" if sys.version_info >= (3, 14) and type(v) in (list, tuple, dict) else ""
+                raise ValueError(f"too many values to unpack (expected {n}{got})")
         else:
             if len(vals) < n - 1:
                 raise ValueError(f"not enough values to unpack (expected at least {n - 1}, got {len(vals)})")

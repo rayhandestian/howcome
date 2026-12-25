@@ -1091,7 +1091,7 @@ class Tale:
             for q in s["kept"] if not any(z["because"] == 2 and z["of"] in s["kept"] for z in steps[i:]) else ():
                 g = self.c[q]
                 if self.node(q).kind == "after" and self.k[g] == "test":
-                    w = f"the loop was left after this, because {self.test_words(g, " on " + at(self.node(g)))}"
+                    w = "the loop was left after this, because " + self.test_words(g, " on " + at(self.node(g)))
                 else:
                     w = f"{at(self.node(q))} could have changed it after this, but {self.test_words(g)}"
                 if w not in seen and g not in tests and len(seen) < 3:
