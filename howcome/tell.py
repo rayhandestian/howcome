@@ -875,6 +875,9 @@ class Tale:
                 if self.x[x[0]].__class__ is dict and "absent" in self.x[x[0]] and self.p[x[0]][1] >= 0:
                     near = self.x[x[0]]["absent"]
                     res.append(f"{pad}there is no {paint(self.show(self.p[x[0]][1]), '33')} in it" + (" any more" if "gone" in self.x[x[0]] else "") + (f", but there is {near}" if near != 1 else ""))
+                new = self.s[x[0]] if self.k[x[0]] == "sub" else -1
+                if new >= 0 and self.k[new] == "default" and self.n[new] == self.n[x[0]] and self.p[x[0]][1] >= 0:  # defaultdict
+                    res.append(f"{pad}there was no {paint(self.show(self.p[x[0]][1]), '33')} in it, so that was made")
                 if not sieved and self.x[x[0]].__class__ is dict and self.x[x[0]].get("el") == []:
                     res.append(f"{pad}there was nothing to go through")
                 used = next((q for q in self.w[x[0]] or () if q >= 0 and self.k[q] == "used"), None)
