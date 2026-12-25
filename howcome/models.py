@@ -713,7 +713,8 @@ def l_append(F, ev, o, a, k, aevs, kevs, oe):
     o.append(a[0])
     if len(o) == len(s.vals):  # a deque that was full
         s = rt.shadow_list(o)
-        s.evs[-1] = put(ev, F, a[0], aevs[0])
+        if o:
+            s.evs[-1] = put(ev, F, a[0], aevs[0])
         return
     e = put(ev, F, a[0], aevs[0])
     s.vals.append(a[0])
@@ -740,7 +741,8 @@ def l_extend(F, ev, o, a, k, aevs, kevs, oe):
     s.vals += vals
     s.evs += es
     if len(s.vals) != len(o):
-        s.vals, s.evs = s.vals[-len(o) :], s.evs[-len(o) :]
+        n = len(s.vals) - len(o)
+        s.vals, s.evs = s.vals[n:], s.evs[n:]
     grew(s, ev, F, [*es, aevs[0], current(a[0])])
     if error is not None:
         raise error
