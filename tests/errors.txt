@@ -1,0 +1,189 @@
+d = {}
+d["x"] += 1
+---
+xs = [1]
+xs[5] = 1
+---
+xs = [1]
+xs[5] += 1
+---
+s = "abc"
+s[0] = "x"
+---
+d = {}
+del d["k"]
+---
+class A: pass
+a = A()
+del a.m
+---
+class A:
+    @property
+    def p(self): return 1
+a = A()
+a.p = 3
+---
+d = {1: 2}
+print(sum(v for v in d.values() if d.update({v: 0}) is None))
+---
+xs = [1]
+xs.remove(2)
+---
+print("{name}".format(nme=1))
+---
+try:
+    "{} {}".format(1)
+except IndexError as e:
+    print(e, e.__context__)
+---
+try:
+    [1].remove(5)
+except ValueError as e:
+    print(e, repr(e.__context__))
+---
+def down(n):
+    return 0 if n == 0 else 1 + down(n - 1)
+print(down(980))
+---
+import sys
+def down(n):
+    return 0 if n == 0 else 1 + down(n - 1)
+sys.setrecursionlimit(5000)
+print(down(3000), sys.getrecursionlimit())
+---
+import sys
+print(sys.getrecursionlimit())
+def f(n):
+    return f(n + 1)
+f(0)
+---
+def f():
+    pass
+a, b = f()
+---
+print(*None)
+---
+print([*None])
+---
+def area(w=1): return w
+area(**["w"])
+---
+def show(*a, **k): return k
+show(1, **{"b": 2}, **{"b": 3})
+---
+def show(*a, **k): return k
+show(1, b=1, **{"b": 3})
+---
+class C:
+    def m(self, *a): return a
+C().m(*5)
+---
+import inspect
+def log(m):
+    f = inspect.stack()[1]
+    print(f"[{f.function}:{f.lineno}] {m}")
+def job():
+    log("start")
+job()
+g = inspect.currentframe().f_back
+print(g)
+---
+import inspect
+def log(m):
+    f = inspect.currentframe().f_back
+    print(f"[{f.f_code.co_name}:{f.f_lineno}] {m}")
+def job():
+    log("start")
+job()
+---
+import traceback
+def job():
+    traceback.print_stack()
+    print([f.name for f in traceback.extract_stack()])
+def two(): job()
+two()
+---
+import sys
+def job():
+    print(sys._getframe(1).f_code.co_name, sys._getframe().f_back.f_lineno)
+def two(): job()
+two()
+---
+a, b = [1, 2, 3]
+---
+a, b = (1,)
+---
+(a, b), c = [5, 6]
+---
+for a, b in [(1, 2), 3]:
+    print(a)
+---
+x = {1: 2}
+for k in x:
+    x[k + 1] = 1
+---
+print({**{1: 2}, **None})
+---
+x = 5
+x.y = 3
+---
+print([y for x in [1] for y in x])
+---
+print([x + "a" for x in [1]])
+---
+1 / 0
+---
+def f(a, b): pass
+f(1)
+---
+f"{None:>5}"
+---
+class A:
+    def __getattr__(self, n): raise AttributeError("no " + n)
+A().foo
+---
+import json
+json.loads("{bad")
+---
+int("x")
+---
+assert 1 == 2, "msg"
+---
+raise ValueError("a") from KeyError("b")
+---
+with open("nofile") as f: pass
+---
+x = None
+x[0]
+---
+x = None
+x()
+---
+x = "a"
+x + 1
+---
+x = "a"
+x += 1
+---
+sorted([1, "a"])
+---
+max([])
+---
+d = {"a": [1]}
+d["a"][3]["b"]
+---
+import math
+math.sqrt(-1)
+---
+def g():
+    yield 1
+    raise ValueError("in gen")
+for x in g():
+    print(x)
+---
+def g():
+    try:
+        return 1 / 0
+    finally:
+        print("fin")
+g()
