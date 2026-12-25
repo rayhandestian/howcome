@@ -510,3 +510,466 @@ def work(n):
 ts = [threading.Thread(target=work, args=(i,)) for i in range(8)]
 [t.start() for t in ts]; [t.join() for t in ts]
 print(sorted(res.items())); print(len(errs)); print(*errs[:2])
+---
+def foo(*a): raise ValueError(a)
+foo(
+    1,
+    2,
+)
+---
+class A:
+    def m(self, x=0): return self
+    def bad(self, x=0): raise ValueError(x)
+a = A()
+r = (
+    a
+    .m(1)
+    .m(
+        2
+    )
+    .bad(
+        3,
+    )
+    .m()
+)
+---
+class A:
+    def m(self, x=0): return self
+    def bad(self, x=0): raise ValueError(x)
+a = A()
+r = a.m(1).m(
+    2
+).bad(3)
+---
+class A:
+    def m(self, x=0): return self
+    def bad(self, x=0): raise ValueError(x)
+r = A().m(
+    1).bad(
+    2)
+---
+x = (1 +
+     2 /
+     0)
+---
+d = {"a": 1}
+y = d[
+    "b"
+]
+---
+def f(a, b): return a / b
+z = [
+    f(1, 2),
+    f(
+        1,
+        0,
+    ),
+]
+---
+s = "abc"
+t = (s
+     .upper()
+     .nothing())
+---
+s = "abc"
+t = (s
+     .upper()
+     .index(
+         "z"
+     ))
+---
+import json
+json.loads(
+    "{"
+    "}}"
+)
+---
+def f(): return [1]
+a, b = (
+    f()
+)
+---
+# not on 3.10, which blames another line
+assert (
+    1 ==
+    2
+), (
+    "no"
+)
+---
+raise ValueError(
+    "x"
+    "y"
+)
+---
+n = None
+print(
+    n
+    .foo
+    .bar
+)
+---
+class C:
+    def __call__(self): raise KeyError(1)
+c = C()
+(
+    c
+)()
+---
+def g(x): raise TypeError(x)
+r = sorted(
+    [1, 2],
+    key=lambda v: g(
+        v
+    ),
+)
+---
+x = 5
+x += (
+    "a"
+)
+---
+f = {}
+f["a"]["b"][
+    "c"
+] = 1
+---
+def deco(f):
+    raise ValueError("d")
+@deco
+def h():
+    pass
+---
+def k(a): pass
+k(
+    1,
+    b=2
+)
+---
+"%d %d" % (
+    1,
+)
+---
+w = [1, 2]
+for q in (
+    w[
+        5
+    ],
+):
+    pass
+---
+if (
+    1
+    < "a"
+):
+    pass
+---
+class A:
+    def bad(self): raise ValueError
+def outer():
+    return (A()
+            .bad())
+try:
+    outer()
+except ValueError as e:
+    print(e.__traceback__.tb_next.tb_lineno, e.__traceback__.tb_lineno)
+import traceback, sys
+def here():
+    return traceback.extract_stack()[-2].lineno, sys._getframe(1).f_lineno
+print(here(
+), (here
+    ()))
+class B:
+    def m(self): return here()
+b = B()
+print(b
+      .m(), b.m(
+      ))
+---
+x = None
+x.foo()
+---
+class A:
+    def __getattr__(self, n): raise AttributeError("no " + n)
+def f(a):
+    return a.foo("foo", 1) + 2
+f(A())
+---
+import math
+y = 3 + math.sqroot(4)
+---
+d = {}
+print(d.get("a").upper(), d.has_key("a"))
+---
+d = {}
+print(d.has_key(len("a")))
+---
+"abc".foo().bar(1)
+---
+x = [1, 2]
+y = x.append(3).append(4)
+---
+x = [1, 2]
+try:
+    x.push(3)
+except AttributeError as e:
+    raise ValueError("bad") from e
+---
+class B:
+    def go(self):
+        return self.helper(1, k=2)
+def main():
+    b = B()
+    b.go()
+main()
+---
+x = None
+x.foo(*[1])
+---
+x = None
+x.foo(1 + 1)
+---
+import json
+json.load("x.json")
+---
+class M:
+    def __enter__(self): raise ValueError(1)
+    def __exit__(self, *a): pass
+with (
+    M()
+) as x:
+    pass
+---
+class M:
+    def __enter__(self): pass
+    def __exit__(self, *a): raise ValueError(2)
+with M(
+) as x:
+    y = 1
+---
+def f():
+    return (
+        1
+        + None
+    )
+f()
+---
+class A: pass
+a = A()
+a.x = [
+    1,
+    2 / 0,
+]
+---
+class A: pass
+a = A()
+a.b.c = (
+    1
+)
+---
+class A: pass
+a = A()
+a.n += (
+    1
+)
+---
+x = [
+    1 / v
+    for v in (
+        2,
+        0,
+    )
+]
+---
+x = {
+    k: v / 0
+    for k, v in
+    {"a": 1}.items()
+}
+---
+x = f"""a
+{1 / 0}
+"""
+---
+x = 0
+y = (
+    1
+    if x
+    else 5 / x
+)
+---
+a = 1
+b = "x"
+ok = (
+    a < 2
+    and b < 3
+)
+---
+a = 1
+print(0 < a <
+      "s")
+---
+def deco(n):
+    raise KeyError(n)
+class C:
+    @deco(
+        3
+    )
+    def m(self):
+        pass
+---
+def h(a=1,
+      b=1 / 0):
+    pass
+---
+class D(
+    dict,
+    metaclass=5,
+):
+    pass
+---
+class E:
+    x = 1
+    y = x + z
+---
+def g():
+    yield 1
+    yield (
+        2
+        / 0
+    )
+print(
+    list(
+        g()
+    )
+)
+---
+del (
+    nope
+)
+---
+try:
+    {}["a"]
+except KeyError as e:
+    raise RuntimeError(
+        "outer"
+    ) from e
+---
+import nothing.here
+---
+from os import (
+    path,
+    nothing,
+)
+---
+xs = [3, 1]
+xs.sort(
+    key=lambda v:
+        v.foo
+)
+---
+def f(n):
+    if n == 0:
+        return undefined
+    return f(
+        n - 1
+    )
+f(3)
+---
+while (
+    1
+    / 0
+):
+    pass
+---
+(lambda:
+    1 / 0)()
+---
+x = 1
+x(
+    2
+)
+---
+int(
+    "a"
+    "b"
+)
+---
+[].pop(
+)
+---
+a = [1]
+a[0](
+    1
+)
+---
+open(
+    "/nope/x"
+)
+---
+b, c = 1, \
+    2, 3
+---
+for a, b in [
+    (1, 2),
+    (3,),
+]:
+    pass
+---
+match 1 / 1:
+    case 1 if (
+        1 / 0
+    ):
+        pass
+---
+async def z():
+    await y(
+        1
+    )
+import asyncio
+asyncio.run(
+    z()
+)
+---
+x = -(
+    "a"
+)
+---
+"a".join(
+    [1]
+)
+---
+print("a" "b"
+      % 5)
+---
+sum(
+    v.q
+    for v in [1]
+)
+---
+def f(**k): pass
+f(
+    **{"a": 1},
+    **{"a": 2},
+)
+---
+f = 5
+f(*[1],
+  a=2)
+---
+x = [1, 2, 3]
+x[
+    0:"a"
+]
+---
+x = [1, 2, 3]
+x[5] = (
+    1
+)
+---
+not_callable = None
+result = not_callable \
+    .thing \
+    .other()
+---
+pritn(1)

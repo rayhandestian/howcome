@@ -24,5 +24,7 @@ def run(folder, *command):
 
 @pytest.mark.parametrize("i", range(len(PROGRAMS)))
 def test_same_error(i, tmp_path):
+    if PROGRAMS[i].startswith("# not on 3.10") and sys.version_info < (3, 11):
+        pytest.skip("Python 3.10 blames another line of an assert")
     (tmp_path / "p.py").write_text(PROGRAMS[i], "utf-8")
     assert run(tmp_path, "-m", "howcome", "--no-open", "-o", "r.html") == run(tmp_path)

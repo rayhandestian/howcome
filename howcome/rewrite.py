@@ -141,6 +141,14 @@ def head(at):
     return ast.Pass(lineno=at.lineno, col_offset=at.col_offset, end_lineno=at.lineno, end_col_offset=at.col_offset + 1)
 
 
+def from_name(e, attr):
+    """Where Python sees e, a method call or attr itself: from the line on which the attribute's name is."""
+    if attr.end_lineno == e.lineno:
+        return e
+    col = attr.end_col_offset - len(attr.attr)
+    return ast.Pass(lineno=attr.end_lineno, col_offset=col, end_lineno=e.end_lineno, end_col_offset=e.end_col_offset)
+
+
 class Rewriter:
     def __init__(self, path, source, tree):
         self.file = len(FILES)
@@ -183,7 +191,12 @@ class Rewriter:
 
     def F(self, method, *args, at):
         """F.method(args...), F being the current frame."""
-        c = ast.Call(ast.Attribute(self.name(self.scope.var, at), method, ast.Load()), list(args), [])
+        f = ast.Attribute(self.name(self.scope.var, at), method, ast.Load())
+        c = ast.Call(f, list(args), [])
+        if at.end_lineno != at.lineno:
+            # For Python, a method call begins on the line of the method's name, and that must stay the first line.
+            ast.copy_location(f, at)
+            f.end_lineno, f.end_col_offset = at.lineno, at.col_offset + 1
         return self.place(c, at)
 
     def place(self, new, at):
@@ -361,8 +374,9 @@ class Rewriter:
 
     def x_Attribute(self, e):
         name = self.mangle(e.attr)
-        nd, r = self.simple(e, "attr", name, "at", [e.value], self.num(name, e))
-        return nd, r
+        nd = self.node(e, "attr", name)
+        args = self.operands(nd, [e.value])
+        return nd, self.F("at", self.num(nd.id, e), *args, self.num(name, e), at=from_name(e, e))
 
     def x_Subscript(self, e):
         k = e.slice
@@ -531,21 +545,23 @@ class Rewriter:
             a.within = e
         if isinstance(f, ast.Attribute):
             nd.label = self.mangle(f.attr)
+            at, name_at = from_name(e, f), from_name(f, f)
             exprs = [f.value] + args
             out = self.operands(nd, exprs)
             obj, method = out[0], "cm"
             if star:
-                obj = self.F("sf", self.num(nd.id, e), obj, self.num(nd.label, e), at=e)
+                obj = self.F("sf", self.num(nd.id, e), obj, self.num(nd.label, e), at=name_at)
             if not all(is_simple(a) for a in args):
-                obj = self.F("hm", obj, self.num(nd.label, e), at=e)
-            head = [obj, self.num(nd.label, e)]
+                obj = self.F("hm", obj, self.num(nd.label, e), at=name_at)
+            head = [obj, self.num(nd.label, name_at)]  # clean_traceback() looks for this one
         else:
+            at = e
             nd.label = f.id if isinstance(f, ast.Name) else None
             out = self.operands(nd, [f] + args)
             head, method = [self.F("sf", self.num(nd.id, e), out[0], at=e) if star else out[0]], "c"
         rest = out[1:]
         n = len(e.args)
-        c = self.F(method, self.num(nd.id, e), *head, *rest[:n], at=e)
+        c = self.F(method, self.num(nd.id, e), *head, *rest[:n], at=at)
         c.keywords = [ast.copy_location(ast.keyword(k.arg, v), k) for k, v in zip(e.keywords, rest[n:])]
         return nd, c
 

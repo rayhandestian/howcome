@@ -25,6 +25,7 @@ and never answers with a stale origin.
 """
 
 import contextlib
+import dis
 import gc
 import itertools
 import operator
@@ -1104,7 +1105,10 @@ class Later:
         if ST.ly is not None:
             fed()
         ST.lr = None
-        v = await self.it.__anext__()
+        a = self.it.__anext__()
+        if not hasattr(type(a), "__await__") and type(a) is not GENERATOR:
+            raise TypeError(f"'async for' received an invalid object from __anext__: {type(a).__name__}")
+        v = await a
         F.li = i = F.li + 1
         F.lx = v
         ly, lr, gave = ST.ly, ST.lr, ST.gave.get(id(v))
@@ -1340,13 +1344,44 @@ def clean_traceback(e):
     while tb is not None and tb.tb_frame.f_code.co_filename.startswith(HERE):
         tb = tb.tb_next
     e.__traceback__ = tb
+    before = None
     while tb is not None:
         n = tb.tb_next
+        last = None
         while n is not None and n.tb_frame.f_code.co_filename.startswith(HERE):
-            n = n.tb_next
+            last, n = n, n.tb_next
         if n is not tb.tb_next:
             tb.tb_next = n
-        tb = n
+        if last is not None and last.tb_frame.f_code is find_method.__code__ and hasattr(CARRY, "co_positions"):
+            at = name_before(tb.tb_frame.f_code, tb.tb_lasti, last.tb_frame.f_locals["name"])
+            if at is not None:
+                tb = types.TracebackType(n, tb.tb_frame, *at)
+                if before is None:
+                    e.__traceback__ = tb
+                else:
+                    before.tb_next = tb
+        before, tb = tb, n
+
+
+NAMES_AT = {}
+
+
+def name_before(code, at, name):
+    """x.foo() has become one call that also looks foo up. If there is no foo, Python blames x.foo and not the call.
+
+    So this finds the place of the name among the arguments, which rewrite.py has given the position of x.foo.
+    """
+    key = code, at, name
+    if key not in NAMES_AT:
+        found = None
+        ops = [op for op in dis.get_instructions(code) if op.offset <= at]
+        for op in reversed(ops[:-1]):
+            if op.opname.startswith("CALL"):
+                break
+            if op.argval == name and op.opname.startswith("LOAD_CONST"):
+                found = op.offset, op.positions.lineno
+        NAMES_AT[key] = found
+    return NAMES_AT[key]
 
 
 # -- frames ------------------------------------------------------------------
@@ -2881,14 +2916,19 @@ class Bound:
         self.fn = fn
 
 
+def find_method(o, name):
+    """In a function of its own, so that clean_traceback() can tell that it was not the call that failed."""
+    return getattr(o, name)
+
+
 def call_method(F, ev, o, name, a, k, aevs, kevs, oe, fn=None):
     t = type(o)
     m = method_model(t, name)
     if m is not None:
         return m(F, ev, o, a, k, aevs, kevs, oe)
     if t is MODULE:
-        return call(F, ev, fn or getattr(o, name), a, k, aevs, kevs)
-    f = getattr(o, name) if fn is None else fn
+        return call(F, ev, fn or find_method(o, name), a, k, aevs, kevs)
+    f = find_method(o, name) if fn is None else fn
     ft = type(f)
     if ft is METHOD:
         if "__hc0__" in getattr(f.__func__, "__globals__", ()):

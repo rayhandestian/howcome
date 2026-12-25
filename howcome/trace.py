@@ -4,8 +4,10 @@ Only events that some output (or the final error) can be traced back to are
 kept. The format is described in docs/FORMAT.md.
 """
 
+import io
 import os
 import re
+import sys
 import traceback
 import warnings
 
@@ -159,6 +161,15 @@ def error_chunks(e):
 
 def error_text(e):
     """The traceback as Python prints it."""
+    if sys.version_info < (3, 12):  # there the module traceback does not say "Did you mean", and only Python itself does
+        old, sys.stderr = sys.stderr, io.StringIO()
+        try:
+            sys.__excepthook__(type(e), e, e.__traceback__)
+            text = sys.stderr.getvalue()
+        finally:
+            sys.stderr = old
+        if text.startswith(("Traceback", "  ")):
+            return text
     t = traceback.TracebackException(type(e), e, e.__traceback__)
     return "".join(t.format())
 
