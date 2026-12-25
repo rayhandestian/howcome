@@ -141,3 +141,13 @@ def test_unittest(tmp_path):
 def test_the_example():
     said = why(os.path.join(HERE, "..", "examples", "test"), "20.2", "-m", "pytest", "-p", "no:cacheprovider", "test_cart.py")
     assert "self.items is the default on cart.py:5, which was made once and is shared by all calls" in said
+
+
+def test_exit_functions(tmp_path):
+    (tmp_path / "p.py").write_text("import atexit\natexit.register(lambda: print('bye', 3 + 4))\nprint('end')\n", "utf-8")
+    assert "line 2: print('bye', 3 + 4)" in why(tmp_path, "7", "p.py")
+
+
+def test_nowhere_to_write(tmp_path):
+    (tmp_path / "p.py").write_text("print(1)\n", "utf-8")
+    assert run(tmp_path, "howcome", "-o", "no/r.html", "p.py") == (2, "howcome: cannot write to no/r.html\n")

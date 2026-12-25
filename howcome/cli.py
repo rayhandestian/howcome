@@ -1,6 +1,7 @@
 """The command line."""
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import os
@@ -55,6 +56,26 @@ def more_stack():
         pass
 
 
+@contextlib.contextmanager
+def silence():
+    """Nothing is shown, not even what other programs print that the program starts."""
+    old = sys.stdout, sys.stderr
+    sys.stdout.flush()
+    sys.stderr.flush()
+    fds = [(n, os.dup(n)) for n in (1, 2)]
+    with open(os.devnull, "w", encoding="utf-8") as nowhere:
+        for n, _ in fds:
+            os.dup2(nowhere.fileno(), n)
+        sys.stdout = sys.stderr = nowhere
+        try:
+            yield
+        finally:
+            sys.stdout, sys.stderr = old
+            for n, fd in fds:
+                os.dup2(fd, n)
+                os.close(fd)
+
+
 def ask(argv):
     p = parser()
     o = p.parse_args(argv)
@@ -76,6 +97,10 @@ def ask(argv):
     if o.memory:
         runtime.ST.budget = o.memory * 20_000
     say = lambda s: print(s, file=sys.stderr)
+    for file in (o.output, o.json):
+        if file and (os.path.isdir(file) or not os.path.isdir(os.path.dirname(os.path.abspath(file)))):
+            say(f"howcome: cannot write to {file}")
+            return 2
     source = None
     if o.module:
         sys.path.insert(0, os.getcwd())
@@ -88,25 +113,22 @@ def ask(argv):
             source = importlib.util.decode_source(f.read())
 
     more_stack()
-    keep = sys.stdout, sys.stderr
-    if o.quiet:
-        sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
-    try:
+
+    def failed(result, stderr):
+        if not result.reported and not isinstance(result.error[0], NoModule):
+            stderr.write(error_text(result.error[0]))
+
+    with silence() if o.quiet else contextlib.nullcontext():
         if o.module:
-            result = run(None, None, o.args, roots=[os.getcwd()], module=o.program)
+            result = run(None, None, o.args, roots=[os.getcwd()], module=o.program, failed=failed, last=True)
         else:
-            result = run(source, o.program, o.args)
-    finally:
-        sys.stdout, sys.stderr = keep
+            result = run(source, o.program, o.args, failed=failed, last=True)
     if result.error is not None and isinstance(result.error[0], NoModule):
         say(f"howcome: there is no Python module {o.program}")
         return 2
-    if result.error is not None:
-        broken = result.error[1] is None and isinstance(result.error[0], SyntaxError)
-        if broken or not o.quiet and not result.reported:
-            sys.stderr.write(error_text(result.error[0]))
-        if broken:
-            return 1
+    if result.error is not None and result.error[1] is None and isinstance(result.error[0], SyntaxError):
+        sys.stderr.write(error_text(result.error[0]))
+        return 1
 
     trace = pack(result, None)
     if o.json:

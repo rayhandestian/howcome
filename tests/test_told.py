@@ -10,6 +10,81 @@ import pytest
 from helpers import Tale, record
 
 CASES = {
+    'caught once each': (
+        'ok = 0\nfor t in ["1", "x", "y"]:\n    try:\n        ok += int(t)\n    except ValueError:\n        pass\nprint(ok)\n',
+        '1',
+        ["'y' was caught on line 5", "'x' was caught on line 5", '!times'],
+    ),
+    'a list that was emptied': (
+        'xs = [7]\nxs.pop()\nif xs:\n    print("full")\nelse:\n    print("empty")\n',
+        'empty',
+        ['because `xs` counted as False on line 3', '\n     []', 'line 2: xs.pop()'],
+    ),
+    'default': (
+        'def f(a, b=5):\n    print("b is", b)\nf(1)\n',
+        '5',
+        ['line 1: b = 5 by default, because the call on line 3 does not give it', '!given as'],
+    ),
+    'after a loop': (
+        'def find(xs, want):\n    for x in xs:\n        if x == want:\n            return "hit"\n        if x > want:\n            break\n    return "miss"\nprint(find([1, 4], 3))\n',
+        'miss',
+        ['line 7: return "miss"', 'line 7 ran because `x > want` was True on line 5'],
+    ),
+    'captured variables': (
+        'def f(a):\n    if not all(x < a for x in [1, 5]):\n        raise ValueError("too big")\nf(3)\n',
+        'too big',
+        ['line 3: raise ValueError("too big")', 'line 3 ran because `not all(x < a for x in [1, 5])` was True on line 2'],
+    ),
+    'times zero': (
+        'rate = 0.0\nn = int("3")\ncost = n * rate\nprint(f"cost {cost:.2f}")\n',
+        '0.00',
+        ['line 3: cost = n * rate', 'line 1: rate = 0.0'],
+    ),
+    'found in a list': (
+        'seen = []\nfor w in ["a", "b", "a"]:\n    if w in seen:\n        print("dup", w)\n    seen.append(w)\n',
+        'dup',
+        ['line 4 ran because `w in seen` was True on line 3', 'line 5, round 1 of the loop on line 2: seen.append(w)'],
+    ),
+    'key taken out': (
+        'd = {"a": 1, "b": 2}\nfor k in list(d):\n    if d[k] < 2:\n        del d[k]\nprint(d.get("a"))\n',
+        'None',
+        ["there is no 'a' in it any more", 'line 4, round 1 of the loop on line 2: del d[k]', "del {'a': 1, 'b': 2}['a']", 'line 4 ran because `d[k] < 2` was True on line 3'],
+    ),
+    'no return': (
+        'def find(xs, w):\n    for x in xs:\n        if x == w:\n            return x\nprint("result:", find([1, 2], 3))\n',
+        'None',
+        ['find() came to its end without returning anything', 'it came that far because `for x in xs` came to its end after 2 rounds on line 2', 'nothing ended it early, because `x == w` was False on line 3, 2 times'],
+    ),
+    'item not set': (
+        'state = {"name": "bob", "n": 1}\nnew = "al"\nif len(new) > 3:\n    state["name"] = new\nif new == "x":\n    state["n"] = 2\nprint(state["name"])\n',
+        'bob',
+        ['line 1: state = {"name": "bob", "n": 1}', 'line 4 did not change it, because `len(new) > 3` was False on line 3', '!line 6'],
+    ),
+    'sum of Decimals': (
+        'from decimal import Decimal\nentries = []\nentries.append(Decimal(10))\nentries.append(Decimal(20))\nprint(sum((e for e in entries), Decimal()))\n',
+        '30',
+        ['line 4: entries.append(Decimal(20))'],
+    ),
+    'object hook': (
+        'import json\nclass P:\n    def __init__(self, x):\n        self.x = x\ntext = \'[{"x": 3}, {"x": 7}]\'\nps = json.loads(text, object_hook=lambda d: P(d["x"]))\nprint(ps[1].x * 10)\n',
+        '70',
+        ['given as x = 7', 'line 5: text ='],
+    ),
+    'output before files': (
+        'with open("o.txt", "w") as f:\n    f.write("total 5\\n")\nprint("total", 4)\n',
+        'total',
+        ['line 1 of the output'],
+    ),
+    'error in eval': (
+        'n = 0\nprint(eval("7 / n", {"n": n}))\n',
+        'ZeroDivisionError',
+        ['eval("7 / n", {"n": 0}) raised ZeroDivisionError: division by zero'],
+    ),
+    'a thread that ends last': (
+        'import threading, time\ndef late():\n    time.sleep(0.05)\n    print("late", 2 * 3)\nthreading.Thread(target=late).start()\n',
+        'late',
+        ['print("late", 2 * 3)'],
+    ),
     "early exit": (
         "def first(xs):\n    for x in xs:\n        if x > 5:\n            return x * 2\nprint(first([1, 9]))\n",
         "18",
@@ -315,7 +390,10 @@ def answer(source, text):
 @pytest.mark.parametrize("name", CASES)
 def test_told(name):
     source, text, want = CASES[name]
-    if sys.version_info < (3, 12):  # where the parts of an f-string are in the source is not known there
+    if sys.version_info < (
+        3,
+        12,
+    ):  # where the parts of an f-string are in the source is not known there
         want = [line for line in want if line[:2] != "f'"]
     said = answer(source, text)
     at = 0

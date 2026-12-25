@@ -608,6 +608,8 @@ class Tale:
                     put(self.source(cn))
                 elif self.n[r] == cn.id and depth < 6 and (self.k[r] in INLINE or nd.kind == "raise"):
                     walk(r, depth + 1)
+                elif cn.kind == "genexp" and self.text(r) == "<generator>":
+                    put(self.source(cn))
                 else:
                     out.append((r, self.show(r, 48)))
                 if minus:

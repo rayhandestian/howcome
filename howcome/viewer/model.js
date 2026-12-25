@@ -76,7 +76,7 @@ class Trace {
     if (this.isText(e)) {
       if (s.length > max) s = s.slice(0, max - 8) + "…" + s.slice(-6);
       const q = s.includes("'") && !s.includes('"') ? '"' : "'";
-      s = q + s.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/\t/g, "\\t").replace(/\r/g, "\\r") + q;
+      s = q + s.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/\t/g, "\\t").replace(/\r/g, "\\r").replace(/'/g, q === "'" ? "\\'" : "'") + q;
       return s;
     }
     return s.length > max ? s.slice(0, max - 1) + "…" : s;
@@ -792,7 +792,7 @@ class Trace {
         if (r < 0) put(src);
         else if (this.k[r] === "const") put(src);
         else if (this.n[r] === (star ?? cn).id && depth < 6 && (INLINE.has(this.k[r]) || nd.kind === "raise")) walk(r, depth + 1);
-        else if (["def", "import", "gen"].includes(this.k[r])) put(src);
+        else if (["def", "import", "gen"].includes(this.k[r]) || (cn.kind === "genexp" && this.text(r) === "<generator>")) put(src);
         else chip(r, src);
         if (minus) put(")");
         if (star) put(between(lines, [star.l1, star.c1], [cn.l1, cn.c1]));

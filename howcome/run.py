@@ -1,5 +1,6 @@
 """Runs a program with recording on."""
 
+import atexit
 import builtins
 import gc
 import importlib.abc
@@ -18,6 +19,7 @@ from . import models, rewrite, testing, text
 from . import runtime as rt
 from .models import FILES_IN, OUTF, StdinFile, Tee, stdin_source
 from .runtime import ATTR, MODF, SH, ST, Frame, Source
+from .trace import error_text
 
 SKIP = (os.sep + "site-packages" + os.sep, os.sep + "dist-packages" + os.sep, os.sep + "lib" + os.sep + "python")
 
@@ -393,10 +395,37 @@ class NoModule(Exception):
     pass
 
 
-def run(source, path, argv=(), roots=None, module=None):
+def own_report(result, to):
+    e = result.error[0]
+    result.reported = True
+    try:
+        sys.excepthook(type(e), e, e.__traceback__)
+    except BaseException as x:
+        rt.clean_traceback(x)
+        to.write(f"Error in sys.excepthook:\n{error_text(x)}\nOriginal exception was:\n{error_text(e)}")
+
+
+def finish(threads, last):
+    """What Python does when a program has come to its end: waits for its threads, and calls what atexit has.
+
+    The latter only if nothing else is to run in this process.
+    """
+    pools = sys.modules.get("concurrent.futures.thread")
+    if pools is not None:  # their threads wait for more work until they are told that there is none
+        pools._python_exit()
+        pools._shutdown = False
+    for t in threading.enumerate():
+        if t not in threads and not t.daemon and t is not threading.current_thread():
+            t.join()
+    if last:
+        atexit._run_exitfuncs()
+
+
+def run(source, path, argv=(), roots=None, module=None, failed=None, last=False):
     """Runs source as a program. Output goes to the real sys.stdout as usual, and is recorded.
 
-    With `module`, runs that module instead, and source and path are not used.
+    With `module`, runs that module instead, and source and path are not used. `failed` is called with the
+    result and sys.stderr if the program ends with an error. `last` tells that this process has nothing else to run.
     """
     reset()
     first = rt.tick()
@@ -444,41 +473,46 @@ def run(source, path, argv=(), roots=None, module=None):
     show_callers = hide_from_callers()
     deaf = testing.listen()
     collecting = gc.isenabled()
+    threads = set(threading.enumerate())
     gc.disable()
     lines.start()
     try:
-        if name:
-            where, module.__package__ = find_module(name)
-            module.__file__ = sys.argv[0] = where
-            with open(where, "rb") as s:
-                source = importlib.util.decode_source(s.read())
-            if finder.mine(where):
-                lines.ran[where] = set()
-                code = rewrite.rewrite(source, where)
-            else:  # an installed program, such as pytest; only what it runs of ours is recorded
-                code = compile(source, where, "exec", dont_inherit=True)
-        result.title = name or path
-        exec(code, module.__dict__)
-    except SystemExit as e:
-        c = e.code
-        result.exited = True
-        result.code = c if isinstance(c, int) else 0 if c is None else 1
-        if c is not None and not isinstance(c, int):
-            text = str(c) + "\n"
+        try:
+            if name:
+                where, module.__package__ = find_module(name)
+                module.__file__ = sys.argv[0] = where
+                with open(where, "rb") as s:
+                    source = importlib.util.decode_source(s.read())
+                if finder.mine(where):
+                    lines.ran[where] = set()
+                    code = rewrite.rewrite(source, where)
+                else:  # an installed program, such as pytest; only what it runs of ours is recorded
+                    code = compile(source, where, "exec", dont_inherit=True)
+            result.title = name or path
+            exec(code, module.__dict__)
+        except SystemExit as e:
+            c = e.code
+            result.exited = True
+            result.code = c if isinstance(c, int) else 0 if c is None else 1
+            if c is not None and not isinstance(c, int):
+                text = str(c) + "\n"
+                ev = rt.exception_event(e)
+                stderr.write(text)
+                models.emit("stderr", text, ev)
+        except BaseException as e:
             ev = rt.exception_event(e)
-            stderr.write(text)
-            models.emit("stderr", text, ev)
-    except BaseException as e:
-        ev = rt.exception_event(e)
-        rt.clean_traceback(e)
-        if e.__traceback__ is not None and e.__traceback__.tb_frame.f_code.co_filename == __file__:
-            e.__traceback__ = e.__traceback__.tb_next
-        result.error = (e, ev)
-        result.code = 1
-        if sys.excepthook is not hook:
-            # The program wants to report errors its own way.
-            result.reported = True
-            sys.excepthook(type(e), e, e.__traceback__)
+            rt.clean_traceback(e)
+            if e.__traceback__ is not None and e.__traceback__.tb_frame.f_code.co_filename == __file__:
+                e.__traceback__ = e.__traceback__.tb_next
+            result.error = (e, ev)
+            result.code = 1
+        if result.error is not None:
+            to = stderr if type(sys.stderr) is Tee else sys.stderr
+            if sys.excepthook is not hook:  # the program wants to report errors its own way
+                own_report(result, to)
+            if failed is not None:
+                failed(result, to)
+        finish(threads, last)
     finally:
         lines.stop()
         if collecting:

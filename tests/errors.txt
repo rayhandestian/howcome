@@ -1389,3 +1389,104 @@ class V:
 v = V()
 assert (v and
    1/0), "sd"
+---
+import atexit
+def f(x): print("bye", x)
+atexit.register(f, 1); atexit.register(f, 2)
+@atexit.register
+def g(): 1/0
+def h(): print("h")
+atexit.register(h); atexit.unregister(h)
+print("end")
+raise ValueError("oh")
+---
+import threading, time, sys
+def f():
+    time.sleep(.1); print("thread done")
+    raise KeyError("in thread")
+threading.Thread(target=f, name="T").start()
+sys.exit("stop")
+---
+from concurrent.futures import ThreadPoolExecutor
+import time
+p = ThreadPoolExecutor(3)
+fs = [p.submit(lambda i: (time.sleep(.02), print("job", i)), i) for i in range(4)]
+print("main over")
+---
+import sys, io
+sys.stderr = io.StringIO()
+1/0
+---
+import threading, time
+def d():
+    while True: time.sleep(.01)
+threading.Thread(target=d, daemon=True).start()
+print("quit")
+---
+import atexit, threading
+class C:
+    def __del__(self): print("del")
+c = C()
+atexit.register(lambda: print("exit", threading.main_thread().name, c is not None))
+---
+import tempfile, os, weakref
+class X: pass
+x = X()
+weakref.finalize(x, print, "finalized")
+t = tempfile.TemporaryDirectory()
+print(os.path.isdir(t.name))
+---
+import sys
+def hook(t, v, tb): print("hook", v)
+sys.excepthook = hook
+import atexit; atexit.register(print, "after")
+1/0
+---
+import multiprocessing as mp
+def w(q): q.put(3)
+if __name__ == "__main__":
+    c = mp.get_context("fork"); q = c.Queue(); p = c.Process(target=w, args=(q,)); p.start(); print(q.get()); p.join()
+---
+import logging, sys, atexit
+logging.basicConfig(stream=sys.stdout)
+atexit.register(logging.warning, "at the end")
+---
+import subprocess, sys
+subprocess.run([sys.executable, "-c", "print(5)"])
+print("x")
+---
+import sys
+class E(Exception): pass
+def hook(t, v, tb): raise E("in hook")
+sys.excepthook = hook
+1/0
+---
+import json
+json.loads("[1, 2")
+---
+import json
+json.loads('{"a": 1}', object_hook=lambda d: d["b"])
+---
+import json, decimal
+class P:
+    def __init__(s, x, y): s.x, s.y = x, y
+def hook(d):
+    print(sorted(d))
+    return P(**d) if "x" in d else d
+r = json.loads('{"p": [{"x": 1, "y": {"z": [1.5, {}]}}, {"q": [{"x": 2, "y": 3}]}], "e": {}}', object_hook=hook)
+print(r["p"][0].x, r["p"][0].y, r["p"][1]["q"][0].y + 1, r["e"])
+print(json.loads('[1.10, 2, "a", NaN]', parse_float=decimal.Decimal, parse_int=str, parse_constant=len))
+json.loads('["a\nb"]', strict=False)
+json.loads('["a\nb"]')
+---
+import json
+json.loads(5)
+---
+import json
+json.loads(b'{"a": 2}', object_hook=print)
+json.loads("")
+---
+import json, io
+print(json.load(io.StringIO('{"a": {"b": 1, "b": 2}}'), object_hook=lambda d: [d]))
+open("f.json", "w").write('{"a": {"b": 1}} x')
+with open("f.json") as f: json.load(f, object_hook=dict)
