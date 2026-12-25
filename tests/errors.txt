@@ -1127,3 +1127,265 @@ print(q + deque("c"), q * 2, "a" in q)
 q[0] = "z"; del q[1]; print(q)
 q.popleft()
 q.popleft()
+---
+class D:
+    def __del__(self): 1 / 0
+d = D(); del d
+print("x")
+---
+import threading
+def f():
+    [1][3]
+t = threading.Thread(target=f); t.start(); t.join()
+---
+class A:
+    def __setattr__(self, n, v): raise ValueError(n)
+    x = 1
+a = A()
+a.x += 1
+---
+s = (1, 2)
+s[0] += 1
+---
+s = "abc"
+s[0] += "x"
+---
+class B:
+    def __bool__(self): raise ValueError("no")
+if not B(): pass
+---
+class B:
+    def __bool__(self): raise ValueError("no")
+b = B()
+x = [1 for i in range(3) if not b]
+---
+class B:
+    def __bool__(self): raise ValueError("no")
+b = B()
+while not (b or 1): pass
+---
+class A: pass
+a = A()
+a.x += 1
+---
+class A: 
+    __slots__ = ()
+a = A()
+a.x = 1
+---
+def f():
+    d = {}
+    d["k"] += 1
+    return lambda: d
+f()
+---
+class C:
+    def __setitem__(self, k, v): raise KeyError(k)
+    def __getitem__(self, k): return 1
+c = C()
+c[2] += 1
+---
+class C:
+    def __iter__(self):
+        yield 1
+        raise ValueError(9)
+sorted(C())
+---
+class C:
+    def __iter__(self):
+        yield 1
+        raise ValueError(9)
+c = C()
+a, b, d = c
+---
+import sys
+def hook(a): print("hook", a.exc_type, a.exc_value, a.err_msg, a.object is not None)
+sys.unraisablehook = hook
+class D:
+    def __del__(self): 1 / 0
+d = D(); del d
+---
+class A: 
+    __slots__ = ("x",)
+    y = 1
+a = A()
+def f(a):
+    a.y += (lambda v:
+       v)(2)
+f(a)
+---
+a = [1, 2, 3, 4]
+a[::2] += [1]
+---
+a = {}
+a[[]] = 1
+---
+a = [1]
+a["x"
+ ] += 1
+---
+class A:
+    @property
+    def p(self): return 1
+a = A()
+a.p += 1
+---
+import types
+a = types.MappingProxyType({1: 2})
+a[1] += 1
+---
+"a".foo("foo", "foo")
+---
+class D:
+    def __init__(self, x): self.x = x
+    def __del__(self): self.x.foo("foo")
+def f():
+    d = D(4)
+f()
+print("on")
+def g():
+    try: yield 1
+    finally: 1/0
+h = g(); next(h); del h
+print("end")
+---
+class B:
+    def __init__(self, v): self.v = v
+    def __bool__(self): print("bool", self.v); return self.v
+t, f = B(True), B(False)
+if t or f: print(1)
+if f or t: print(2)
+if t and f: print(3)
+elif f and t: print(4)
+elif not (t and f): print(5)
+if not t or f: print(6)
+x = t or f
+y = 1 if f or t else 2
+z = [1 for i in range(1) if t or f if not (f and t)]
+while f or f: pass
+while f and f: pass
+if (t and f) or t: print(7)
+if t and (f or t): print(8)
+if (t and f) and t: print(9)
+assert t or f
+assert not (t and f)
+print(not (f or t), not f)
+if (n := t or f): print(10)
+if (t if f else t): print(11)
+---
+class B:
+    def __init__(self, v): self.v = v
+    def __bool__(self): print("bool", self.v); return self.v
+    def __lt__(self, o): print("lt"); return self
+t, f = B(True), B(False)
+if t < f < t: print(1)
+if f < f < t: print(1)
+if not f < f < t: print(1)
+x = f < t < f
+---
+class L:
+    def __len__(self): print("len"); return 0
+l = L()
+if l or l: print(1)
+if l: print(2)
+if l and 5: pass
+match 3:
+    case 3 if l or 1: print("m")
+---
+xs = [1, 2, 3]
+while xs: xs.pop()
+print("done", not xs, bool(xs))
+if (xs
+    or 1/0):
+    pass
+---
+def f(a, b, c):
+    if not a and (b or c) and not (a or b and c): return 1
+    if a < b < c and (a if b else c): return 2
+    return 3
+import itertools
+print([f(*x) for x in itertools.product((0, 1, 2), repeat=3)])
+print([x for x in range(20) if x % 2 and x % 3 or x == 4 if not (x > 9 and x < 12)])
+---
+class V:
+    def __bool__(self): raise ValueError("The truth value is ambiguous")
+    def __lt__(self, o): return self
+v = V()
+if 1 and 0 < v < 5:
+    pass
+---
+class V:
+    def __bool__(self): raise ValueError("The truth value is ambiguous")
+v = V()
+if 1 and 2 and v: pass
+---
+class V:
+    def __bool__(self): raise ValueError("The truth value is ambiguous")
+v = V()
+if 0 or 1 and v or 3: pass
+---
+class V:
+    def __bool__(self): raise ValueError("The truth value is ambiguous")
+v = V()
+x = not v
+---
+class V:
+    def __bool__(self): raise ValueError("The truth value is ambiguous")
+v = V()
+x = 0 or v or 3
+---
+class V:
+    def __bool__(self): raise ValueError("The truth value is ambiguous")
+v = V()
+x = 3 if 0 or v else 4
+---
+# not on 3.11
+class V:
+    def __bool__(self): raise ValueError("The truth value is ambiguous")
+v = V()
+assert 1 and v
+---
+class V:
+    def __bool__(self): raise ValueError("The truth value is ambiguous")
+v = V()
+while not 0 and (0 or v): pass
+---
+class V:
+    def __bool__(self): raise ValueError("x")
+v = V()
+if v:
+    pass
+---
+class V:
+    def __bool__(self): raise ValueError("x")
+v = V()
+x = [1 for i in [1] if v]
+---
+class V:
+    def __bool__(self): raise ValueError("x")
+v = V()
+if (1 and
+    v):
+    pass
+---
+class V:
+    def __bool__(self): raise ValueError("x")
+v = V()
+if (1 and
+    not
+    v):
+    pass
+---
+class V:
+    def __bool__(self): raise ValueError("x")
+    def __lt__(self, o): return self
+v = V()
+assert (1,
+   1/0) and v
+---
+class V:
+    def __bool__(self): raise ValueError("x")
+    def __lt__(self, o): return self
+v = V()
+assert (v and
+   1/0), "sd"

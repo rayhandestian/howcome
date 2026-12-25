@@ -9,6 +9,7 @@ import inspect
 import logging
 import os
 import sys
+import threading
 import traceback
 import types
 import warnings
@@ -59,13 +60,33 @@ class Finder(importlib.abc.MetaPathFinder):
 
 
 class Loader(importlib.machinery.SourceFileLoader):
-    def exec_module(self, module):
-        with open(self.path, "rb") as f:
-            source = importlib.util.decode_source(f.read())
-        code = rewrite.rewrite(source, self.path, known=os.path.exists(importlib.util.cache_from_source(self.path)))
-        LINES[0].ran.setdefault(self.path, set())
-        install(module)
-        exec(code, module.__dict__)
+    """Python takes its own frames out of the traceback of a failed import, if nobody else's are between them.
+
+    So everything is left as it is, except how source becomes code.
+    """
+
+    def path_stats(self, path):
+        raise OSError  # neither read nor write the compiled file
+
+    def source_to_code(self, data, path, **more):
+        module = importing()
+        if module is None:  # somebody only wants to have the code
+            return super().source_to_code(data, path, **more)
+        return importlib._bootstrap._call_with_frames_removed(recorded, module, data, self.path)
+
+    source_to_code.__code__ = source_to_code.__code__.replace(co_filename="<frozen importlib._bootstrap_external>")
+
+
+def importing():
+    """The module that is being loaded, if source_to_code() was called for that."""
+    f = rt.getframe(3)
+    return f.f_locals.get("module") if f is not None and f.f_code.co_name == "exec_module" else None
+
+
+def recorded(module, data, path):
+    LINES[0].ran.setdefault(path, set())
+    install(module)
+    return rewrite.rewrite(importlib.util.decode_source(data), path, known=os.path.exists(importlib.util.cache_from_source(path)))
 
 
 def install(module):
@@ -199,9 +220,32 @@ def hide_from_callers():
         sys._getframemodulename = _getframemodulename
 
     tell = redirect_warnings(seen)
+    ignored = sys.unraisablehook
+
+    def unraisable(a, /):
+        """An error that Python only reports, such as one in __del__()."""
+        e, tb = a.exc_value, a.exc_traceback
+        if e is not None and tb is not None:
+            rt.clean_traceback(e)
+            a = type(a)((a.exc_type, e, e.__traceback__, a.err_msg, a.object))
+        return ignored(a)
+
+    died = threading.excepthook
+
+    def in_thread(a, /):
+        if a.exc_value is not None:
+            rt.clean_traceback(a.exc_value)
+            a = type(a)((a.exc_type, a.exc_value, a.exc_value.__traceback__, a.thread))
+        return died(a)
+
+    sys.unraisablehook, threading.excepthook = unraisable, in_thread
 
     def undo():
         tell()
+        if sys.unraisablehook is unraisable:
+            sys.unraisablehook = ignored
+        if threading.excepthook is in_thread:
+            threading.excepthook = died
         sys.setswitchinterval, sys.getswitchinterval = set_pace, get_pace
         set_pace(pace)
         sys._getframe = getframe
@@ -365,9 +409,12 @@ def run(source, path, argv=(), roots=None, module=None):
     finder = Finder(roots or [os.path.dirname(where)])
     lines = LINES[0] = Lines()
     module = types.ModuleType("__main__")
-    module.__file__ = where
+    module.__loader__ = importlib.machinery.SourceFileLoader("__main__", where)
+    if sys.version_info < (3, 14):
+        module.__annotations__ = {}
     module.__builtins__ = builtins
-    module.__package__ = None
+    module.__file__ = where
+    module.__cached__ = None
     result.module = module
     sys.argv = [path or where, *argv]
     setup_argv(sys.argv)

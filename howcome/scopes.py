@@ -22,8 +22,11 @@ class Scope:
 
     @property
     def var(self):
-        """The name of the variable that holds this scope's recorder frame."""
-        return f"__hc{self.frame.id}__"
+        """The name of the variable that holds this scope's recorder frame.
+
+        In functions it is one that no program can have, and that pytest leaves out when it lists variables.
+        """
+        return f"@hc{self.frame.id}" if self.frame.id else "__hc0__"
 
     def resolve(self, name):
         """('g', None), ('l', scope) or ('c', class scope)."""

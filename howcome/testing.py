@@ -197,7 +197,7 @@ def join_pytest(m, finder, install, ran):
 
 def join_excinfo(cls):
     """cls is pytest's ExceptionInfo. It walks through tracebacks by itself, so they have to be clean."""
-    made, fill = cls.from_exc_info.__func__, cls.fill_unfilled
+    made, fill = cls.__init__, cls.fill_unfilled
 
     def clean(info):
         e = x = info[1]
@@ -209,7 +209,7 @@ def join_excinfo(cls):
             x = x.__cause__ or x.__context__
         return info[0], e, e.__traceback__ or info[2]
 
-    cls.from_exc_info = classmethod(lambda cls, exc_info, exprinfo=None: made(cls, clean(exc_info), exprinfo))
+    cls.__init__ = lambda self, exc_info, *a, **k: made(self, exc_info and clean(exc_info), *a, **k)
     cls.fill_unfilled = lambda self, exc_info: fill(self, clean(exc_info))
 
 

@@ -167,6 +167,7 @@ class Rewriter:
         self.func = None  # innermost function definition node
         self.classes = []
         self.changes_memo = {}
+        self.truths = {}  # expressions of which only the truth matters: what they decide
         self.guards = GUARDS[self.file] = []
         self.in_iterable = 0  # := may not appear anywhere inside a comprehension's iterable
 
@@ -320,9 +321,28 @@ class Rewriter:
         if is_const(e):
             return self.x_Constant(e)
         sym, fn, _ = OPS[type(e.op)]
-        nd, r = self.simple(e, "op", sym, "uo", [e.operand])
+        nd = self.node(e, "op", sym)
         nd.fn = fn
-        return nd, r
+        at = e
+        if isinstance(e.op, ast.Not):
+            self.only_truth(e.operand, self.truths.get(e, e))
+            if e in self.truths:
+                at = self.blamed(e.operand)
+        return nd, self.F("uo", self.num(nd.id, e), *self.operands(nd, [e.operand]), at=at)
+
+    def only_truth(self, e, whose):
+        """Notes that of e only the truth is wanted. Python then asks each part of it for its truth once, and nothing more."""
+        self.truths[e] = whose
+        if isinstance(e, ast.BoolOp):
+            for v in e.values:
+                self.only_truth(v, whose)
+        elif isinstance(e, ast.IfExp):
+            self.only_truth(e.body, whose)
+            self.only_truth(e.orelse, whose)
+
+    def blamed(self, e):
+        """Where Python says that an error happened if e has no truth."""
+        return e if sys.version_info >= (3, 12) else self.truths[e]
 
     def x_Compare(self, e):
         if len(e.ops) == 1:
@@ -345,7 +365,7 @@ class Rewriter:
             links.append(self.F("c1" if i == 0 else "c2", *args, at=e))
         nd.ch = tuple(ch)
         both = self.marked(ast.BoolOp(ast.And(), links), e)
-        return nd, self.F("ce", self.num(nd.id, e), both, at=e)
+        return nd, self.F("cet" if e in self.truths else "ce", self.num(nd.id, e), both, at=e)
 
     def marked(self, expr, at):
         """`F.mk() or expr`: a mark on the stack, for operations with a varying number of operands."""
@@ -358,11 +378,17 @@ class Rewriter:
             parts.append(self.push(v))
             ch.append(self.last)
         nd.ch = tuple(ch)
-        return nd, self.F("bl", self.num(nd.id, e), self.marked(ast.BoolOp(e.op, parts), e), at=e)
+        if e not in self.truths:
+            return nd, self.F("bl", self.num(nd.id, e), self.marked(ast.BoolOp(e.op, parts), e), at=e)
+        new = parts.pop()  # nested, so that each part has its own position in case it has no truth
+        for v, part in zip(e.values[-2::-1], parts[::-1]):
+            new = ast.copy_location(ast.BoolOp(e.op, [part, new]), self.blamed(v))
+        return nd, self.F("blt", self.num(nd.id, e), self.marked(new, e), at=self.blamed(e.values[-1]))
 
     def x_IfExp(self, e):
         nd = self.node(e, "ifexp")
-        test = self.F("tv", self.push(e.test), at=e.test)
+        self.only_truth(e.test, e)
+        test = self.F("tv", self.push(e.test), at=self.blamed(e.test))
         ch = [self.last]
         body = self.push(e.body)
         ch.append(self.last)
@@ -536,7 +562,9 @@ class Rewriter:
         asks = isinstance(f, ast.Name) and f.id in FRAME_READERS and not (f.id in ("vars", "dir") and e.args)
         if asks and self.scope.resolve(f.id)[0] == "g":
             if f.id not in self.scopes[self.tree].bound:
-                return self.frame_reader(e)
+                return self.frame_reader(e, f.id)
+        if isinstance(f, ast.Attribute) and f.attr in FRAME_READERS and isinstance(f.value, ast.Name) and f.value.id in ("builtins", "@py_builtins"):
+            return self.frame_reader(e, f.attr)  # the latter is how pytest's asserts look for variables
         nd = self.node(e, "call")
         args = list(e.args) + [k.value if k.arg is not None else self.double_star(k) for k in e.keywords]
         star = any(isinstance(a, ast.Starred) for a in e.args) or any(k.arg is None for k in e.keywords)
@@ -576,19 +604,19 @@ class Rewriter:
         v = self.operands(nd, [e.value])[0]
         return nd, self.F("sd1", self.num(nd.id, e), v, at=getattr(e, "within", e))
 
-    def frame_reader(self, e):
-        nd = self.node(e, "call", e.func.id)
+    def frame_reader(self, e, name):
+        nd = self.node(e, "call", name)
         exprs = list(e.args) + [k.value for k in e.keywords]
         if any(isinstance(a, ast.Starred) for a in e.args) or any(k.arg is None for k in e.keywords):
             nd.plan = 0
             return nd, self.F("r", self.num(nd.id, e), e, at=e)
         out = self.operands(nd, exprs)
-        nd.ch = (self.node(e.func, "name", e.func.id).id,) + nd.ch
-        nd.plan = (("g", e.func.id),) + (nd.plan if type(nd.plan) is tuple else (None,) * nd.plan)
+        nd.ch = (self.node(e.func, "name", name).id,) + nd.ch
+        nd.plan = (("g", name),) + (nd.plan if type(nd.plan) is tuple else (None,) * nd.plan)
         n = len(e.args)
         c = ast.Call(e.func, out[:n], [ast.copy_location(ast.keyword(k.arg, v), k) for k, v in zip(e.keywords, out[n:])])
         ast.copy_location(c, e)
-        method = "lc" if e.func.id in ("locals", "vars", "dir") and not exprs else "r"
+        method = "lc" if name in ("locals", "vars", "dir") and not exprs else "r"
         return nd, self.F(method, self.num(nd.id, e), c, at=e)
 
     # -- functions -------------------------------------------------------------
@@ -780,8 +808,9 @@ class Rewriter:
             for c in g.ifs:
                 t = self.node(c, "test")
                 self.depth += 1
+                self.only_truth(c, e)
                 v = self.operands(t, [c])[0]
-                ifs.append(self.F("ct", self.num(t.id, c), self.num(self.depth, c), v, at=c))
+                ifs.append(self.F("ct", self.num(t.id, c), self.num(self.depth, c), v, at=self.blamed(c)))
             gens.append(ast.comprehension(target, it, ifs, g.is_async))
         if isinstance(e, ast.DictComp):
             key = self.F("ek", self.push(e.key), at=e.key)
@@ -1058,6 +1087,7 @@ class Rewriter:
     def s_Assert(self, s):
         nd = self.node(s, "assert")
         self.begin(nd)
+        self.only_truth(s.test, s)
         s.test = self.F("as_", self.num(nd.id, s), self.num(self.depth, s), self.operands(nd, [s.test])[0], at=s.test)
         if s.msg is not None:
             s.msg = self.F("x", self.push(s.msg), at=s.msg)
@@ -1178,6 +1208,7 @@ class Rewriter:
 
     def s_If(self, s):
         nd = self.node(s, "if", None, self.pos(s.test))
+        self.only_truth(s.test, s)
         self.begin(nd)
         self.depth += 1
         d = self.depth
@@ -1185,7 +1216,7 @@ class Rewriter:
         jumps = escapes(s.body) or escapes(s.orelse)
         self.guard(s.body, nd, "true")
         self.guard(s.orelse, nd, "false")
-        s.test = self.F("t", self.num(nd.id, s), self.num(d, s), self.operands(nd, [s.test])[0], at=s.test)
+        s.test = self.F("t", self.num(nd.id, s), self.num(d, s), self.operands(nd, [s.test])[0], at=self.blamed(s.test))
         self.stmt = 0
         before = self.skip(taken, other, s)
         first = self.skip(other, taken, s)
@@ -1196,6 +1227,7 @@ class Rewriter:
 
     def s_While(self, s):
         nd = self.node(s, "while", None, self.pos(s.test))
+        self.only_truth(s.test, s)
         self.begin(nd)
         self.depth += 1
         d = self.depth
@@ -1204,7 +1236,7 @@ class Rewriter:
         changed = self.changes(s.body)
         later, self.later = self.later, []
         self.guard(s.body, nd, "true")
-        s.test = self.F("t", self.num(nd.id, s), self.num(d, s), self.operands(nd, [s.test])[0], at=s.test)
+        s.test = self.F("t", self.num(nd.id, s), self.num(d, s), self.operands(nd, [s.test])[0], at=self.blamed(s.test))
         self.stmt = 0
         s.body = self.block(s.body)
         s.orelse = self.block(s.orelse)
@@ -1339,6 +1371,7 @@ class Rewriter:
             if c.guard is not None:
                 g = self.node(c.guard, "if")
                 self.begin(g)
+                self.only_truth(c.guard, c.guard)
                 v = self.operands(g, [c.guard])[0]
                 self.stmt = 0
                 test = self.F("tg_", self.num(g.id, c.guard), self.num(d, c.guard), v, at=c.guard)

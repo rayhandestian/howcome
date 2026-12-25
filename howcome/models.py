@@ -198,7 +198,7 @@ def m_vars(F, ev, func, a, k, aevs, kevs):
 @model(dir)
 def m_dir(F, ev, func, a, k, aevs, kevs):
     r = func(*a, **k)
-    return [n for n in r if type(n) is not str or n[:4] != "__hc"] if type(r) is list else r
+    return [n for n in r if type(n) is not str or n[:3] != "@hc" and n != "__hc0__"] if type(r) is list else r
 
 
 @model(repr)

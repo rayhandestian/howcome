@@ -1375,8 +1375,8 @@ def exception_event(e):
 def frame_of(f):
     """The recorder's frame for a frame of the program."""
     code = f.f_code
-    for n in reversed(code.co_varnames):
-        if n[:4] == "__hc" and n in f.f_locals:
+    for n in reversed(code.co_varnames + code.co_cellvars):  # the latter if a function in it uses its variables
+        if n[:3] == "@hc" and n in f.f_locals:
             return f.f_locals[n]
     if code.co_name == "<module>" or not code.co_flags & 1:
         r = f.f_globals.get("__hc0__")
@@ -1408,13 +1408,13 @@ def clean_traceback(e):
     before = None
     while tb is not None:
         n = tb.tb_next
-        last = None
+        ours = []
         while n is not None and n.tb_frame.f_code.co_filename.startswith(HERE):
-            last, n = n, n.tb_next
-        if n is not tb.tb_next:
+            ours.append(n.tb_frame)
+            n = n.tb_next
+        if ours:
             tb.tb_next = n
-        if last is not None and last.tb_frame.f_code is find_method.__code__ and hasattr(CARRY, "co_positions"):
-            at = name_before(tb.tb_frame.f_code, tb.tb_lasti, last.tb_frame.f_locals["name"])
+            at = relocated(tb, ours) if hasattr(CARRY, "co_positions") else None
             if at is not None:
                 tb = types.TracebackType(n, tb.tb_frame, *at)
                 if before is None:
@@ -1424,23 +1424,35 @@ def clean_traceback(e):
         before, tb = tb, n
 
 
+def relocated(tb, ours):
+    """Where Python says an error happened, if one call of the recorder does what takes Python several steps.
+
+    x.foo() has become one call that also looks foo up. If there is no foo, Python blames x.foo and not the call.
+    In x.foo += 1, it blames x.foo if the result cannot be stored.
+    """
+    codes = [f.f_code for f in ours[:2]]
+    if ours[-1].f_code is find_method.__code__:
+        return name_before(tb.tb_frame.f_code, tb.tb_lasti, "LOAD_CONST", ours[-1].f_locals["name"])
+    if codes[0] is Frame.az.__code__ and codes[-1] in [f.__code__ for f in (Frame.set_attr, Frame.set_item, Frame.set_slice)]:
+        return name_before(tb.tb_frame.f_code, tb.tb_lasti, "LOAD_", ("a1", "a2", "a3"))
+
+
 NAMES_AT = {}
 
 
-def name_before(code, at, name):
-    """x.foo() has become one call that also looks foo up. If there is no foo, Python blames x.foo and not the call.
-
-    So this finds the place of the name among the arguments, which rewrite.py has given the position of x.foo.
-    """
+def name_before(code, at, how, name):
+    """The place of the last use of a name before `at`. rewrite.py has given it the position that is to be blamed."""
     key = code, at, name
     if key not in NAMES_AT:
         found = None
         ops = [op for op in dis.get_instructions(code) if op.offset <= at]
         for op in reversed(ops[:-1]):
-            if op.opname.startswith("CALL"):
+            if type(name) is str and op.opname.startswith("CALL"):
                 break
-            if op.argval == name and op.opname.startswith("LOAD_CONST"):
+            if op.opname.startswith(how) and (op.argval == name or type(name) is tuple and op.argval in name):
                 found = op.offset, op.positions.lineno
+                if type(name) is tuple:
+                    break  # and of a method, the first: the others are arguments
         NAMES_AT[key] = found
     return NAMES_AT[key]
 
@@ -1542,9 +1554,9 @@ class Frame:
     def lc(self, nid, v):
         """locals(), vars() and dir(), without the recorder's own variables."""
         if type(v) is list:
-            v = [k for k in v if k[:4] != "__hc"]
-        elif type(v) is dict and any(type(k) is str and k[:4] == "__hc" and k != "__hc0__" for k in v):
-            v = {k: x for k, x in v.items() if k[:4] != "__hc"}
+            v = [k for k in v if k[:3] != "@hc" and k != "__hc0__"]
+        elif type(v) is dict and any(type(k) is str and k[:3] == "@hc" for k in v):
+            v = {k: x for k, x in v.items() if k[:3] != "@hc"}
         if type(v) is dict:
             evs = {k: (x, self.v.get(k), None) for k, x in v.items() if self.v.get(k) is not None}
             if self.m is not self:
@@ -1576,6 +1588,7 @@ class Frame:
             r = nd.fn(a)
             if nd.label == "not ":
                 ev[W] = (current(a),)
+                ev[P] = (grown(evs[0], a),)
         else:
             r = invoke(ev, nd.fn, (a,), NOKW, evs, NOKW, a, evs[0])
             if nd.label == "not ":
@@ -1626,9 +1639,41 @@ class Frame:
         self.s.append([nid, "bool", evs, last, snap(r), self.ctl, None, tick(), None, None])
         return r
 
+    def blt(self, nid, r):
+        """The same where only the truth of the result matters."""
+        evs = self.since_mark()
+        ST.lr = None
+        if type(r) is bool:
+            self.s.append([nid, "bool", evs, evs[-1], r, self.ctl, None, tick(), None, None])
+            return r
+        nd = NODES[nid]
+        last = grown(evs[-1], r)
+        v = snap(r)
+        if len(evs) < len(nd.ch):  # the last one settled it, so it has been asked already
+            t = nd.label == "or"
+        else:
+            t = True if r else False
+            ST.lr = None
+        w = (current(r),) if type(r) in PLAIN and type(r) not in ATOM else None
+        self.s.append([nid, "bool", (*evs[:-1], last), last, v, self.ctl, None, tick(), None, w])
+        return t
+
+    def cet(self, nid, r):
+        """Like ce() where only the truth of the result matters."""
+        t = r
+        if type(r) is not bool:
+            i = len(self.s) - 1
+            while self.s[i] is not MARK:
+                i -= 1
+            t = len(self.s) - 1 - i == len(NODES[nid].ch) and bool(r)
+        self.ce(nid, r)
+        return t
+
     def tv(self, v):
         r = True if v else False
         ST.lr = None
+        if type(v) not in ATOM:
+            self.s[-1] = grown(self.s[-1], v)
         self.s.append(r)
         return r
 
@@ -2247,7 +2292,10 @@ class Frame:
             o = v
             v = True if v else False
             ST.lr = None
-            w = (current(o),) if type(o) in PLAIN and type(o) not in ATOM else None
+            w = None
+            if type(o) in PLAIN and type(o) not in ATOM:
+                w = (current(o),)
+                evs = (grown(evs[0], o),)
         else:
             w = None
         n = tick()
@@ -2367,6 +2415,8 @@ class Frame:
         evs = NODES[nid].kids(self)
         r = True if v else False
         ST.lr = None
+        if type(v) not in ATOM:
+            evs = (grown(evs[0], v),)
         if r:
             w = (current(v),) if type(v) in PLAIN and type(v) not in ATOM else None
             self.cs[d] = self.ctl = [nid, "test", evs, None, True, None if ST.full else self.ctl, None, tick(), None, w]
@@ -2644,6 +2694,8 @@ class Frame:
         evs = NODES[nid].kids(self)
         r = True if v else False
         ST.lr = None
+        if type(v) not in ATOM:
+            evs = (grown(evs[0], v),)
         ev = [nid, "test", evs, None, r, self.cs[d - 1], None, tick(), None, None]
         self.cs[d] = self.ctl = ev
         if not r and not ST.full:

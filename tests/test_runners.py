@@ -54,6 +54,29 @@ def test_more_lines():
             1, 2
         ) == 3)
 """
+MORE = """import unittest
+
+class Test(unittest.TestCase):
+    def test_parts(self):
+        for n in (1, 2):
+            with self.subTest(n=n):
+                self.assertEqual(n, 1)
+
+def test_captured():
+    n = 5
+    get = lambda: n
+    assert get() == 11 or any(n > i for i in range(5, 7))
+
+def test_missing():
+    d = {}
+    d["b"] += 1
+
+def test_cause():
+    try:
+        1 / 0
+    except ZeroDivisionError as e:
+        raise KeyError("k") from e
+"""
 UNITTEST = """import unittest
 from shop import price
 
@@ -97,6 +120,14 @@ def test_pytest(tmp_path):
     assert "How come 7?" in said and "3 + 4" in said
     assert 'print("asked for", n * 100)' in why(d, "1100", "-m", *command)
     assert "int(\"4x\")" in why(d, "4x", "-m", *command)
+
+
+def test_pytest_styles(tmp_path):
+    (tmp_path / "test_more.py").write_text(MORE, "utf-8")
+    for style in ("-l", "--tb=long", "--tb=short", "--tb=native"):
+        command = ["pytest", "-q", "-p", "no:cacheprovider", style, "test_more.py"]
+        assert run(tmp_path, "howcome", "--no-open", "-o", "r.html", "-m", *command) == run(tmp_path, *command)
+    assert "n = 5" in why(tmp_path, "5 == 11", "-m", "pytest", "-p", "no:cacheprovider", "test_more.py")
 
 
 def test_unittest(tmp_path):

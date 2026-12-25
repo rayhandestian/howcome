@@ -19,12 +19,13 @@ with open(os.path.join(HERE, "errors.txt"), encoding="utf-8") as f:
 def run(folder, *command):
     env = {**os.environ, "PYTHONPATH": os.path.join(HERE, "..")}
     p = subprocess.run([sys.executable, *command, "p.py"], cwd=folder, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    return p.returncode, p.stdout, re.sub(r"howcome: r\.html\n", "", p.stderr)
+    address = lambda text: re.sub(r"0x[0-9a-f]+", "0x", text)
+    return p.returncode, address(p.stdout), address(p.stderr).replace("howcome: r.html\n", "")
 
 
 @pytest.mark.parametrize("i", range(len(PROGRAMS)))
 def test_same_error(i, tmp_path):
-    if PROGRAMS[i].startswith("# not on 3.10") and sys.version_info < (3, 11):
-        pytest.skip("Python 3.10 blames another line of an assert")
+    if PROGRAMS[i].startswith("# not on %d.%d" % sys.version_info[:2]):
+        pytest.skip("this version blames another place")
     (tmp_path / "p.py").write_text(PROGRAMS[i], "utf-8")
     assert run(tmp_path, "-m", "howcome", "--no-open", "-o", "r.html") == run(tmp_path)

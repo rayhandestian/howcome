@@ -1740,7 +1740,9 @@ function mount(root, data, options = {}) {
       const [g, n] = sieved;
       const { text, tail } = condition(g);
       const there = T.node(g).l0 === nd.l0 ? "" : ` on ${where(T.node(g)).replace(/^Line/, "line")}`;
-      li.append(h("p", { class: "because" }, "nothing got through, because ", chip(g, "why", () => turn(i, g, true), text), ` ${tail}${there}${n > 1 ? `, ${n} times` : ""}`));
+      const by = chip(g, "why", () => turn(i, g, true), text);
+      if (T.node(g).kind === "call") li.append(h("p", { class: "because" }, "nothing got through: ", by, `${there} kept ${n > 1 ? `all ${n}` : "it"} out`)); // filter() and the like
+      else li.append(h("p", { class: "because" }, "nothing got through, because ", by, ` ${tail}${there}${n > 1 ? `, ${n} times` : ""}`));
     }
     for (const { e } of step.path) {
       if (T.x[e] && T.x[e].absent && T.p[e][1] >= 0) li.append(h("p", { class: "note" }, "There is no ", chip(T.p[e][1], "", () => turn(i, T.p[e][1]), T.show(T.p[e][1])), " in it", T.x[e].absent === 1 ? "." : [", but there is ", h("code", {}, T.x[e].absent), "."]));
