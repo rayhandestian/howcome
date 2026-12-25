@@ -781,7 +781,11 @@ class Tale:
             if sieved:
                 t, n = sieved
                 where = "" if self.node(t).l0 == nd.l0 else f" on {at(self.node(t))}"
-                res.append(f"{pad}{paint(f'nothing got through, because {self.test_words(t)}{where}' + (f', {n} times' if n > 1 else ''), '35')}")
+                if self.node(t).kind == "call":  # filter() and the like
+                    said = f"nothing got through: `{re.sub(chr(10) + ' *', ' ', self.source(self.node(t)))}`{where} kept {f'all {n}' if n > 1 else 'it'} out"
+                else:
+                    said = f"nothing got through, because {self.test_words(t)}{where}" + (f", {n} times" if n > 1 else "")
+                res.append(f"{pad}{paint(said, '35')}")
             for x in s["path"]:
                 if self.x[x[0]].__class__ is dict and "absent" in self.x[x[0]] and self.p[x[0]][1] >= 0:
                     near = self.x[x[0]]["absent"]

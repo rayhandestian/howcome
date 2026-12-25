@@ -1071,3 +1071,40 @@ def grow(ys):
 ys = []; ys.extend(grow(ys)); print(ys)
 zs = []; zs += grow(zs); print(zs)
 xs.extend(g(KeyError))
+---
+import itertools as it, functools
+def drain(m, n=9):
+    out = []
+    for _ in range(n):
+        try: out.append(next(m))
+        except StopIteration: out.append("stop")
+        except Exception as e: out.append(type(e).__name__)
+    return out
+class Bad:
+    def __init__(self): self.n = 0
+    def __iter__(self): return self
+    def __next__(self):
+        self.n += 1
+        if self.n == 2: raise ValueError
+        if self.n > 4: raise StopIteration
+        return self.n
+print(drain(map(int, ["1", "x", "3"])))
+print(drain(map(next, [iter([1]), iter([]), iter([2])])))
+print(drain(filter(int, ["1", "x", "0", "3"])))
+print(drain(filter(None, Bad())))
+print(drain(enumerate(Bad(), 5)), drain(zip(Bad(), "abcdef")), drain(zip("abcdef", Bad())), drain(zip()))
+print(drain(it.takewhile(int, ["1", "x", "2", "0", "3"])), drain(it.dropwhile(int, ["1", "x", "0", "3"])), drain(it.filterfalse(int, ["1", "x", "0"])))
+print(drain(it.compress(Bad(), [1, 1, 1, 1])), drain(it.accumulate([1, "a", 3])), drain(it.accumulate([1, 2], initial=0)), drain(it.accumulate([])))
+print(drain(it.chain([1], Bad(), 5, [2])), drain(it.islice(Bad(), 1, None)), drain(it.zip_longest(Bad(), "ab")), drain(it.starmap(pow, [(2, 3), (1,), (2, 2)])))
+print(drain(map(lambda x: x + 1, map(int, ["1", "x", "3"]))), drain(iter(Bad())), drain(x for x in Bad()))
+print(drain(((k, list(g)) for k, g in it.groupby("aab"))), drain(map(lambda p: (p[0], len(list(p[1]))), it.groupby(Bad()))))
+print(drain(it.pairwise(Bad())), drain(it.chain.from_iterable([[1], Bad()])), drain(it.tee(Bad())[1]))
+def roundrobin(*iterables):
+    iterators = map(iter, iterables)
+    for n in range(len(iterables), 0, -1):
+        iterators = it.cycle(it.islice(iterators, n))
+        yield from map(next, iterators)
+print(list(roundrobin("ABC", "D", "EF")))
+print(functools.reduce(lambda a, b: a * b, [1, 2, 3]), functools.reduce(max, [], 4))
+print(next(filter(lambda v: v > 5, [1, 2]), "none"))
+for i, v in enumerate(Bad()): print(i, v)

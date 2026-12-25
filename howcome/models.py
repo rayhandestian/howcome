@@ -53,6 +53,7 @@ from .runtime import (
     It,
     Shadow,
     Source,
+    Steps,
     all_elems,
     call,
     current,
@@ -510,16 +511,18 @@ def m_enumerate(F, ev, func, a, k, aevs, kevs):
     inner = pairs(o, oe, F, ev[N])
     se = aevs[1] if len(a) > 1 else kevs.get("start")
 
-    def gen():
-        i = start
-        nid = ev[N]
-        for v, e in inner:
-            c = [nid, "count", (se,), None, i, F.ctl, None, tick(), None, None]
-            t = (i, v)
-            yield t, [nid, "tuple", (c, e), None, snap(t), F.ctl, None, tick(), (c, e), None]
-            i += 1
+    i = start - 1
+    nid = ev[N]
 
-    return ours(F, ev, enumerate, gen())
+    def step():
+        nonlocal i
+        v, e = next(inner)
+        i += 1
+        c = [nid, "count", (se,), None, i, F.ctl, None, tick(), None, None]
+        t = (i, v)
+        return t, [nid, "tuple", (c, e), None, snap(t), F.ctl, None, tick(), (c, e), None]
+
+    return ours(F, ev, enumerate, Steps(step))
 
 
 @model(zip)
@@ -529,30 +532,30 @@ def m_zip(F, ev, func, a, k, aevs, kevs):
     its = [pairs(o, e, F, ev[N]) for o, e in zip(a, aevs)]
     strict = k.get("strict", False)
 
-    def gen():
-        nid = ev[N]
-        if not its:
-            return
-        while True:
-            got = []
-            for i, it in enumerate(its):
-                x = next(it, None)
-                if x is None:
-                    if strict:
-                        if i:
-                            s = " " if i == 1 else "s 1-"
-                            raise ValueError(f"zip() argument {i + 1} is shorter than argument{s}{i}")
-                        for j, other in enumerate(its[1:], 1):
-                            if next(other, None) is not None:
-                                s = " " if j == 1 else "s 1-"
-                                raise ValueError(f"zip() argument {j + 1} is longer than argument{s}{j}")
-                    return
-                got.append(x)
-            t = tuple([x[0] for x in got])
-            es = tuple([x[1] for x in got])
-            yield t, [nid, "tuple", es, None, snap(t), F.ctl, None, tick(), es, None]
+    nid = ev[N]
 
-    return ours(F, ev, zip, gen())
+    def step():
+        got = []
+        for i, it in enumerate(its):
+            x = next(it, None)
+            if x is None:
+                if strict:
+                    if i:
+                        s = " " if i == 1 else "s 1-"
+                        raise ValueError(f"zip() argument {i + 1} is shorter than argument{s}{i}")
+                    for j, other in enumerate(its[1:], 1):
+                        if next(other, None) is not None:
+                            s = " " if j == 1 else "s 1-"
+                            raise ValueError(f"zip() argument {j + 1} is longer than argument{s}{j}")
+                raise StopIteration
+            got.append(x)
+        if not got:
+            raise StopIteration
+        t = tuple([x[0] for x in got])
+        es = tuple([x[1] for x in got])
+        return t, [nid, "tuple", es, None, snap(t), F.ctl, None, tick(), es, None]
+
+    return ours(F, ev, zip, Steps(step))
 
 
 @model(map)
@@ -562,22 +565,17 @@ def m_map(F, ev, func, a, k, aevs, kevs):
     f = a[0]
     its = [pairs(o, e, F, ev[N]) for o, e in zip(a[1:], aevs[1:])]
 
-    def gen():
-        nid = ev[N]
-        while True:
-            got = []
-            for it in its:
-                x = next(it, None)
-                if x is None:
-                    return
-                got.append(x)
-            es = tuple([x[1] for x in got])
-            e = [nid, "callback", (None,) + es, None, None, F.ctl, None, tick(), None, None]
-            r = call(F, e, f, tuple([x[0] for x in got]), NOKW, es, NOKW)
-            e[V] = snap(r)
-            yield r, e
+    nid = ev[N]
 
-    return ours(F, ev, map, gen())
+    def step():
+        got = [next(it) for it in its]
+        es = tuple([x[1] for x in got])
+        e = [nid, "callback", (None,) + es, None, None, F.ctl, None, tick(), None, None]
+        r = call(F, e, f, tuple([x[0] for x in got]), NOKW, es, NOKW)
+        e[V] = snap(r)
+        return r, e
+
+    return ours(F, ev, map, Steps(step))
 
 
 @model(filter)
@@ -587,9 +585,11 @@ def m_filter(F, ev, func, a, k, aevs, kevs):
     f, o = a
     inner = pairs(o, aevs[1], F, ev[N])
 
-    def gen():
-        nid = ev[N]
-        for v, e in inner:
+    nid = ev[N]
+
+    def step():
+        while True:
+            v, e = next(inner)
             if f is None:
                 r, c = v, e
             else:
@@ -599,11 +599,12 @@ def m_filter(F, ev, func, a, k, aevs, kevs):
             t = [nid, "test", (c,), None, bool(r), F.ctl, None, tick(), None, None]
             ST.lr = None
             if t[V]:
-                yield v, [nid, "put", (e,), e, e[V] if e is not None else snap(v), t, None, tick(), None, None]
-            else:
-                ev[W] = (ev[W] or ()) + (t,) if len(ev[W] or ()) < 200 else ev[W]
+                return v, [nid, "put", (e,), e, e[V] if e is not None else snap(v), t, None, tick(), None, None]
+            left_out.append(t)
 
-    return ours(F, ev, filter, gen())
+    left_out = []
+    ev[W] = (*(ev[W] or ()), [nid, "drop", left_out, None, None, None, None, tick(), None, None])
+    return ours(F, ev, filter, Steps(step))
 
 
 @model(reversed)
@@ -2441,11 +2442,7 @@ TM[types.GeneratorType] = {"send": g_send}
 
 @model(itertools.chain)
 def m_chain(F, ev, func, a, k, aevs, kevs):
-    def gen():
-        for o, e in zip(a, aevs):
-            yield from pairs(o, e, F, ev[N])
-
-    return ours(F, ev, itertools.chain, gen())
+    return ours(F, ev, itertools.chain, itertools.chain.from_iterable(pairs(o, e, F, ev[N]) for o, e in zip(a, aevs)))
 
 
 def m_combos(func):
@@ -2502,27 +2499,46 @@ def m_picking(func, gen):
 
 
 def takewhile(F, ev, f, inner):
-    for v, e in inner:
+    over = False
+
+    def step():
+        nonlocal over
+        if over:
+            raise StopIteration
+        v, e = next(inner)
         t = tested(F, ev, f, v, e)
         if not t[V]:
-            return
-        yield v, picked(ev, v, e, t)
+            over = True
+            raise StopIteration
+        return v, picked(ev, v, e, t)
+
+    return Steps(step)
 
 
 def dropwhile(F, ev, f, inner):
     t = None
-    for v, e in inner:
-        if t is None or t[V]:
-            t = tested(F, ev, f, v, e)
-        if not t[V]:
-            yield v, picked(ev, v, e, t)
+
+    def step():
+        nonlocal t
+        while True:
+            v, e = next(inner)
+            if t is None or t[V]:
+                t = tested(F, ev, f, v, e)
+            if not t[V]:
+                return v, picked(ev, v, e, t)
+
+    return Steps(step)
 
 
 def filterfalse(F, ev, f, inner):
-    for v, e in inner:
-        t = tested(F, ev, f, v, e)
-        if not t[V]:
-            yield v, picked(ev, v, e, t)
+    def step():
+        while True:
+            v, e = next(inner)
+            t = tested(F, ev, f, v, e)
+            if not t[V]:
+                return v, picked(ev, v, e, t)
+
+    return Steps(step)
 
 
 m_picking(itertools.takewhile, takewhile)
@@ -2536,13 +2552,15 @@ def m_compress(F, ev, func, a, k, aevs, kevs):
         return rt.opaque(F, ev, func, a, k, aevs, kevs)
     data, wanted = [pairs(o, e, F, ev[N]) for o, e in zip(a, aevs)]
 
-    def gen():
-        for (v, e), (w, we) in zip(data, wanted):
+    def step():
+        while True:
+            v, e = next(data)
+            w, we = next(wanted)
             t = tested(F, ev, None, w, we)
             if t[V]:
-                yield v, picked(ev, v, e, t)
+                return v, picked(ev, v, e, t)
 
-    return ours(F, ev, func, gen())
+    return ours(F, ev, func, Steps(step))
 
 
 @model(itertools.islice)
@@ -2556,10 +2574,14 @@ def m_islice(F, ev, func, a, k, aevs, kevs):
 def tuples(ev, F, native):
     """Turns tuples of (value, event) into (tuple of values, its event)."""
     nid = ev[N]
-    for t in native:
+
+    def step():
+        t = next(native)
         es = tuple([x[1] for x in t])
         v = tuple([x[0] for x in t])
-        yield v, [nid, "tuple", es, None, snap(v), F.ctl, None, tick(), es, None]
+        return v, [nid, "tuple", es, None, snap(v), F.ctl, None, tick(), es, None]
+
+    return Steps(step)
 
 
 @model(itertools.zip_longest)
@@ -2599,13 +2621,15 @@ def m_groupby(F, ev, func, a, k, aevs, kevs):
         ST.lr = None
         return r
 
-    def gen():
-        for v, group in itertools.groupby(pairs(a[0], aevs[0], F, ev[N]), of):
-            g = [ev[N], "item", (ev,), None, rt.Snap(("_grouper", -1, ())), F.ctl, None, tick(), None, None]
-            t = (v, It(group, type(group), g))
-            yield t, [ev[N], "tuple", (last[0], g), None, snap(t), F.ctl, None, tick(), (last[0], g), None]
+    native = itertools.groupby(pairs(a[0], aevs[0], F, ev[N]), of)
 
-    return ours(F, ev, func, gen())
+    def step():
+        v, group = next(native)
+        g = [ev[N], "item", (ev,), None, rt.Snap(("_grouper", -1, ())), F.ctl, None, tick(), None, None]
+        t = (v, It(group, type(group), g))
+        return t, [ev[N], "tuple", (last[0], g), None, snap(t), F.ctl, None, tick(), (last[0], g), None]
+
+    return ours(F, ev, func, Steps(step))
 
 
 @model(itertools.accumulate)
@@ -2619,19 +2643,22 @@ def m_accumulate(F, ev, func, a, k, aevs, kevs):
 
 def folded(F, ev, f, inner, start=None):
     """The results of putting elements together one after the other: accumulate() and reduce()."""
-    acc = start
-    if acc is not None:
-        yield acc
-    for v, e in inner:
+    acc = None
+
+    def step():
+        nonlocal acc
         if acc is None:
-            acc = v, e
-        else:
-            x = [ev[N], "folded", (acc[1], e), None, None, F.ctl, None, tick(), None, None]
-            r = call(F, x, f, (acc[0], v), NOKW, (acc[1], e), NOKW)
-            x[V] = snap(r)
-            ST.lr = None
-            acc = r, x
-        yield acc
+            acc = start or next(inner)
+            return acc
+        v, e = next(inner)
+        x = [ev[N], "folded", (acc[1], e), None, None, F.ctl, None, tick(), None, None]
+        r = call(F, x, f, (acc[0], v), NOKW, (acc[1], e), NOKW)
+        x[V] = snap(r)
+        ST.lr = None
+        acc = r, x
+        return acc
+
+    return Steps(step)
 
 
 @model(functools.reduce)

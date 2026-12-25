@@ -1087,6 +1087,24 @@ def pairs(o, ev, F, nid):
     return it_other(iter(o), ev, F, nid)
 
 
+class Steps:
+    """An iterator made of a function that gives the next value, or raises StopIteration.
+
+    A generator would be simpler, but is dead after an error. next() on a map() goes on after one.
+    """
+
+    __slots__ = ("step",)
+
+    def __init__(self, step):
+        self.step = step
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return self.step()
+
+
 class Later:
     """What `async for` runs over: passes every value on, and tells the frame about it."""
 
@@ -1126,9 +1144,12 @@ def rounds_later(F, nid, o, e):
 
 
 def it_ours(o, ev, F, nid):
-    for v in o:
+    def step():
+        v = next(o)
         ly, ST.ly = ST.ly, None
-        yield v, ly[1] if ly is not None and ly[0] is v else None
+        return v, ly[1] if ly is not None and ly[0] is v else None
+
+    return Steps(step)
 
 
 def item(nid, ev, v, F, i):
@@ -1219,7 +1240,9 @@ def it_other(it, ev, F, nid):
         d = DONE.get(id(it))
         if d is not None and d[0]() is it:
             ev[W] = (ev[W] or ()) + (d[1],)
-    while True:
+
+    def step():
+        nonlocal i
         if ST.ly is not None:
             fed()
         ST.lr = None
@@ -1228,7 +1251,7 @@ def it_other(it, ev, F, nid):
         except StopIteration:
             if gen and i:
                 DONE[id(it)] = weakref.ref(it), [nid, "used", (), None, None, None, None, tick(), None, None]
-            return
+            raise
         ly, lr = ST.ly, ST.lr
         ST.ly = ST.lr = None
         if ly is not None and ly[0] is v:
@@ -1237,8 +1260,10 @@ def it_other(it, ev, F, nid):
             e = lr[1]
         else:
             e = None
-        yield v, e if e is not None else item(nid, ev, v, F, i)
         i += 1
+        return v, e if e is not None else item(nid, ev, v, F, i - 1)
+
+    return Steps(step)
 
 
 PAIRS = {

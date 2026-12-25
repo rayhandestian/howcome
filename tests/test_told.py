@@ -285,6 +285,11 @@ CASES = {
         "none",
         ["nothing got through, because `x < 0` was False", "!nothing to go through"],
     ),
+    "nothing filtered": (
+        "print(sum(filter(lambda v: v > 5, [1, 2])))\n",
+        "0",
+        ["nothing got through: `filter(lambda v: v > 5, [1, 2])` kept all 2 out"],
+    ),
     "nothing summed": (
         "def big(xs):\n    for x in xs:\n        if x > 5:\n            yield x\nprint(sum(big([1, 2])))\n",
         "0",
