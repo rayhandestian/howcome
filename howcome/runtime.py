@@ -92,6 +92,7 @@ class State:
         self.thread = get_ident()
         self.sent = None  # what was just given to generator.send
         self.gave = {}  # id of a value -> (value, event of the coroutine's return)
+        self.finals = False  # whether a class of the program has a __del__
         self.seeded = None  # the last call of random.seed
         self.callees = []  # of calls with * or ** that are being put together
         self.depth = 0  # how many calls are in progress, as the program would count them
@@ -147,11 +148,23 @@ def sweep():
     count = sys.getrefcount
     dead = [i for i, s in SH.items() if count(s.obj) <= ALONE]
     for i in dead:
-        del SH[i]
+        SH.pop(i, None)
     if len(ATTR) > 1000:
         for i in [i for i, a in ATTR.items() if type(a[0]) is not weakref.ref and count(a[0]) <= ALONE]:
             del ATTR[i]
     ST.sweep = max(20_000, 2 * len(SH))
+    return len(dead)
+
+
+def tidy():
+    """Before something is printed, if a class of the program has a __del__ that may want to print something first."""
+    ST.finals = False
+    try:
+        for _ in range(20):
+            if len(SH) > 5000 or not sweep():
+                break
+    finally:
+        ST.finals = True
 
 
 def housekeep(n):
@@ -556,9 +569,25 @@ def attr_event(obj, name, v):
 
 
 def as_dict(o, d, ev):
-    """d is o.__dict__."""
-    if type(o) is not MODULE:
-        new_dict(d, {k: (v, attr_event(o, k, v), None) for k, v in d.items()}, ev)
+    """d is o.__dict__. Its shadow must not keep anything alive that o itself has let go of."""
+    if type(o) is MODULE:
+        return
+    i = id(o)
+    try:
+        r = weakref.ref(o, lambda _: changed_dict(i))
+    except TypeError:
+        return
+    new_dict(d, {k: (v, attr_event(o, k, v), None) for k, v in d.items()}, ev)
+    DICTS_OF[i] = r, id(d)
+
+
+DICTS_OF = {}  # id of an object -> (weak reference, id of its __dict__), if that has a shadow
+
+
+def changed_dict(i):
+    r = DICTS_OF.pop(i, None)
+    if r is not None:
+        SH.pop(r[1], None)
 
 
 def whole(o, ev, nid, ctl, depth=3):
@@ -1883,6 +1912,8 @@ class Frame:
         self.set_attr(nid, v, o, nd.label, evs)
 
     def set_attr(self, nid, v, o, name, evs):
+        if DICTS_OF:
+            changed_dict(id(o))
         if type(v) not in ATOM:
             evs = (fresh(evs[0], v), *evs[1:])
         ev = [nid, "set", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
@@ -2043,6 +2074,7 @@ class Frame:
         nd = NODES[nid]
         nd.kids(self)
         delattr(o, nd.label)
+        changed_dict(id(o))
         a = ATTR.get(id(o))
         if a is not None:
             a[1].pop(nd.label, None)
@@ -2237,6 +2269,7 @@ class Frame:
         key, names = nd.info
         ev = [nid, "def", (), None, snap(cls), self.ctl, None, tick(), None, None]
         self.v[key] = ev
+        ST.finals = ST.finals or "__del__" in names
         d = {}
         for n, k in names.items():
             e = self.v.pop(k, None)

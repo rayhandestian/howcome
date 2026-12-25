@@ -1442,6 +1442,8 @@ def real_write(f, t):
 
 @model(print)
 def m_print(F, ev, func, a, k, aevs, kevs):
+    if ST.finals:
+        rt.tidy()
     f = k.get("file")
     if f is None:
         f = sys.stdout

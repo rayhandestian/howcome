@@ -383,3 +383,35 @@ print(reprlib.repr(10**4300)[:40])
 x = 10**5000
 print(x > 3)
 print(x)
+---
+class D:
+    def __init__(self, n): self.n = n
+    def __del__(self): print("del", self.n)
+class Box: pass
+b = Box(); b.x = D(1); b.y = [D(2)]
+print(sorted(vars(b)), len(b.__dict__))
+b.x = 5
+print("after 1")
+del b.y
+print("after 2")
+b.z = D(3)
+print(list(b.__dict__))
+del b
+print("after 3")
+---
+class D:
+    def __init__(self, n): self.n = n
+    def __del__(self): print("del", self.n)
+def f():
+    xs = [D(1), D(2)]
+    print("in f", len(xs))
+f()
+print("out")
+xs = {"a": [D(3)]}
+xs = None
+print("gone")
+for i in range(2):
+    ys = [D(i + 10)]
+    print("round", i)
+ys = []
+print("end")

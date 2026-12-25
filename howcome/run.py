@@ -300,7 +300,7 @@ def reset():
 
     reset_nodes()
     rewrite.GUARDS.clear()
-    for d in (SH, ATTR, MODF, FILES_IN, OUTF, rt.STARTS, rt.CACHES, rt.GENS, rt.DONE, models.BUFS, models.WR, models.SOURCES):
+    for d in (SH, ATTR, MODF, FILES_IN, OUTF, rt.STARTS, rt.CACHES, rt.GENS, rt.DONE, rt.DICTS_OF, models.BUFS, models.WR, models.SOURCES):
         d.clear()
     KEEP.clear()
     models.Stdin.src = None
