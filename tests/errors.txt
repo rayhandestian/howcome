@@ -1409,7 +1409,7 @@ sys.exit("stop")
 ---
 from concurrent.futures import ThreadPoolExecutor
 import time
-p = ThreadPoolExecutor(3)
+p = ThreadPoolExecutor(1)
 fs = [p.submit(lambda i: (time.sleep(.02), print("job", i)), i) for i in range(4)]
 print("main over")
 ---

@@ -11,7 +11,7 @@
 | `files` | the recorded source files: `name`, `text`, and where Python can tell (3.12 and later) `cold`, the lines that never ran, and `guards`, what decides whether a range of lines runs |
 | `sources` | the texts that were read: files, standard input, command line arguments |
 | `outs` | what was written: `stdout`, `stderr`, `error` for a traceback, and files by name. `chunks` is a list of `[text, event]`, event being -1 where the origin is not known |
-| `nodes` | places in the source: `[file, kind, line, column, end line, end column, label, operands, statement, operator]`; operands and statement are indexes of other nodes |
+| `nodes` | places in the source: `[file, kind, line, column, end line, end column, label, operands, statement, operator]`; operands and statement are indexes of other nodes. The operator is there for `x += y`; if `d["a"]` could have been set and was not, the key is there as `s:a`, or `i:0` for `d[0]` |
 | `texts` | a pool of strings that the values refer to |
 | `kinds` | names of the kinds of events |
 | `events` | the events, as columns of equal length |
@@ -26,7 +26,7 @@ The columns of `events`, by letter. An event is referred to by its index, -1 mea
 | `s` | the event that this value was copied from unchanged, or -1 |
 | `v`, `t` | the value, an index into `texts`; `t` is 1 if it is a string, and 0 if the text is the value written out |
 | `c` | the event it happened under: a test, a loop round, a call |
-| `x` | for text, its parts `[start, end, event, offset]`, with offset -1 where a value was written out as a whole. For something read, `{"in": [source, start, end]}`. For a loop round, `{"i": number}`. For `sum` and the like, `{"el": events}` |
+| `x` | for text, its parts `[start, end, event, offset]`, with offset -1 where a value was written out as a whole. For something read, `{"in": [source, start, end]}`. For a loop round, `{"i": number}`. For `sum` and the like, `{"el": events}`. For a parameter that the call did not give, `{"default": 1}`. For a key that was not found, `{"absent": a similar key or 1}`, with `"gone": 1` if the first event of `w` took it out |
 | `e` | for tuples, the events of the elements |
 | `w` | events that mattered in a weaker sense: what is in a container that was looked at, values that `max` passed over, earlier rounds of a loop that could have ended it |
 
@@ -40,4 +40,5 @@ Most kinds are named after the piece of source they come from (`op`, `call`, `su
 | `mut`, `put`, `now`, `whole` | a change to a container; the element that was put in; the container as it was by then; the container with all that is in it |
 | `yield`, `fed` | a value that a generator gave; the same when it went to a function that is not recorded, with the one before it as second operand |
 | `drop` | the tests in a generator that kept something back |
+| `fell` | the `None` of a function that came to its end without a `return` |
 | `end`, `caught`, `exc` | a loop that ran out; an exception that was caught; an exception where it was raised |
