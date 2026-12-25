@@ -30,6 +30,8 @@ A file is read a second time when it is opened, to have its text at hand, and ea
 
 A list can be changed from anywhere, including C code that the recorder cannot see. Next to each list, dict, set and object there is a *shadow*: for every element, the element itself and its event. Before an element's event is used, the shadow checks that the element is still the very same object. If `random.shuffle` moved things around, the shadow notices, and matches elements up again by identity. If it cannot tell, the answer falls back to "somewhere from this list" rather than to a wrong place.
 
+Two names for one list are the source of many bugs, so howcome also remembers how an object came to be in several places: a default argument, a list that belongs to the class, `[row] * 3`, a shallow copy. When something is changed through one of the names, the answer says so.
+
 ## Functions it cannot see into
 
 About 250 builtins, methods and library functions have a *model* that says which operand the result came from: `max` returns one of its arguments, `sorted` returns all of them in another order. For everything else, such as `math.hypot` or a compiled extension, the result is taken to depend on all that went in. When such a function returns one of the objects it was given, or a string that is part of a string it was given, that is recognised too. When it runs through a generator of the program, everything that the generator gives it counts as well.
@@ -83,7 +85,7 @@ The full set of causes of a value is a graph, often a large one. The page lights
 * for a list as a whole or its length, the last thing that changed it,
 * for a count, the thing that was counted.
 
-When it arrives at a literal, it goes on through whatever chose that literal: the condition, the index, the exception that was caught. These are guesses about what you want to know. Every other value in a step can be clicked, and the trail goes that way instead.
+When it arrives at a literal, it goes on through whatever chose that literal: the condition, the key or index into a table, the other argument of `min`, the exception that was caught. These are guesses about what you want to know. Every other value in a step can be clicked, and the trail goes that way instead.
 
 ## Memory
 
