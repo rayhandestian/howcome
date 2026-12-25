@@ -554,6 +554,9 @@ class Tale:
         if self.k[c] == "end":
             n = self.text(c)
             return f"`{src}` " + ("had nothing to go through" if n == "0" else f"came to its end after {n} round{'s' * (n != '1')}")
+        if nd.kind == "assert":
+            src = re.sub(r"\s+", " ", self.source(self.nodes[nd.ch[0]]))
+            return f"`assert {src}` held"
         if nd.kind == "case":
             return f"`case {src}` matched"
         return f"`{src}` was {self.text(c)}"

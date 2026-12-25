@@ -19,6 +19,7 @@ import sys
 import tempfile
 import contextlib
 import difflib
+import doctest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", ".."))
@@ -31,6 +32,7 @@ def native(source, path, timeout=10):
     boot = (
         "import sys,random,os;random.seed(1);p=sys.argv[1];s=open(sys.argv[2],encoding='utf-8').read();"
         "sys.argv=[p];sys.path[0]=os.path.dirname(p);"
+        "import doctest;doctest.testmod=lambda *a,**k:doctest.TestResults(0,0);"  # its reports are not the program's
         "import types;m=types.ModuleType('__main__');m.__file__=p;sys.modules['__main__']=m;"
         "exec(compile(s,p,'exec',dont_inherit=True),m.__dict__)"
     )
@@ -104,6 +106,7 @@ def record(source, path):
     from howcome.run import run
 
     random.seed(1)
+    doctest.testmod = lambda *a, **k: doctest.TestResults(0, 0)
     out = io.StringIO()
     sys.stdin = io.StringIO(STDIN)
     os.chdir(os.path.dirname(path))
@@ -238,7 +241,7 @@ def test(path, tries=12, verbose=False, seed=0):
             memo[i, strong] = (c, l)
         return memo[i, strong]
 
-    hit = miss = strong_hit = tested = outside = 0
+    hit = miss = strong_hit = tested = outside = stopped = 0
     misses = []
     for n, new in lits:
         if tested >= tries:
@@ -257,6 +260,9 @@ def test(path, tries=12, verbose=False, seed=0):
             ops = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
             op = next(o for o in ops if o[0] != "equal")
             changed = [op[1]] if op[0] != "insert" else []
+            if m[1] and op[2] == len(a):  # the program stopped with an error before it came to print the rest
+                stopped += 1
+                continue
         changed = [i for i in changed if i is not None]
         if not changed:
             continue
@@ -281,7 +287,7 @@ def test(path, tries=12, verbose=False, seed=0):
     ran = {NODES[x].pos[0] for x in range(len(NODES)) if NODES[x].pos[0]}
     sample = random.sample(range(len(words)), min(8, len(words)))
     return {
-        "path": path, "literals": tested, "hit": hit, "miss": miss, "strong_hit": strong_hit, "outside": outside, "misses": misses[:6],
+        "path": path, "literals": tested, "hit": hit, "miss": miss, "strong_hit": strong_hit, "outside": outside, "stopped": stopped, "misses": misses[:6],
         "events": r.events, "code_lines": len(ran),
         "all_lines": [len(lines_and_consts(i, False)[1]) for i in sample],
         "main_lines": [len(lines_and_consts(i, True)[1]) for i in sample],
@@ -314,7 +320,7 @@ def main():
             if f.endswith(".py") and "web_programming" not in p and (len(sys.argv) < 4 or sys.argv[3] in p):
                 paths.append(p)
     paths.sort()
-    tot = {"programs": 0, "literals": 0, "hit": 0, "miss": 0, "strong_hit": 0, "outside": 0}
+    tot = {"programs": 0, "literals": 0, "hit": 0, "miss": 0, "strong_hit": 0, "outside": 0, "stopped": 0}
     skips = {}
     with cf.ThreadPoolExecutor(int(os.environ.get("JOBS", "2"))) as ex, open(os.environ.get("OUT", "/tmp/truth.jsonl"), "w") as log:
         for r in ex.map(child, paths):
@@ -326,7 +332,7 @@ def main():
                     print("--", r, flush=True)
                 continue
             tot["programs"] += 1
-            for k in ("literals", "hit", "miss", "strong_hit", "outside"):
+            for k in ("literals", "hit", "miss", "strong_hit", "outside", "stopped"):
                 tot[k] += r[k]
             for m in r["misses"]:
                 print("MISS", m, flush=True)

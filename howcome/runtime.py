@@ -221,7 +221,7 @@ def snap_dict(v, depth):
         return Snap(("dict", len(v), ()))
     try:
         return Snap(("dict", len(v), [(glance(k), glance(x)) for k, x in itertools.islice(v.items(), 8)]))
-    except RuntimeError:  # another thread is changing it
+    except (RuntimeError, KeyError):  # another thread is changing it, or it is in pieces
         return Snap(("dict", len(v), ()))
 
 
@@ -1963,11 +1963,15 @@ class Frame:
     def tg_(self, nid, d, v):
         return self.t(nid, d + 1, v)
 
-    def as_(self, nid, v):
+    def as_(self, nid, d, v):
+        """assert: like `if not v: raise`, so what comes after it depends on it."""
         evs = NODES[nid].kids(self)
         r = True if v else False
         ST.lr = None
-        if not r:
+        if r:
+            w = (current(v),) if type(v) in PLAIN and type(v) not in ATOM else None
+            self.cs[d] = self.ctl = [nid, "test", evs, None, True, None if ST.full else self.ctl, None, tick(), None, w]
+        else:
             self.s.append([nid, "assert", evs, None, False, self.ctl, None, tick(), None, None])
         return r
 

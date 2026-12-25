@@ -1011,7 +1011,7 @@ class Rewriter:
     def s_Assert(self, s):
         nd = self.node(s, "assert")
         self.begin(nd)
-        s.test = self.F("as_", self.num(nd.id, s), self.operands(nd, [s.test])[0], at=s.test)
+        s.test = self.F("as_", self.num(nd.id, s), self.num(self.depth, s), self.operands(nd, [s.test])[0], at=s.test)
         if s.msg is not None:
             s.msg = self.F("x", self.push(s.msg), at=s.msg)
         return [s]

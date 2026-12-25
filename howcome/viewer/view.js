@@ -416,6 +416,7 @@ function mount(root, data, options = {}) {
     const nd = T.node(c);
     if (T.k[c] === "caught") return { text: T.show(c, 90), tail: `was caught on line ${nd.l0}` };
     if (T.k[c] === "end") return { text: T.source(nd).replace(/\s+/g, " "), tail: T.text(c) === "0" ? "had nothing to go through" : `came to its end after ${plural(T.text(c), "round")}` };
+    if (nd.kind === "assert") return { text: "assert " + T.source(T.nodes[nd.ch[0]]).replace(/\s+/g, " "), tail: "held" };
     if (nd.kind === "case") return { text: "case " + T.source(nd), tail: "matched" };
     return { text: T.source(nd).replace(/\s+/g, " "), tail: `was ${T.text(c)}` };
   }

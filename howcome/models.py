@@ -861,10 +861,10 @@ def d_get(F, ev, o, a, k, aevs, kevs, oe):
 
 
 def d_pop(F, ev, o, a, k, aevs, kevs, oe):
-    here = bool(a) and a[0] in o
-    e = dict_get(o, a[0], o[a[0]]) if here else aevs[1] if len(a) > 1 else None
+    n = len(o)
     r = o.pop(*a, **k)
-    ev[S] = e
+    here = len(o) != n
+    ev[S] = dict_get(o, a[0], r) if here else aevs[1] if len(a) > 1 else None
     ev[W] = (current(o),)
     if here:
         s = rt.shadow_dict(o)
