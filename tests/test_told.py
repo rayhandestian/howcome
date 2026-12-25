@@ -4,6 +4,8 @@ Each case is a program, the output asked about, and lines of the answer that mus
 A line that starts with ! must not be there. test_agree.py runs the same programs through the page.
 """
 
+import sys
+
 import pytest
 from helpers import Tale, record
 
@@ -261,6 +263,8 @@ def answer(source, text):
 @pytest.mark.parametrize("name", CASES)
 def test_told(name):
     source, text, want = CASES[name]
+    if sys.version_info < (3, 12):  # where the parts of an f-string are in the source is not known there
+        want = [line for line in want if line[:2] != "f'"]
     said = answer(source, text)
     at = 0
     for line in want:

@@ -204,7 +204,7 @@ def join_excinfo(cls):
         for _ in range(50):
             if x is None or x.__traceback__ is None:
                 break
-            rt.exception_event(x)
+            remember(x)
             rt.clean_traceback(x)
             x = x.__cause__ or x.__context__
         return info[0], e, e.__traceback__ or info[2]

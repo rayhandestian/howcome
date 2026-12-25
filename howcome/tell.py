@@ -679,7 +679,7 @@ class Tale:
             what = "line" if len(lines) == 1 else "lines"
             fold[x + 2] = (y, f"… {y - x - 2} more steps round {what} {', '.join(map(str, lines))} …")
         at = lambda nd: f"{self.d['files'][nd.file]['name']}:{nd.l0}" if many else f"line {nd.l0}"
-        shown = upto = 0
+        shown = upto = i = 0
         told = set()
         for i, s in enumerate(steps, 1):
             if i <= upto:

@@ -289,6 +289,7 @@ def run(source, path, argv=(), roots=None, module=None):
     name = module
     where = os.path.abspath(path or name)  # as python itself has it, for __file__ and tracebacks
     result = Result()
+    hook = sys.excepthook
     stdout, stderr, old_argv, old_main = sys.stdout, sys.stderr, sys.argv, sys.modules.get("__main__")
     limit = sys.getrecursionlimit()
     finder = Finder(roots or [os.path.dirname(where)])
@@ -357,7 +358,7 @@ def run(source, path, argv=(), roots=None, module=None):
             e.__traceback__ = e.__traceback__.tb_next
         result.error = (e, ev)
         result.code = 1
-        if sys.excepthook is not sys.__excepthook__:
+        if sys.excepthook is not hook:
             # The program wants to report errors its own way.
             result.reported = True
             sys.excepthook(type(e), e, e.__traceback__)
