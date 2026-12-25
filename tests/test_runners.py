@@ -72,7 +72,7 @@ if __name__ == "__main__":
 def run(folder, *command):
     env = {**os.environ, "PYTHONPATH": os.path.join(HERE, ".."), "PYTHONDONTWRITEBYTECODE": "1"}
     p = subprocess.run([sys.executable, "-m", *command], cwd=folder, env=env, capture_output=True, text=True)
-    return p.returncode, re.sub(r"in \d+\.\d+s", "", p.stdout + p.stderr).replace("howcome: r.html\n", "")
+    return p.returncode, re.sub(r"in \d+\.\d+s|0x[0-9a-f]+", "", p.stdout + p.stderr).replace("howcome: r.html\n", "")
 
 
 def folder(tmp_path):
