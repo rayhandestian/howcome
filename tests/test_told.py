@@ -167,6 +167,11 @@ CASES = {
         "0",
         ["there is no 'Nut' in it, but there is 'nut'", "line 2: wanted = 'Nut'"],
     ),
+    "key error": (
+        "stock = {'nut': 7}\nwanted = 'nut '\nprint(stock[wanted])\n",
+        "KeyError",
+        ["raised KeyError: 'nut '", "there is no 'nut ' in it, but there is 'nut'", "line 2: wanted = 'nut '"],
+    ),
     "used up": (
         "g = (i * i for i in range(3))\nprint(sum(g))\nprint('again', sum(g))\n",
         "again 0",

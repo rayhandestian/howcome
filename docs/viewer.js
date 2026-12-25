@@ -409,7 +409,7 @@ class Trace {
       if (i === 99) s += Number(t) === 0 ? -6 : Math.min(1, Math.log10(1 + Math.abs(Number(t) || 0)) / 20); // of a sum, the largest
       if (this.k[q] === "whole") s += 1;
       // A division by zero is about the divisor, a missing key about the key.
-      if (i === 1 && /^(ZeroDivision|Key|Index)Error/.test(error)) s += 6;
+      if (i === 1 && /^(ZeroDivision|Key|Index)Error/.test(error)) s += 9;
       return s - Math.min(i, 90) * 0.01;
     };
     ops.sort((a, b) => score(b) - score(a));

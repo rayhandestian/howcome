@@ -270,7 +270,7 @@ class Tale:
             if self.k[q] == "whole":
                 s += 1
             if i == 1 and blame:
-                s += 6
+                s += 9
             return s - min(i, 90) * 0.01
 
         q = max(ops, key=score)[0]

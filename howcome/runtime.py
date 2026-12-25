@@ -1155,6 +1155,8 @@ def exception_event(e):
             nid = node_at(user)
     evs = tuple(x.ev if type(x) is Star else x for x in evs)
     ev = [nid, "exc", evs, None, Snap(("=", 0, describe_exception(e))), ctl, None, tick(), None, None]
+    if type(e) is KeyError and rec is not None and type(rec.get("o")) in DICTS and "k" in rec:
+        ev[X] = ("absent", like(rec["o"], rec["k"]))
     if len(evs) == 1 and evs[0] is not None and evs[0][K] in ("raise", "assert"):
         ev[S] = evs[0]
     try:
@@ -1532,21 +1534,23 @@ class Frame:
         return f
 
     def callee(self):
-        """(how Python names the function of the call that is being put together, its keywords so far)"""
-        for F, f, name, names in reversed(ST.callees):
-            if F is self:
-                if name is not None:
-                    f = f.fn if type(f) is Bound else getattr(f, name, f)
-                q = getattr(f, "__qualname__", None)
-                m = getattr(f, "__module__", None)
-                return (str(f) if q is None else q if m in (None, "builtins") else f"{m}.{q}") + "()", names
-        return "function", set()
+        """How Python names the function of the call that is being put together."""
+        f, name, _ = self.call_so_far()
+        if name is not None:
+            f = f.fn if type(f) is Bound else getattr(f, name, f)
+        q = getattr(f, "__qualname__", None)
+        m = getattr(f, "__module__", None)
+        return (str(f) if q is None else q if m in (None, "builtins") else f"{m}.{q}") + "()"
+
+    def call_so_far(self):
+        """(function or object, method, keywords given up to now)"""
+        return next((c[1:] for c in reversed(ST.callees) if c[0] is self), (None, None, set()))
 
     def sv(self, nid, v):
         """A * argument of a call."""
         t = type(v)
         if t is not list and t is not tuple and not iterable(t):
-            raise TypeError(f"{self.callee()[0]} argument after * must be an iterable, not {t.__name__}")
+            raise TypeError(f"{self.callee()} argument after * must be an iterable, not {t.__name__}")
         return self.st(nid, v)
 
     def sd(self, nid, v):
@@ -1555,13 +1559,13 @@ class Frame:
     def sd1(self, nid, v):
         """A ** argument of a call."""
         if ST.callees:
-            fn, names = self.callee()
+            names = self.call_so_far()[2]
             if not is_a(v, dict) and not hasattr(v, "keys"):
-                raise TypeError(f"{fn} argument after ** must be a mapping, not {type(v).__name__}")
+                raise TypeError(f"{self.callee()} argument after ** must be a mapping, not {type(v).__name__}")
             if is_a(v, dict):
                 for k in v:
                     if k in names:
-                        raise TypeError(f"{fn} got multiple values for keyword argument '{k}'")
+                        raise TypeError(f"{self.callee()} got multiple values for keyword argument '{k}'")
                     names.add(k)
         e = NODES[nid].kids(self)[0] if NODES[nid].plan else self.s.pop()
         if is_a(v, dict):
@@ -2972,4 +2976,4 @@ def known(o):
 
 
 # Filled in by text.py, which needs this module first.
-percent = formatted = None
+percent = formatted = like = None

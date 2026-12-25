@@ -877,6 +877,9 @@ def like(o, k):
     return next((repr(x) for x in others if x != k and x in o), None)
 
 
+rt.like = like
+
+
 def d_get(F, ev, o, a, k, aevs, kevs, oe):
     r = o.get(*a, **k)
     if a and a[0] in o:

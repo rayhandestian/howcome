@@ -1,6 +1,6 @@
 """Films the page for the README: docs/img/howcome.gif, and takes docs/img/life.png and card.png.
 
-    python tools/film.py          needs Playwright, Chrome and ffmpeg
+    python tools/film.py          needs Playwright, Pillow, Chrome and ffmpeg
 
 The page's animations are stepped by hand, so the film is the same however slow the machine is.
 """
@@ -16,6 +16,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+from PIL import Image
 from playwright.sync_api import sync_playwright
 
 DOCS = Path(__file__).resolve().parent.parent / "docs"
@@ -119,6 +120,7 @@ def place(page, text):
 
 
 def main():
+    only_pictures = "--pictures" in sys.argv
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(DOCS)))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_port}/"
@@ -127,10 +129,9 @@ def main():
         b = p.chromium.launch(executable_path=os.environ.get("CHROME", "/usr/bin/google-chrome"))
         page = b.new_page(viewport={"width": 1200, "height": 630})
         page.goto(url + "#bill")
-        page.wait_for_selector(".tips .chip")
-        page.evaluate("view.find('42.20')")
+        page.wait_for_selector(".step")
         page.wait_for_timeout(2500)
-        page.evaluate("document.querySelector('nav').style.display = 'none'")
+        page.evaluate("for (const s of ['nav', '#story', '#copy', '.gh']) document.querySelector(s).style.display = 'none'; document.querySelector('header').style.paddingBottom = '14px'")
         page.wait_for_timeout(300)
         page.screenshot(path=str(DOCS / "img" / "card.png"))
         page.close()
@@ -138,18 +139,26 @@ def main():
         page = b.new_page(viewport={"width": 1240, "height": 1190}, device_scale_factor=1.5)
         page.goto(url + "#life")
         page.wait_for_function("document.querySelector('.paper')?.textContent.includes('generation 6')")
-        page.evaluate("view.explain(0, view.trace.outs[0].text.lastIndexOf('#'), true)")
+        page.wait_for_selector(".step")
         page.wait_for_timeout(2500)
+        # The three generations side by side.
+        page.add_style_tag(content=""".wires { display: none } .hc .grid { display: block !important } .out .scroll { width: 940px; overflow: hidden !important }
+            .hc .paper { height: 362px; min-height: 0; min-width: 0; columns: 3; column-fill: auto; padding-bottom: 0; box-sizing: border-box } .hc .paper .l:nth-child(16n) { break-after: column }""")
         page.evaluate("document.querySelector('.out .scroll').scrollTop = 0")
         page.wait_for_timeout(400)
         page.locator(".out .scroll").screenshot(path=str(DOCS / "img" / "life.png"))
         page.close()
 
+        with Image.open(DOCS / "img" / "life.png") as im:
+            im.convert("RGB").quantize(64).save(DOCS / "img" / "life.png")
+        if only_pictures:
+            return
         page = b.new_page(viewport={"width": W, "height": H})
         page.goto(url + "#bill")
-        page.wait_for_selector(".tips .chip")
+        page.wait_for_selector(".step")
+        page.evaluate("view.clear()")
         # Only the tool itself is filmed.
-        page.add_style_tag(content="header, nav, article { display: none !important } main { padding-top: 14px } #stage { height: calc(100vh - 28px) !important }")
+        page.add_style_tag(content="header, nav, #story, article { display: none !important } main { padding-top: 14px }")
         page.evaluate(CURSOR)
         page.wait_for_timeout(400)
         f = Film(page, Path(d))
