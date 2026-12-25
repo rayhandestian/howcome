@@ -149,6 +149,12 @@ def from_name(e, attr):
     return ast.Pass(lineno=attr.end_lineno, col_offset=col, end_lineno=e.end_lineno, end_col_offset=e.end_col_offset)
 
 
+def item_key(e):
+    """The key in d["key"] or d[0], written so that it can be compared with a value of the trace."""
+    v = e.value if isinstance(e, ast.Constant) else None
+    return f"s:{v}" if type(v) is str else f"i:{v}" if type(v) is int else None
+
+
 class Rewriter:
     def __init__(self, path, source, tree):
         self.file = len(FILES)
@@ -1046,7 +1052,7 @@ class Rewriter:
         out = []
 
         def one(t):
-            nd = self.node(t, "del")
+            nd = self.node(t, "del", None, self.pos(s) if len(s.targets) == 1 and t is s.targets[0] else None)
             self.begin(nd)
             if isinstance(t, (ast.Tuple, ast.List)):
                 for x in t.elts:
@@ -1127,12 +1133,15 @@ class Rewriter:
                 target(t.value, s)
             elif isinstance(t, ast.Subscript):
                 r = t.value
+                item = item_key(t.slice)  # d["name"] is told apart from other items, d[x] is not
                 if isinstance(r, ast.Attribute) and isinstance(r.value, ast.Name):
-                    attrs.setdefault((r.value.id, r.attr), s)
+                    attrs.setdefault((r.value.id, r.attr, item), s)
+                elif isinstance(r, ast.Name):
+                    names.setdefault((r.id, item) if item else r.id, s)
                 elif isinstance(root(t), ast.Name):
                     names.setdefault(root(t).id, s)
             elif isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name):
-                attrs.setdefault((t.value.id, t.attr), s)
+                attrs.setdefault((t.value.id, t.attr, None), s)
 
         for s in sorted(body_walk(stmts), key=lambda s: s.lineno):
             if isinstance(s, ast.Assign):
@@ -1161,7 +1170,7 @@ class Rewriter:
                     elif isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr in MUTATORS:
                         v = c.func.value
                         if isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name):
-                            attrs.setdefault((v.value.id, v.attr), s)
+                            attrs.setdefault((v.value.id, v.attr, None), s)
                         elif isinstance(root(v), ast.Name):
                             names.setdefault(root(v).id, s)
         self.changes_memo[id(stmts[0])] = (len(stmts), (names, attrs))
@@ -1174,15 +1183,22 @@ class Rewriter:
             names = {k: s for k, s in names.items() if k not in instead[0]}
             attrs = {k: s for k, s in attrs.items() if k not in instead[1]}
         info = []
+
+        def note(s, name, item):
+            nd = self.node(s, kind, name)
+            nd.info = item and (item,)
+            return nd.id
+
         for name, s in names.items():
+            name, item = name if type(name) is tuple else (name, None)
             k = name if name == "yield" else self.key(name)
             if k is not None:
-                info.append((k, self.node(s, kind, name).id))
+                info.append((k, note(s, name, item)))
         objs, ainfo = [], []
         params = self.scope.params if self.scope.kind == "function" else ()
-        for (obj, attr), s in attrs.items():
+        for (obj, attr, item), s in attrs.items():
             if obj in params and self.key(obj) is not None:
-                ainfo.append((self.mangle(attr), self.node(s, kind, attr).id))
+                ainfo.append((self.mangle(attr), note(s, attr, item)))
                 objs.append(self.name(obj, at))
         if not info and not ainfo:
             return []

@@ -828,6 +828,8 @@ def l_change(name):
             s.vals, s.evs = [], []
         ST.lr = None
         s.cur = [ev[N], "mut", aevs, None, None, F.ctl, None, tick(), None, (s.cur, w)]
+        if name == "remove" and type(old[i]) in ATOM:
+            s.took(old[i])
 
     return m
 
@@ -933,8 +935,8 @@ def d_get(F, ev, o, a, k, aevs, kevs, oe):
     else:
         if len(a) > 1:
             ev[S] = aevs[1]
-        ev[W] = (current(o),)
-        ev[X] = ("absent", like(o, a[0])) if a else None
+        if a:
+            rt.absent(ev, o, a[0])
     ST.lr = None
     return r
 
@@ -945,12 +947,13 @@ def d_pop(F, ev, o, a, k, aevs, kevs, oe):
     here = len(o) != n
     ev[S] = dict_get(o, a[0], r) if here else aevs[1] if len(a) > 1 else None
     ev[W] = (current(o),)
-    if not here:
-        ev[X] = ("absent", like(o, a[0]))
     if here:
         s = rt.shadow_dict(o)
         s.evs.pop(hk(a[0]), None)
         grew(s, ev, F, aevs[:1])
+        s.took(hk(a[0]))
+    else:
+        rt.absent(ev, o, a[0])
     return r
 
 
@@ -961,6 +964,7 @@ def d_popitem(F, ev, o, a, k, aevs, kevs, oe):
     if x is not None:
         ev[E] = (x[2], x[1])
     grew(s, ev, F, ())
+    s.took(hk(r[0]))
     return r
 
 
@@ -1006,10 +1010,12 @@ def d_copy(F, ev, o, a, k, aevs, kevs, oe):
 
 
 def d_clear(F, ev, o, a, k, aevs, kevs, oe):
-    o.clear()
     s = rt.shadow_dict(o)
+    old = [hk(x) for x in itertools.islice(o, 1000)]
+    o.clear()
     s.evs = {}
     grew(s, ev, F, ())
+    s.took(*old)
 
 
 TM[dict] = {
@@ -1114,15 +1120,22 @@ def s_update(F, ev, o, a, k, aevs, kevs, oe):
 
 def s_drop(name):
     def m(F, ev, o, a, k, aevs, kevs, oe):
+        old = [hk(x) for x in itertools.islice(o, 1000)] if name == "clear" else ()
+        n = len(o)
         r = getattr(o, name)(*a, **k)
         s = rt.shadow_dict(o)
         if name == "pop":
-            ev[S] = s.evs.pop(hk(r), None)
+            old = (hk(r),)
+            ev[S] = s.evs.pop(old[0], None)
         elif name == "clear":
             s.evs = {}
         elif name in ("remove", "discard"):
-            s.evs.pop(hk(a[0]), None)
+            if len(o) == n:  # it was not there
+                return r
+            old = (hk(a[0]),)
+            s.evs.pop(old[0], None)
         grew(s, ev, F, aevs)
+        s.took(*old)
         return r
 
     return m
@@ -1477,7 +1490,7 @@ def m_print(F, ev, func, a, k, aevs, kevs):
             return
     name = out_name(f)
     buf = BUFS.get(id(f))
-    captured = type(f).__module__ == "_pytest.capture"  # pytest shows it later, if the test fails
+    captured = type(f).__module__ == "_pytest.capture"  # pytest shows it later, if the test fails, or capsys has it
     if (name is None and buf is None and not captured) or not set(k) <= {"sep", "end", "file", "flush"}:
         return rt.opaque(F, ev, func, a, k, aevs, kevs)
     sep, end = k.get("sep"), k.get("end")
@@ -1495,7 +1508,7 @@ def m_print(F, ev, func, a, k, aevs, kevs):
         elif buf is not None:
             buf[1].append((t, p))
         else:
-            testing.heard(t, p)
+            testing.printed(f, t, p)
         real_write(f, t)
 
     for i, (v, e) in enumerate(zip(a, aevs)):
@@ -1521,10 +1534,15 @@ def m_print(F, ev, func, a, k, aevs, kevs):
 
 def f_write(F, ev, o, a, k, aevs, kevs, oe):
     name = out_name(o)
-    if name is None or len(a) != 1 or type(a[0]) is not str:
+    captured = type(o).__module__ == "_pytest.capture"
+    if name is None and not captured or len(a) != 1 or type(a[0]) is not str:
         return o.write(*a, **k)
     r = real_write(o, a[0])
-    emit(name, a[0], [ev[N], "print", (None,) + tuple(aevs), None, a[0], F.ctl, [(0, len(a[0]), aevs[0], 0)], tick(), None, None])
+    p = [ev[N], "print", (None,) + tuple(aevs), None, a[0], F.ctl, [(0, len(a[0]), aevs[0], 0)], tick(), None, None]
+    if captured:
+        testing.printed(o, a[0], p)
+    else:
+        emit(name, a[0], p)
     return r
 
 
@@ -2029,7 +2047,7 @@ def json_tree(t):
         nonlocal i
         if m.group(1):
             a = m.start(1)
-            _, i = scanstring(t, a + 1)
+            _, i = scanstring(t, a + 1, False)
             return (a, i, None)
         if m.group(2):
             a = m.start(2)
@@ -2056,8 +2074,11 @@ def json_tree(t):
     return value(JSON_TOKEN.match(t, 0))
 
 
-def json_events(o, tree, t, te, ev, F):
-    """Events for a value that was read from JSON text: every leaf points at its own characters."""
+def json_events(o, tree, t, te, ev, F, made=NOKW):
+    """Events for a value that was read from JSON text: every leaf points at its own characters.
+
+    `made` has what an object_hook has already made of some objects: {where one begins: (value, event)}.
+    """
     nid, ctl = ev[N], F.ctl
 
     def piece(a, b):
@@ -2072,6 +2093,8 @@ def json_events(o, tree, t, te, ev, F):
         a, b, sub = tr
         if sub is None:
             return leaf(v, a, b)
+        if a in made and made[a][0] is v:
+            return made[a][1]
         e = [nid, "parsed", (te,), None, snap(v), ctl, None, tick(), None, None]
         if type(v) is list and len(v) == len(sub):
             new_list(v, [walk(x, s) for x, s in zip(v, sub)], e)
@@ -2089,28 +2112,66 @@ def json_events(o, tree, t, te, ev, F):
     return walk(o, tree)
 
 
+def json_objects(tree):
+    """The objects in a JSON text, in the order in which they end."""
+    for x in tree[2] or ():
+        yield from json_objects(x[1] if len(x) == 2 else x)
+    if tree[2] is not None:
+        yield tree
+
+
+JSON_OPTIONS = {"object_hook", "parse_float", "parse_int", "parse_constant", "strict"}
+
+
+class Said:
+    """A file that has been read already."""
+
+    def __init__(self, text):
+        self.read = lambda: text
+
+
+def read_json(F, ev, func, x, t, te, k, kevs):
+    """func(x, **k), which is json.loads() or json.load(), t being the text."""
+    try:
+        tree = json_tree(t)
+    except (AttributeError, ValueError, RecursionError):
+        tree = None
+    if tree is None:  # it is not JSON
+        return invoke(ev, func, (x,), k, (te,), kevs)
+    made, hook = {}, k.get("object_hook")
+    if hook is not None:
+        objects = [x for x in json_objects(tree) if t[x[0]] == "{"][::-1]
+
+        def hooked(d):
+            here = objects.pop()
+            e = json_events(d, here, t, te, ev, F, made)
+            he = [ev[N], "call", (e,), None, None, F.ctl, None, tick(), None, None]
+            r = invoke(he, hook, (d,), NOKW, (e,))
+            he[V] = snap(r)
+            made[here[0]] = r, he[S] or (e if r is d else he)
+            return r
+
+        k = {**k, "object_hook": hooked}
+    r = invoke(ev, func, (x,), k, (te,), kevs)
+    ev[S] = json_events(r, tree, t, te, ev, F, made)
+    return r
+
+
 @model(json.loads)
 def m_json_loads(F, ev, func, a, k, aevs, kevs):
-    r = invoke(ev, func, a, k, aevs, kevs)
-    if a and type(a[0]) is str and not k:
-        try:
-            ev[S] = json_events(r, json_tree(a[0]), a[0], aevs[0], ev, F)
-        except (AttributeError, ValueError, RecursionError):
-            pass
-    return r
+    if len(a) == 1 and type(a[0]) is str and k.keys() <= JSON_OPTIONS:
+        return read_json(F, ev, func, a[0], a[0], aevs[0], k, kevs)
+    return invoke(ev, func, a, k, aevs, kevs)
 
 
 @model(json.load)
 def m_json_load(F, ev, func, a, k, aevs, kevs):
     f = a[0]
     fi = file_in(f)
-    if fi is None or k or len(a) > 1:
+    if fi is None or not k.keys() <= JSON_OPTIONS or len(a) > 1:
         return invoke(ev, func, a, k, aevs, kevs)
     t = f.read()
-    te = fi.take(t, ev[N], aevs[0], F.ctl)
-    r = json.loads(t)
-    ev[S] = json_events(r, json_tree(t), t, te, ev, F)
-    return r
+    return read_json(F, ev, func, Said(t), t, fi.take(t, ev[N], aevs[0], F.ctl), k, kevs)
 
 
 def json_parts(o, e, tree, F, nid, sort=False):

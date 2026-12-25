@@ -122,11 +122,12 @@ def ask(argv):
         if not o.quiet:
             print(flush=True)
         if not found:
-            what = f"“{o.why}”" if o.why else f"anything at {o.at}"
-            if found is None:
-                say(f"howcome: the output does not have {what}")
+            if place:
+                say(f"howcome: there is nothing at {o.at} in the output" if found is None else f"howcome: where the output at {o.at} came from was not recorded")
+            elif found is None:
+                say(f"howcome: the output does not have “{o.why}”")
             else:
-                say(f"howcome: the output does have {what}, but where it came from was not recorded")
+                say(f"howcome: the output does have “{o.why}”, but where it came from was not recorded")
             return 3
         print(tale.tell(found, color=sys.stdout.isatty() and "NO_COLOR" not in os.environ))
         if not o.output:

@@ -14,10 +14,10 @@ import traceback
 
 from . import rewrite
 from . import runtime as rt
-from .runtime import C, E, K, N, P, S, V, X, tick
+from .runtime import C, E, K, N, P, S, TM, V, X, tick
 from .text import repr_of
 
-SAID = {}  # a line of a message -> (its event, where the line begins in it)
+SAID = {}  # a line of a message -> (its event, where the line begins in it, name of the error if it is the first line)
 
 
 
@@ -30,17 +30,17 @@ def remember(e):
         return
     if not ev[N] or not text or len(text) > 20_000:
         return
-    heard(text, message(e, ev, text))
+    heard(text, message(e, ev, text), type(e).__name__)
 
 
-def heard(text, m):
+def heard(text, m, name=None):
     """Notes a text with its event, to recognise its lines when somebody writes them later."""
     at = 0
     for line in text.split("\n"):
         core = line.strip()
         if len(core) > 1:
             SAID.pop(core, None)
-            SAID[core] = (m, at + line.index(core))
+            SAID[core] = (m, at + line.index(core), None if at else name)
         at += len(line) + 1
     while len(SAID) > 500:
         del SAID[next(iter(SAID))]
@@ -127,7 +127,7 @@ def filled(parts, n, ev):
 def said(s):
     """The parts of a written text that are messages of exceptions."""
     out = []
-    for line, (m, at) in SAID.items():
+    for line, (m, at, name) in SAID.items():
         head = line[:16]  # pytest cuts long lines short
         i = s.find(head)
         while i >= 0:
@@ -137,8 +137,10 @@ def said(s):
             old = next((p for p in out if i < p[1] and p[0] < j), None)
             if old is None or j - i > old[1] - old[0]:
                 if old is not None:
-                    out.remove(old)
+                    out = [p for p in out if p is not old and p[1] != old[0]]
                 out.append((i, j, m, at))
+                if name and s[:i].endswith(name + ": "):
+                    out.append((i - len(name) - 2, i, m[P][0], -1))
             i = s.find(head, j)
     return sorted(out, key=lambda p: p[0])
 
@@ -158,6 +160,7 @@ def listen():
     def undo():
         cls.__init__ = old
         SAID.clear()
+        PRINTED.clear()
 
     return undo
 
@@ -191,8 +194,9 @@ def join_pytest(m, finder, install, ran):
 
     m.rewrite_asserts, m._read_pyc, m._write_pyc = rewrite_asserts, _read_pyc, _write_pyc
     m.AssertionRewritingHook.exec_module = exec_module
-    rt.MODELS.update({m._format_explanation: explained, m._saferepr: m_repr, m._call_reprcompare: m_compare})
+    rt.MODELS.update({m._format_explanation: explained, m._saferepr: m_repr, m._call_reprcompare: m_compare, m._format_boolop: m_boolop})
     join_excinfo(importlib.import_module("_pytest._code.code").ExceptionInfo)
+    TM[importlib.import_module("_pytest.capture").CaptureFixture] = {"readouterr": m_readouterr}
 
 
 def join_excinfo(cls):
@@ -213,6 +217,40 @@ def join_excinfo(cls):
     cls.fill_unfilled = lambda self, exc_info: fill(self, clean(exc_info))
 
 
+PRINTED = {}  # id of a file that pytest has put in the place of sys.stdout -> (the file, what was printed to it: [(text, event)])
+
+
+def printed(f, t, p):
+    """Notes what was printed to such a file."""
+    heard(t, p)
+    if id(f) not in PRINTED:
+        while len(PRINTED) > 5:
+            del PRINTED[next(iter(PRINTED))]
+        PRINTED[id(f)] = f, []
+    them = PRINTED[id(f)][1]
+    them.append((t, p))
+    if len(them) > 4000:
+        del them[:2000]
+
+
+def m_readouterr(F, ev, o, a, k, aevs, kevs, oe):
+    """capsys.readouterr()"""
+    files = [getattr(getattr(o._capture, x, None), "tmpfile", None) for x in ("out", "err")]
+    r = o.readouterr(*a, **k)
+    es = []
+    for f, t in zip(files, r):
+        them = PRINTED[id(f)][1] if id(f) in PRINTED and type(t) is str else []
+        parts, end = [], len(t)
+        for s, p in reversed(them):
+            if end < len(s) or not s or not t.endswith(s, 0, end):
+                break
+            parts.append((end - len(s), end, p, 0))
+            end -= len(s)
+        es.append([ev[N], "str", (ev,), None, t, F.ctl, filled(parts[::-1], len(t), None), tick(), None, None] if type(t) is str else None)
+    ev[E] = tuple(es)
+    return r
+
+
 def m_repr(F, ev, func, a, k, aevs, kevs):
     r = func(*a, **k)
     if len(a) == 1:
@@ -231,6 +269,21 @@ def m_compare(F, ev, func, a, k, aevs, kevs):
         ev[X] = filled(find_all(r, written(list(zip(a[3], es))[i : i + 2], ev[N])), len(r), None)
     elif es:
         ev[X] = [(0, len(r), None, -1)]
+    return r
+
+
+def m_boolop(F, ev, func, a, k, aevs, kevs):
+    """_format_boolop(explanations, is_or) puts "and" or "or" between them."""
+    r = func(*a, **k)
+    parts, at = [], 0
+    for t, e in zip(a[0], rt.all_elems(a[0], aevs[0])):
+        t = t.replace("%", "%%")
+        i = r.find(t, at)
+        if i < 0:
+            break
+        at = i + len(t)
+        parts.append((i, at, e, -1 if "%" in t else 0))
+    ev[X] = filled(parts, len(r), None)
     return r
 
 

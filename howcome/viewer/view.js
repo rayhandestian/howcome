@@ -465,9 +465,9 @@ function mount(root, data, options = {}) {
     if (T.k[c] === "end") return { text: T.source(nd).replace(/\s+/g, " "), tail: T.text(c) === "0" ? "had nothing to go through" : `came to its end after ${plural(T.text(c), "round")}` };
     if (nd.kind === "assert") return { text: "assert " + T.source(T.nodes[nd.ch[0]]).replace(/\s+/g, " "), tail: "held" };
     if (nd.kind === "call") return { text: T.source(nd).replace(/\s+/g, " "), tail: "let it through" }; // filter(), takewhile()
-    if (nd.kind === "if" && /^assert\s/.test(T.source(nd))) return { text: T.source(nd).replace(/\s+/g, " "), tail: "failed" }; // pytest's version of an assert
+    if (T.asserts(c)) return { text: T.source(nd).replace(/\s+/g, " "), tail: "held" }; // pytest's version of one
     if (nd.kind === "case") return { text: "case " + T.source(nd), tail: "matched" };
-    return { text: T.source(nd).replace(/\s+/g, " "), tail: `was ${T.text(c)}` };
+    return { text: T.source(nd).replace(/\s+/g, " "), tail: `${T.wasBool(c) ? "was" : "counted as"} ${T.text(c)}` };
   }
 
   function under(step, i) {
@@ -482,7 +482,7 @@ function mount(root, data, options = {}) {
       if (k === "called") break;
       if (k === "iter") {
         if (T.node(c).l0 === T.node(step.root).l0) continue;
-        if (T.round(c) !== null && !out.some((o) => o.round)) out.push({ round: T.round(c), line: T.node(c).l0 });
+        if (T.round(c) !== null && T.within(st, c) && !out.some((o) => o.round)) out.push({ round: T.round(c), line: T.node(c).l0 });
       } else if (T.isCondition(c) && !seen.has(c)) out.push({ c });
       if (out.length >= 3) break;
     }
@@ -507,7 +507,7 @@ function mount(root, data, options = {}) {
     const row = (r, j) => {
       const own = r.own.filter((q) => T.k[q] !== "const");
       return h("tr", { class: r.own.some((q) => leads(q, next, step)) && r.e === e ? "this" : "" },
-        h("td", {}, String(j + 1)),
+        h("td", {}, rs.whole ? String(j + 1) : ""),
         h("td", {}, (own.length ? own : r.own).map((q) => chip(q, "", () => turnRound(i, r.e, q)))),
         h("td", {}, T.show(r.e, 30)),
       );
@@ -515,7 +515,7 @@ function mount(root, data, options = {}) {
     const most = 8;
     const body = h("tbody", {}, rs.length <= most ? rs.map(row) : [...rs.slice(0, 3).map(row), h("tr", { class: "gap" }, h("td", { colspan: 3 }, h("button", { onclick: (ev) => { body.textContent = ""; body.append(...rs.slice(0, 2000).map(row)); wire(); } }, `${rs.length - 6} more`))), ...rs.slice(-3).map((r, j) => row(r, rs.length - 3 + j))]);
     return h("details", { class: "rounds", open: rs.length <= 12, ontoggle: wire },
-      h("summary", {}, `${head} in ${plural(rs.length, "step")}`),
+      h("summary", {}, rs.whole ? `${head} in ${plural(rs.length, "step")}` : `${head}: the last ${plural(rs.length, "step")}`),
       h("table", {}, h("thead", {}, h("tr", {}, h("th", {}), h("th", {}, T.node(e).op ? { "+": "added" }[T.node(e).op] ?? "used" : "used"), h("th", {}, name || "value"))), body),
     );
   }
@@ -526,7 +526,7 @@ function mount(root, data, options = {}) {
     for (const k of step.kept) {
       const g = T.c[k];
       if (g < 0) continue;
-      const key = T.n[k] + ":" + T.n[g];
+      const key = [T.n[k], T.n[g], T.v[g], T.wasBool(g)].join(":");
       if (!by.has(key)) by.set(key, { k, g, n: 0 });
       by.get(key).n++;
     }
@@ -569,11 +569,11 @@ function mount(root, data, options = {}) {
       const { text, tail } = condition(c);
       const { how, of } = T.reason(step);
       const about = of >= 0 ? T.node(step.left ? step.of : of) : null;
-      const head = { left: about && [where(about), " did not change it, because"], again: about && [where(about), " did not change it again, because"], out: ["The loop was left there, because"], end: ["Nothing ended it early, because"], picked: ["It was picked because"], ran: about && [where(about), " ran because"] }[how];
+      const head = { left: about && [where(about), " did not change it, because"], again: about && [where(about), " did not change it again, because"], out: ["The loop was left there, because"], end: ["Nothing ended it early, because"], fell: ["It came that far because"], picked: ["It was picked because"], ran: about && [where(about), " ran because"] }[how];
       li.append(num, h("p", { class: "at" }, head ?? "That happened because"));
       if (T.k[c] === "caught") li.append(h("p", { class: "cond" }, h("mark", { class: "why" }, text), " " + tail));
       else {
-        const n = step.left ? (S.steps[i - 1]?.kept ?? []).filter((q) => T.n[T.c[q]] === T.n[c]).length : how === "end" ? T.times(c) : 1;
+        const n = step.left ? (S.steps[i - 1]?.kept ?? []).filter((q) => T.alike(T.c[q], c)).length : how === "end" || how === "fell" ? T.times(c) : 1;
         li.append(h("p", { class: "cond" }, h("code", {}, text), " ", h("mark", { class: "why" }, tail), n > 1 ? `, ${n} times` : "", ` on ${where(nd).replace(/^Line/, "line")}`));
         const v = values(step, i);
         if (v.any) li.append(v.el);
@@ -582,7 +582,9 @@ function mount(root, data, options = {}) {
     }
     if (step.kind === "param") {
       const call = T.c[step.path[0].e];
-      li.append(num, h("p", { class: "at" }, `${where(nd)} was given it as `, h("code", {}, nd.label), call >= 0 && T.k[call] === "called" && T.node(call).l0 ? `, by the call on ${where(T.node(call)).replace(/^Line/, "line")}` : ""));
+      const by = call >= 0 && T.k[call] === "called" && T.node(call).l0 ? where(T.node(call)).replace(/^Line/, "line") : "";
+      if (T.byDefault(step.path[0].e)) li.append(num, h("p", { class: "at" }, `${where(nd)} has it as the default of `, h("code", {}, nd.label), by ? `, because the call on ${by} does not give it` : ""));
+      else li.append(num, h("p", { class: "at" }, `${where(nd)} was given it as `, h("code", {}, nd.label), by ? `, by the call on ${by}` : ""));
       li.append(h("code", { class: "vals" }, `${nd.label} = `, chip(step.path[0].e, "on", () => {}, T.show(step.path[0].e))));
       const { conds } = under(step, i);
       li.append(...conds);
@@ -596,6 +598,8 @@ function mount(root, data, options = {}) {
       const e = step.path[0].e;
       const name = T.k[e] === "iter" ? T.node(e).label : T.node(e).label || T.node(step.root).label;
       li.append(h("code", { class: "vals" }, `${name} = `, chip(e, "on", () => {}, T.show(e, 70))));
+    } else if (k === "fell") {
+      li.append(h("p", { class: "note" }, h("code", {}, nd.label + "()"), " came to its end without returning anything."));
     } else if (T.k[step.root] === "raise") {
       if (v.any) li.append(v.el);
     } else if (k === "exc") {
@@ -624,7 +628,7 @@ function mount(root, data, options = {}) {
       else li.append(h("p", { class: "because" }, "nothing got through, because ", by, ` ${tail}${there}${n > 1 ? `, ${n} times` : ""}`));
     }
     for (const { e } of step.path) {
-      if (T.x[e] && T.x[e].absent && T.p[e][1] >= 0) li.append(h("p", { class: "note" }, "There is no ", chip(T.p[e][1], "", () => turn(i, T.p[e][1]), T.show(T.p[e][1])), " in it", T.x[e].absent === 1 ? "." : [", but there is ", h("code", {}, T.x[e].absent), "."]));
+      if (T.x[e] && T.x[e].absent && T.p[e][1] >= 0) li.append(h("p", { class: "note" }, "There is no ", chip(T.p[e][1], "", () => turn(i, T.p[e][1]), T.show(T.p[e][1])), T.x[e].gone ? " in it any more" : " in it", T.x[e].absent === 1 ? "." : [", but there is ", h("code", {}, T.x[e].absent), "."]));
       if (!sieved && T.x[e] && T.x[e].el && !T.x[e].el.length) li.append(h("p", { class: "note" }, "There was nothing to go through."));
       const used = (T.w[e] || []).find((q) => q >= 0 && T.k[q] === "used");
       if (used !== undefined) li.append(h("p", { class: "note" }, "It was used up by then: ", where(T.node(used)).replace(/^Line/, "line"), " had gone through all of it."));

@@ -40,7 +40,7 @@ from threading import active_count, get_ident
 from collections import Counter, OrderedDict, defaultdict, deque
 from enum import Enum
 
-from .nodes import FUNCS, LOST, NODES, lost_fetcher
+from .nodes import FILES, FUNCS, LOST, NODES, lost_fetcher
 
 N, K, P, S, V, C, X, T, E, W = range(10)
 
@@ -126,7 +126,7 @@ class Source:
 
 
 class Shadow:
-    __slots__ = ("obj", "vals", "evs", "cur", "hint")
+    __slots__ = ("obj", "vals", "evs", "cur", "hint", "gone")
 
     def __init__(self, obj, vals, evs, cur):
         self.obj = obj
@@ -134,6 +134,18 @@ class Shadow:
         self.evs = evs
         self.cur = cur  # the event of the last change in length
         self.hint = None
+        self.gone = None  # what is no longer in it, and the event that took it out
+
+    def took(self, *keys):
+        """The last change took these out. They are given as hk() has them."""
+        if self.gone is None:
+            self.gone = {}
+        for k in keys[-1000:]:
+            self.gone.pop(k, None)
+            self.gone[k] = self.cur
+        if len(self.gone) > 3000:
+            for k in list(self.gone)[:1000]:
+                del self.gone[k]
 
 
 def is_a(o, cls):
@@ -573,6 +585,12 @@ def key_event(o, k):
     return r
 
 
+def gone_event(o, k):
+    """The event that took k out of o, if it is not there any more."""
+    s = SH.get(id(o))
+    return s.gone.get(hk(k)) if s is not None and s.gone is not None and s.obj is o else None
+
+
 def current(o):
     s = SH.get(id(o))
     return s.cur if s is not None and s.obj is o else None
@@ -741,7 +759,7 @@ class Star:
 class Call:
     """A call in progress, for the function that is entered or called back from it."""
 
-    __slots__ = ("ev", "args", "kw", "aevs", "kevs", "self", "sev", "ctor", "index", "base")
+    __slots__ = ("ev", "args", "kw", "aevs", "kevs", "self", "sev", "ctor", "index", "base", "frame", "node")
 
     def __init__(self, ev, args, kw, aevs, kevs, self_=None, sev=None, ctor=False):
         self.ev = ev
@@ -754,6 +772,7 @@ class Call:
         self.ctor = ctor
         self.index = None
         self.base = None
+        self.frame = None  # of the function, once it is entered
 
     def called(self):
         """The control event of the function that is entered.
@@ -812,7 +831,10 @@ def invoke(ev, fn, args, kw, aevs, kevs=NOKW, self_=None, sev=None, ctor=False):
         if type(r) is bool:  # such as a != b, answered by an __eq__ of the program
             ev[W] = (ev[W] or ()) + (lr[1],)
     if ev[S] is None and not ctor:
-        enrich(ev, r, c)
+        if r is None and c.frame is not None and lr is None:
+            ev[S] = [c.node, "fell", (), None, None, c.frame.ctl, None, tick(), None, None]
+        else:
+            enrich(ev, r, c)
     return r
 
 
@@ -1352,6 +1374,8 @@ def exception_event(e):
                     evs = nd.kids(F)
                 except IndexError:
                     evs = ()
+        elif nid := native_at(user):
+            evs = NODES[nid].kids(F)
         elif F.s:
             evs = tuple(x for x in F.s if type(x) is list)[-1:]
             nid = evs[0][N] if evs else 0
@@ -1360,7 +1384,7 @@ def exception_event(e):
     evs = tuple(x.ev if type(x) is Star else x for x in evs)
     ev = [nid, "exc", evs, None, Snap(("=", 0, describe_exception(e))), ctl, None, tick(), None, None]
     if type(e) is KeyError and rec is not None and type(rec.get("o")) in DICTS and "k" in rec:
-        ev[X] = ("absent", like(rec["o"], rec["k"]))
+        absent(ev, rec["o"], rec["k"])
     if len(evs) == 1 and evs[0] is not None and evs[0][K] in ("raise", "assert"):
         ev[S] = evs[0]
     try:
@@ -1370,6 +1394,13 @@ def exception_event(e):
     except AttributeError:
         pass
     return ev
+
+
+def absent(ev, o, k):
+    """Notes on an event that k was not in o, and what took it out if it ever was."""
+    was = gone_event(o, k)
+    ev[X] = ("absent", like(o, k), was is not None)
+    ev[W] = (was or current(o),)
 
 
 def frame_of(f):
@@ -1384,14 +1415,27 @@ def frame_of(f):
     return None
 
 
+def native_at(tb):
+    """The call that Python makes by itself in this place, such as eval(), if there is one."""
+    code, at = tb.tb_frame.f_code, tb.tb_lasti
+    key = code, at, "native"
+    if key not in NAMES_AT:
+        NAMES_AT[key] = found = 0
+        if hasattr(code, "co_positions"):
+            a, c, b, d = next(itertools.islice(code.co_positions(), at // 2, None), (0, 0, 0, 0))
+            for n in NODES:
+                if n.pos == (a, b, c, d) and n.kind in ("call", "opaque") and FILES[n.file][0] == code.co_filename:
+                    found = n.id
+        NAMES_AT[key] = found
+    return NAMES_AT[key]
+
+
 def node_at(tb):
     """The statement on the line where the traceback points."""
     path, line = tb.tb_frame.f_code.co_filename, tb.tb_lineno
     best = 0
     if line is None:
         return best
-    from .nodes import FILES
-
     for n in NODES:
         if n.stmt == n.id and n.pos[0] <= line <= n.pos[2] and FILES[n.file][0] == path:
             if not best or n.pos[0] >= NODES[best].pos[0]:
@@ -2230,7 +2274,7 @@ class Frame:
             self.set_slice(nid, r, o, k, (ev,) + evs)
 
     def dk(self, nid, o, k):
-        evs = NODES[nid].kids(self)
+        evs = fresh_all(NODES[nid].kids(self), (o, k))
         ev = [nid, "mut", evs, None, None, self.ctl, None, tick(), None, (current(o),)]
         delete(o, k, ev, evs)
 
@@ -2485,6 +2529,8 @@ class Frame:
             f.cs = {0: None}
             return f
         if c is not None:
+            if not fn.gen:
+                c.frame, c.node = f, fn.node
             evs = match(fn, params, c)
         else:
             evs = None
@@ -2518,7 +2564,8 @@ class Frame:
             if i < skip or e is not None and e[K] == "given":
                 v[key] = e
             else:
-                v[key] = [pn, "param", (e,), e, snap(p), ctl, None, n, None, None]
+                x = ("default",) if e is not None and e is fn.defaults.get(key) else None
+                v[key] = [pn, "param", (e,), e, snap(p), ctl, x, n, None, None]
             i += 1
         return f
 
@@ -3137,6 +3184,7 @@ def delete(o, k, ev, evs):
         if s is not None and s.obj is o:
             s.evs.pop(hk(k), None)
             s.cur = ev
+            s.took(hk(k))
     else:
         invoke(ev, operator.delitem, (o, k), NOKW, evs[:2], NOKW, o, evs[0])
 
@@ -3171,6 +3219,8 @@ def getitem(ev, o, k, evs):
             return r
         r = o[k]
         ev[S] = dict_get(o, k, r)
+        if t is Counter and k not in o:
+            absent(ev, o, k)
         return r
     if t in PLAIN:
         return o[k]
@@ -3309,10 +3359,9 @@ def binary(ev, fn, sym, a, b, evs, F, inplace=False):
             ev[W] = (whole(b, evs[1], ev[N], ev[C], 2),)
         else:
             ev[W] = (current(b),)
-            if tb in DICTS:
-                e = key_event(b, a)
-                if e is not None:
-                    ev[W] += (e,)
+        e = found(a, b, evs[1]) if r is (sym == "in") else gone_event(b, a)
+        if e is not None:
+            ev[W] = (e, *ev[W])
         return r
     elif sym in TESTS:
         r = fn(a, b)
@@ -3322,6 +3371,19 @@ def binary(ev, fn, sym, a, b, evs, F, inplace=False):
     elif ta in (set, frozenset) or ta in DICTS or tb in (set, frozenset):
         return join_sets(ev, fn, a, b, evs, sym == "|" and ta in DICTS)
     return fn(a, b)
+
+
+def found(a, b, e):
+    """The event of the element of b, a list or the like, that is or equals a."""
+    if type(b) in (set, frozenset) or type(b) in DICTS:
+        return key_event(b, a)
+    if type(b) in (list, tuple, deque) and len(b) <= 2000:
+        for i, x in enumerate(b):
+            if x is a or type(x) in ATOM and type(a) in ATOM and x == a:
+                return all_elems(b, e)[i]
+            if type(x) not in ATOM or type(a) not in ATOM:
+                return None  # comparing them could run code of the program
+    return None
 
 
 VIEWS = {type({}.keys()), type({}.items())}

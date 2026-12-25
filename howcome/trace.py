@@ -282,7 +282,9 @@ def pack(result, title=None):
             elif x[0] == "el":
                 cols["x"].append({"el": [ref(e) for e in x[1]]})
             elif x[0] == "absent":
-                cols["x"].append({"absent": x[1] or 1})
+                cols["x"].append({"absent": x[1] or 1, "gone": 1} if x[2] else {"absent": x[1] or 1})
+            elif x[0] == "default":
+                cols["x"].append({"default": 1})
             elif x[0] == "foreign":
                 cols["x"].append({"foreign": 1})
             elif x[0] == "file":
@@ -304,7 +306,7 @@ def pack(result, title=None):
         if label.__class__ is tuple:
             label = " ".join(label)
         extra = 0
-        if nd.kind in ("aug",) and nd.info:
+        if nd.kind in ("aug", "kept", "after") and nd.info:
             extra = nd.info[0]
         nodes.append([nd.file, nd.kind, *nd.pos, label or 0, [node(c) for c in nd.ch], node(nd.stmt), extra])
         i += 1

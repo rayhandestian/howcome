@@ -182,7 +182,7 @@ CASES = {
         "False",
         ["3 > 3 gave False", "len('one') gave 3"],
     ),
-    "filtered": ("print([x for x in range(10) if x % 2])\n", "7", ["picked because `x % 2` was True"]),
+    "filtered": ("print([x for x in range(10) if x % 2])\n", "7", ["picked because `x % 2` counted as True"]),
     "asked its own class": (
         "class B:\n    def __init__(self, xs): self.xs = xs\n    def __contains__(self, x): return x in self.xs\nb = B([1, 9])\nprint(9 in b)\n",
         "True",
