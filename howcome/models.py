@@ -98,6 +98,20 @@ def gather(o, e, F, ev):
     return vals, es
 
 
+def fill(add, o, e, F, ev):
+    """The same for something that is filled step by step, by add(v). An error on the way is the third result:
+    what came before the error has been added all the same."""
+    vals, es = [], []
+    try:
+        for v, x in pairs(o, e, F, ev[N]):
+            add(v)
+            vals.append(v)
+            es.append(x)
+    except BaseException as error:
+        return vals, es, error
+    return vals, es, None
+
+
 def call_key(F, ev, key, vals, es):
     """key(x) for every x: the results and their events."""
     keys, kes = [], []
@@ -376,18 +390,17 @@ def m_set(F, ev, func, a, k, aevs, kevs):
 
 
 def dict_items(F, ev, a, k, aevs, kevs):
-    """The entries that dict(...) or .update(...) add: [(key, value, value event, key event)]."""
-    out = []
+    """The entries that dict(...) or .update(...) add: (key, value, value event, key event)."""
     if a:
         o, e = a[0], aevs[0]
         if is_a(o, dict):
             for x, v in o.items():
-                out.append((x, v, dict_get(o, x, v), key_event(o, x)))
+                yield x, v, dict_get(o, x, v), key_event(o, x)
         elif hasattr(o, "keys"):
             for x in o.keys():
-                out.append((x, o[x], None, None))
+                yield x, o[x], None, None
         else:
-            for pair, pe in pairs(o, e, F, ev[N]):
+            for i, (pair, pe) in enumerate(pairs(o, e, F, ev[N])):
                 if type(pair) is not tuple and type(pair) is not list:
                     es = [pe, pe]
                     pair = tuple(pair)
@@ -395,12 +408,11 @@ def dict_items(F, ev, a, k, aevs, kevs):
                     es = all_elems(pair, pe)
                 if len(pair) != 2:
                     raise ValueError(
-                        f"dictionary update sequence element #{len(out)} has length {len(pair)}; 2 is required"
+                        f"dictionary update sequence element #{i} has length {len(pair)}; 2 is required"
                     )
-                out.append((pair[0], pair[1], es[1] or pe, es[0] or pe))
+                yield pair[0], pair[1], es[1] or pe, es[0] or pe
     for x, v in k.items():
-        out.append((x, v, kevs.get(x), None))
-    return out
+        yield x, v, kevs.get(x), None
 
 
 @model(dict, OrderedDict)
@@ -414,7 +426,7 @@ def m_dict(F, ev, func, a, k, aevs, kevs):
         new_dict(r, {hk(x): old[hk(x)] for x in r if hk(x) in old}, ev)
         ev[W] = (current(a[0]),)
         return r
-    items = dict_items(F, ev, a, k, aevs, kevs)
+    items = list(dict_items(F, ev, a, k, aevs, kevs))
     r = func([(x, v) for x, v, _, _ in items])
     if a:
         ev[W] = (current(a[0]),)
@@ -428,7 +440,7 @@ def m_dict(F, ev, func, a, k, aevs, kevs):
 
 @model(defaultdict)
 def m_defaultdict(F, ev, func, a, k, aevs, kevs):
-    items = dict_items(F, ev, a[1:], k, aevs[1:], kevs)
+    items = list(dict_items(F, ev, a[1:], k, aevs[1:], kevs))
     r = func(a[0] if a else None, [(x, v) for x, v, _, _ in items])
     new_dict(r, {hk(x): (v, e, ke) for x, v, e, ke in items}, ev)
     return r
@@ -711,16 +723,26 @@ def l_append(F, ev, o, a, k, aevs, kevs, oe):
 def l_extend(F, ev, o, a, k, aevs, kevs, oe):
     if len(a) != 1:
         return o.extend(*a, **k)
-    vals, es = gather(a[0], aevs[0], F, ev)
-    vals = list(vals)
+    error = None
+    if type(a[0]) is list or type(a[0]) is tuple:
+        vals, es = gather(a[0], aevs[0], F, ev)
+        vals = list(vals)
+        s = lst(o)
+        o.extend(vals)
+    else:
+        n = len(o)
+        vals, es, error = fill(o.append, a[0], aevs[0], F, ev)
+        s = lst(o)
+        if len(s.vals) != n:  # it was looked at in the meantime, and brought up to date
+            del s.vals[n:], s.evs[n:]
     es = [put(ev, F, v, e) for v, e in zip(vals, es)]
-    s = lst(o)
-    o.extend(vals)
     s.vals += vals
     s.evs += es
     if len(s.vals) != len(o):
         s.vals, s.evs = s.vals[-len(o) :], s.evs[-len(o) :]
     grew(s, ev, F, [*es, aevs[0], current(a[0])])
+    if error is not None:
+        raise error
 
 
 def l_insert(F, ev, o, a, k, aevs, kevs, oe):
@@ -1035,12 +1057,12 @@ def c_update(F, ev, o, a, k, aevs, kevs, oe):
         if a and not is_a(a[0], dict):
             return rt.opaque(F, ev, o.update, a, k, aevs, kevs)
         return merge(F, ev, o, "update", a, k, aevs, kevs)
-    vals, es = gather(a[0], aevs[0], F, ev)
-    vals = list(vals)
-    o.update(vals)
+    vals, es, error = fill(lambda v: o.update((v,)), a[0], aevs[0], F, ev)
     s = rt.shadow_dict(o)
     s.evs = counts(F, ev, o, vals, es, s.evs)
     grew(s, ev, F, ())
+    if error is not None:
+        raise error
 
 
 def c_most_common(F, ev, o, a, k, aevs, kevs, oe):
@@ -1077,12 +1099,13 @@ def s_update(F, ev, o, a, k, aevs, kevs, oe):
     s = rt.shadow_dict(o)
     new = []
     for x, xe in zip(a, aevs):
-        vals, es = gather(x, xe, F, ev)
-        o.update(vals)
+        vals, es, error = fill(o.add, x, xe, F, ev)
         for v, e in zip(vals, es):
             if hk(v) not in s.evs:
                 s.evs[hk(v)] = p = put(ev, F, v, e)
                 new.append(p)
+        if error is not None:
+            raise error
     grew(s, ev, F, [*new, *aevs, *map(current, a)])
 
 

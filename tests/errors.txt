@@ -1036,3 +1036,38 @@ c = collections.Counter(); c["a"] = 2; print(c, [c, c])
 deep = cur = []
 for i in range(30): cur.append([]); cur = cur[0]
 print(deep)
+---
+import collections, shlex
+def g(bad=ValueError):
+    yield 1
+    yield 2
+    raise bad("no")
+def p():
+    yield "a", 1
+    yield "b", 2
+    raise ValueError("no")
+def attempt(f):
+    try: f()
+    except ValueError as e: print("error", e, end=" ")
+xs = [0]; attempt(lambda: xs.extend(g())); print(xs)
+q = collections.deque([0], maxlen=2); attempt(lambda: q.extend(g())); print(q)
+s = {0}; attempt(lambda: s.update(g(), [9])); print(s)
+c = collections.Counter(); attempt(lambda: c.update(g())); print(c)
+d = {}; attempt(lambda: d.update(p())); print(d)
+d = {}; attempt(lambda: d.update([("x", 1), ("y",)])); print(d)
+def plus():
+    global xs
+    xs += g()
+attempt(plus); print(xs)
+def cut():
+    xs[1:] = g()
+attempt(cut); print(xs)
+attempt(lambda: dict(p())); attempt(lambda: set(g())); attempt(lambda: sorted(g())); print()
+lex = shlex.shlex("cli 'my file", posix=True); lex.whitespace_split = True; out = []
+attempt(lambda: out.extend(lex)); print(out, lex.token)
+def grow(ys):
+    for i in range(3):
+        yield len(ys)
+ys = []; ys.extend(grow(ys)); print(ys)
+zs = []; zs += grow(zs); print(zs)
+xs.extend(g(KeyError))
