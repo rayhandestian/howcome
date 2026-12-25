@@ -575,8 +575,8 @@ def as_dict(o, d, ev):
     i = id(o)
     try:
         r = weakref.ref(o, lambda _: changed_dict(i))
-    except TypeError:
-        return
+    except TypeError:  # some kinds of objects, such as SimpleNamespace, cannot tell when they go
+        r = None
     new_dict(d, {k: (v, attr_event(o, k, v), None) for k, v in d.items()}, ev)
     DICTS_OF[i] = r, id(d)
 
