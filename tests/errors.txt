@@ -973,3 +973,26 @@ result = not_callable \
     .other()
 ---
 pritn(1)
+---
+import sys, traceback
+def line(): return sys._getframe(1).f_lineno
+def two(*a): return a
+print(two(line(),
+          line(),
+      line()), line())
+s1, s2 = list(
+    "a"), [line(
+    )]
+print(s1, s2)
+print([line(),
+       line(
+       ), {line():
+           line()}])
+print(traceback.extract_stack(
+)[-1].lineno, (line
+   ()))
+x = (line() +
+     line())
+print(x, f"{line()}",
+      "a".join([str(line()),
+                str(line())]))
