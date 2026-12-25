@@ -29,6 +29,7 @@ import dis
 import gc
 import itertools
 import operator
+import os
 import random
 import re
 import sys
@@ -86,8 +87,10 @@ class State:
         self.check = EVERY  # when to call housekeep() next
         self.next = 0  # and when to look at the memory then
         self.sweep = 20_000
+        self.bulk = 0  # how many elements the containers have that were noted
+        self.bulky = 3_000_000
         self.collect = 25_000_000
-        self.budget = 40_000_000
+        self.budget = 40_000_000  # blocks of memory; 20,000 of them are about a megabyte
         self.srcs = []  # what was read: Source objects
         self.outs = {}  # what was written: name -> list of (text, event)
         self.lost_at = None
@@ -159,6 +162,16 @@ def sweep():
     return len(dead)
 
 
+def big(n):
+    """A container with many elements was made. A few of them that nobody needs any more can fill the memory
+    long before there are enough of them for housekeep() to take notice."""
+    ST.bulk += n
+    if ST.bulk > ST.bulky:
+        sweep()
+        ST.bulk = sum([len(s.evs or ()) for s in list(SH.values())])
+        ST.bulky = max(3_000_000, 2 * ST.bulk)
+
+
 def tidy():
     """Before something is printed, if a class of the program has a __del__ that may want to print something first."""
     ST.finals = False
@@ -194,7 +207,7 @@ def housekeep(n):
         ST.collect = max(25_000_000, 2 * sys.getallocatedblocks())
     if len(SH) > ST.sweep:
         sweep()
-    if not ST.full and sys.getallocatedblocks() > ST.budget:
+    if not ST.full and (sys.getallocatedblocks() > ST.budget or resident() > 2 * ST.budget / 20_000):
         before = sys.getallocatedblocks()
         thin_out()
         if sys.getallocatedblocks() > 0.75 * before:
@@ -202,6 +215,22 @@ def housekeep(n):
             ST.lost_at = n
             for nd in NODES:
                 nd.kids = lost_fetcher(nd.plan)
+
+
+def resident():
+    """How much memory the process has, in megabytes; 0 where that is hard to find out.
+
+    Python's count of blocks leaves out big ones, such as very long lists.
+    """
+    try:
+        with real_open("/proc/self/statm", "rb") as f:
+            return int(f.read().split()[1]) * PAGE
+    except (OSError, ValueError):
+        return 0
+
+
+real_open = open
+PAGE = os.sysconf("SC_PAGESIZE") / 2**20 if hasattr(os, "sysconf") else 0
 
 
 def thin_out():
@@ -490,10 +519,14 @@ def all_elems(o, ev):
 
 def new_list(o, evs, cur):
     SH[id(o)] = Shadow(o, list(o), evs, cur)
+    if len(o) > 500:
+        big(len(o))
 
 
 def new_dict(o, evs, cur):
     SH[id(o)] = Shadow(o, None, evs, cur)
+    if len(o) > 500:
+        big(len(o))
 
 
 def shadow_list(o):
@@ -971,6 +1004,9 @@ def offer(v, e, own):
     """An iterator of the program has a value for whoever runs it. Our own code takes it away at once."""
     if ST.ly is not None:
         fed()
+    n = tick()
+    if n > ST.check:
+        housekeep(n)
     ST.ly = (v, e, own)
 
 
@@ -2647,6 +2683,8 @@ class Frame:
         t = type(r)
         if t is list:
             SH[id(r)] = Shadow(r, r[:], acc, ev)
+            if len(r) > 500:
+                big(len(r))
             ev[P] = tuple(acc)
         elif t is dict:
             d = {}
