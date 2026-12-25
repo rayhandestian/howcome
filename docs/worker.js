@@ -12,7 +12,7 @@ async function start() {
   py.FS.mkdirTree("/lib/howcome-src");
   py.unpackArchive(zip, "zip", { extractDir: "/lib/howcome-src" });
   py.runPython(`
-import sys, io, os, json
+import sys, io, os, json, shutil
 sys.path.insert(0, "/lib/howcome-src")
 sys.setrecursionlimit(1200)
 from howcome import runtime
@@ -23,9 +23,10 @@ def go(program, files, typed):
     os.makedirs("/home/work", exist_ok=True)
     os.chdir("/home/work")
     for name in os.listdir("."):
-        if os.path.isfile(name):
-            os.remove(name)
+        shutil.rmtree(name) if os.path.isdir(name) else os.remove(name)
     for name, text in files.items():
+        if os.path.dirname(name):
+            os.makedirs(os.path.dirname(name), exist_ok=True)
         with open(name, "w", encoding="utf-8", newline="") as f:
             f.write(text)
     for name in [n for n, m in sys.modules.items() if (getattr(m, "__file__", None) or "").startswith("/home/work")]:
@@ -49,7 +50,10 @@ def go(program, files, typed):
 onmessage = async ({ data }) => {
   try {
     ready ??= start();
-    const py = await ready;
+    const py = await ready.catch(() => {
+      ready = undefined;
+      throw new Error("Python could not be fetched. Check the connection and try again.");
+    });
     postMessage({ status: "Running…", running: true });
     const files = py.toPy(data.files);
     const bytes = py.globals.get("go")(data.program, files, data.typed ?? "").toJs();

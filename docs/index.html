@@ -14,24 +14,29 @@
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
+<div class="app">
 <header>
   <h1>howcome</h1>
   <p class="pitch">Click anything your Python program printed. See where it came from.</p>
-  <a class="gh" href="https://github.com/rayhandestian/howcome">Get it on GitHub</a>
+  <button id="copy" type="button" aria-label="Copy the install command"><code>pip install git+https://github.com/rayhandestian/howcome</code><span>Copy</span></button>
+  <a class="gh" href="https://github.com/rayhandestian/howcome">GitHub</a>
 </header>
 
 <nav aria-label="Programs">
-  <div id="examples" role="tablist"></div>
+  <div id="examples"></div>
   <button id="own">Try your own program</button>
 </nav>
+<p id="story" aria-live="polite"></p>
 
 <main>
   <div id="stage">
     <div id="viewer"></div>
     <form id="editor" hidden>
       <div class="files">
-        <div id="tabs" role="tablist"></div>
+        <div id="tabs"></div>
         <button type="button" id="add">Add a file</button>
+        <button type="button" id="rename">Rename</button>
+        <button type="button" id="remove">Remove</button>
       </div>
       <textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-label="Program"></textarea>
       <div class="go">
@@ -44,6 +49,7 @@
     </form>
   </div>
 </main>
+</div>
 
 <article>
   <section>
@@ -51,6 +57,8 @@
     <pre>pip install git+https://github.com/rayhandestian/howcome
 howcome shop.py</pre>
     <p>Your program runs as it always does. Then its output opens in the browser, and you can ask about it. There is nothing to add to the code, and the package has no dependencies.</p>
+    <p>A test that fails can be asked too, with pytest or unittest:</p>
+    <pre>howcome -m pytest test_shop.py</pre>
     <p>In a terminal, or for a coding agent, ask directly:</p>
     <pre>howcome --why 42.20 bill.py</pre>
   </section>

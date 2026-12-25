@@ -3,12 +3,30 @@
 // No drawing happens here, so this file also runs under Node for the tests.
 
 const STILL = new Set(["set", "now", "kept", "default"]); // a constant that was only given a name is still one
-const COPIES = new Set(["shape", "now", "set", "param", "ret", "iter", "put", "sorted", "kept", "field", "yield", "caught", "default", "await"]);
+const CHOOSERS = new Set(["max", "min", "heappop", "heapreplace", "heappushpop", "popitem", "choice", "nlargest", "nsmallest", "popleft"]);
+const COPIES = new Set(["alias", "shape", "now", "set", "param", "ret", "iter", "put", "sorted", "kept", "field", "yield", "caught", "default", "await"]);
 const NOT_CODE = new Set(["def", "import", "lost", "const"]);
+
+// Positions in a trace count characters, as Python does. To JavaScript an emoji is two. So in here each of
+// those is swapped for a single character that means nothing, and swapped back when it is shown.
+const STANDS = new Map(), REAL = new Map();
+const single = (t) =>
+  /[\ud800-\udbff]/.test(t)
+    ? t.replace(/[\ud800-\udbff][\udc00-\udfff]/g, (c) => {
+        if (!STANDS.has(c)) {
+          const s = String.fromCharCode(0xe000 + (STANDS.size % 6400));
+          STANDS.set(c, s);
+          REAL.set(s, c);
+        }
+        return STANDS.get(c);
+      })
+    : t;
+const real = (t) => (REAL.size && /[\ue000-\uf8ff]/.test(t) ? t.replace(/[\ue000-\uf8ff]/g, (c) => REAL.get(c) ?? c) : t);
 
 class Trace {
   constructor(d) {
     this.d = d;
+    this.texts = d.texts.map(single);
     const c = d.events;
     this.n = c.n;
     this.p = c.p;
@@ -24,16 +42,17 @@ class Trace {
     this.nodes = d.nodes.map((a, id) => ({
       id, file: a[0], kind: a[1], l0: a[2], c0: a[3], l1: a[4], c1: a[5], label: a[6] || "", ch: a[7], stmt: a[8], op: a[9] || "",
     }));
-    this.files = d.files.map((f) => ({ ...f, lines: f.text.split("\n") }));
-    this.sources = d.sources.map((s) => ({ ...s, starts: lineStarts(s.text) }));
+    this.files = d.files.map((f) => ({ ...f, text: single(f.text), lines: single(f.text).split("\n") }));
+    this.sources = d.sources.map((s) => ({ ...s, text: single(s.text), starts: lineStarts(single(s.text)) }));
     this.outs = d.outs.map((o) => {
       const at = [];
+      const texts = o.chunks.map((c) => single(c[0]));
       let n = 0;
-      for (const [t] of o.chunks) {
+      for (const t of texts) {
         at.push(n);
         n += t.length;
       }
-      const text = o.chunks.map((c) => c[0]).join("");
+      const text = texts.join("");
       return { name: o.name, text, at, evs: o.chunks.map((c) => c[1]), starts: lineStarts(text) };
     });
   }
@@ -41,7 +60,7 @@ class Trace {
   // -- values
 
   text(e) {
-    return this.d.texts[this.v[e]] ?? "";
+    return this.texts[this.v[e]] ?? "";
   }
 
   isText(e) {
@@ -330,6 +349,10 @@ class Trace {
       if (m !== undefined) return to(m);
     }
     const nd = this.node(e);
+    if (k === "call" && this.x[e] && this.x[e].absent) {
+      const q = this.p[e][1] ?? -1; // the key that was not there
+      return q >= 0 && this.k[q] !== "const" ? to(q) : null;
+    }
     const sized = (k === "call" && (nd.label === "len" || nd.label === "bool")) || (k === "op" && (nd.label === "in" || nd.label === "not in" || nd.label === "not ")) || k === "test";
     if (sized) {
       const key = this.text(e) === "True" ? w.find((q) => !["mut", "whole"].includes(this.k[q])) : undefined;
@@ -337,6 +360,21 @@ class Trace {
       const m = w.find((q) => this.k[q] === "mut");
       if (m !== undefined) return to(m);
     }
+    if (k === "op") {
+      // A comparison that a method of the program answered.
+      const r = w.find((q) => this.k[q] === "ret");
+      if (r !== undefined) return to(r);
+      if ((nd.label === "==" || nd.label === "!=") && w.length === 2 && w.every((q) => this.k[q] === "whole")) {
+        // Two containers: where do they differ?
+        const [a, b] = w.map((q) => this.p[q]);
+        if (a.length === b.length)
+          for (let i = 0; i < a.length; i++)
+            if (a[i] >= 0 && b[i] >= 0 && this.text(a[i]) !== this.text(b[i])) return to(this.isLiteral(a[i]) && !this.isLiteral(b[i]) ? b[i] : a[i]);
+      }
+    }
+    if (k === "whole" && w.length && ![...this.p[e], ...w].some((q) => this.k[q] === "mut")) return to(w[0]);
+    // Any one of the elements of a display would be a guess.
+    if (["list", "tuple", "set", "dict", "shape"].includes(k) && this.p[e].filter((q) => q >= 0).length > 1) return null;
     const q = this.choice(e, w);
     return q === null ? null : to(q);
   }
@@ -349,6 +387,7 @@ class Trace {
     if (x && x.el) for (const q of x.el) if (q >= 0) ops.push({ q, i: 99 });
     if (k !== "whole") for (const q of w) if (this.k[q] === "whole") ops.push({ q, i: 98 });
     if (!ops.length) return null;
+    if (k === "call" && ["any", "all"].includes(this.node(e).label) && x && x.el && x.el.length) return x.el.at(-1); // the one that decided it
     if (k === "whole") {
       const m = ops.findLast((o) => this.k[o.q] === "mut") ?? w.map((q) => ({ q })).find((o) => this.k[o.q] === "mut");
       if (m) return m.q;
@@ -429,21 +468,28 @@ class Trace {
     return { n, lines };
   }
 
-  // Where the output says some text, the last time: {out, pos}. A word that was worked out
+  // Where the output says some text, the last place whose origin is known: {out, pos}. A word that was worked out
   // is taken before one that is written out in the statement that put the text together.
   find(text) {
+    text = single(text);
     for (let out = 0; out < this.outs.length; out++) {
-      const i = this.outs[out].text.lastIndexOf(text);
-      if (i < 0) continue;
       let best = 0, found = null;
-      for (let pos = i; pos < i + text.length && best < 999; pos++) {
+      for (let i = this.outs[out].text.lastIndexOf(text); i >= 0 && !found; i = i ? this.outs[out].text.lastIndexOf(text, i - 1) : -1)
+      for (let pos = i; pos < i + text.length && best < 1000; pos++) {
         const t = this.token(out, pos);
-        const n = !t ? 0 : /[\s,;|"'()[\]{}<>]/.test(this.outs[out].text[pos]) ? 1 : this.fixed(t) ? this.fixed(t) + 1 : 999;
+        const n = t ? this.rank(this.outs[out].text, pos, t) : 0;
         if (n > best) (best = n), (found = { out, pos });
       }
       if (found) return found;
     }
     return null;
+  }
+
+  // Prefers what was worked out over what is written in the program, and numbers over words.
+  rank(text, pos, t) {
+    if (!/[\p{L}\p{N}.-]/u.test(text[pos])) return 1;
+    const far = this.fixed(t);
+    return far ? far + 1 : /^[-\d.]+$/.test(text.slice(t.a, t.b)) ? 1000 : 999;
   }
 
   // For a piece of output that is written out like that: how far away. Otherwise 0.
@@ -476,7 +522,7 @@ class Trace {
   // Why a condition is told: how: left, again, out, end, picked or ran, and the event of what it decided about.
   reason(step) {
     const c = step.path[0].e;
-    const how = step.left ? (this.node(step.of).kind !== "after" ? "left" : this.node(c).kind === "while" ? "again" : "out") : step.of >= 0 && this.k[step.of] === "end" ? "end" : this.node(c).kind === "test" ? "picked" : "ran";
+    const how = step.left ? (this.node(step.of).kind !== "after" ? "left" : this.node(c).kind === "while" ? "again" : "out") : step.of >= 0 && this.k[step.of] === "end" ? "end" : ["test", "call"].includes(this.node(c).kind) ? "picked" : "ran";
     return { how, of: step.of >= 0 ? this.main(step.of) : -1 };
   }
 
@@ -498,20 +544,22 @@ class Trace {
     const out = [];
     const been = new Set();
     let cur = { e, a, b };
-    let guard = -1, left = false, of = -1;
+    let guard = -1, left = false, of = -1, weak = false;
     while (cur && out.length < max) {
       const key = cur.e + ":" + cur.a;
       if (been.has(key)) break;
       been.add(key);
       const k = this.k[cur.e];
       if (k === "kept") {
-        if (!left && this.k[this.c[cur.e]] === "test") {
-          guard = this.c[cur.e];
+        const c = this.c[cur.e];
+        if ((!left || weak) && this.k[c] === "test" && this.isCondition(c)) {
+          guard = c;
           of = cur.e;
           left = true;
+          weak = this.node(cur.e).kind === "after" && this.node(c).kind === "while"; // that a loop was over is the least of reasons
         }
       } else if (k !== "const" && k !== "iter" && !(left && COPIES.has(k))) {
-        guard = this.isCondition(this.c[cur.e]) ? this.c[cur.e] : -1;
+        guard = this.isCondition(this.c[cur.e]) && this.node(this.c[cur.e]).kind !== "assert" ? this.c[cur.e] : -1;
         of = cur.e;
         left = false;
       }
@@ -547,6 +595,11 @@ class Trace {
   picker(e) {
     const k = this.k[e];
     const ps = this.parts(e);
+    if (k === "call" && this.x[e] && this.x[e].absent && this.p[e].length > 1) {
+      // A key that was not there.
+      const q = this.p[e][1];
+      return q >= 0 && this.k[q] !== "const" ? q : -1;
+    }
     if (k === "op" && this.node(e).label === "*" && ps && ps.length) {
       // "-" * n
       const q = this.p[e][ps[0][2] === this.p[e][0] ? 1 : 0];
@@ -582,7 +635,7 @@ class Trace {
       if (p.carried || (k === "now" && last)) continue;
       if (k === "param" && nd.label === "self") continue;
       if (k === "kept") {
-        if (this.k[this.c[p.e]] !== "end") kept.push(p.e);
+        if (this.k[this.c[p.e]] !== "end" && nd.kind !== "after") kept.push(p.e);
         continue;
       }
       const start = (kind) => {
@@ -623,7 +676,8 @@ class Trace {
   main(e) {
     const c = this.c[e];
     if (this.k[e] === "set" && c >= 0 && this.k[c] === "iter" && this.node(c).id === this.node(e).stmt) return c;
-    if (this.k[e] === "exc" && this.node(e).kind === "raise" && this.s[e] >= 0) return this.s[e];
+    if (this.k[e] === "mut" && this.p[e][0] >= 0 && this.k[this.p[e][0]] === "set" && this.n[this.p[e][0]] === this.n[e]) return this.p[e][0];
+    if (this.k[e] === "exc" && ["raise", "assert"].includes(this.node(e).kind) && this.s[e] >= 0) return this.s[e];
     if (this.k[e] === "put" && this.s[e] >= 0 && this.n[this.s[e]] === this.n[e]) return this.s[e];
     return e;
   }
@@ -631,6 +685,7 @@ class Trace {
   // Whether event q is part of the statement of a step, rather than an earlier run of the same statement.
   inside(step, q) {
     const nq = this.node(q);
+    if (step.root === q) return true;
     if (["aug", "set", "ret", "iter", "test"].includes(this.k[q]) && nq.stmt === nq.id) return false;
     return this.k[q] === "str" || !step.path.some((p) => this.n[p.e] === nq.id && this.k[p.e] === this.k[q]);
   }
@@ -699,6 +754,73 @@ class Trace {
     const lines = src.split("\n");
     const code = lines.length > 5 ? lines[0] + " …" : src.replace(/\s*\n\s*/g, " ");
     return code.length > 160 ? code.slice(0, 158) + " …" : code;
+  }
+
+  // The condition in a comprehension, or the filter(), that a value of this step went through.
+  filter(step) {
+    for (const { e } of step.path) {
+      const c = this.c[e];
+      if (["put", "yield"].includes(this.k[e]) && c >= 0 && this.k[c] === "test" && ["test", "call"].includes(this.node(c).kind) && this.isCondition(c)) return c;
+    }
+    return -1;
+  }
+
+  // Where the object came from that a value was read from: who sorted, picked or shared it. [{how, q, who}]
+  origins(step, told = new Set()) {
+    const out = [];
+    const on = step.path.map((p) => p.e);
+    const whole = (q) => (this.k[q] === "set" && this.w[q] && this.w[q][0] >= 0 ? this.w[q][0] : q); // for a, b in x
+    const beside = on.flatMap((e) => this.p[e].filter((q) => q >= 0 && !on.includes(q)).map(whole)); // of these only what is shared
+    for (const e of [...on, ...beside]) {
+      const k = this.k[e];
+      const aside = beside.includes(e);
+      if (!["sub", "attr", "call", "iter"].includes(k) || (k === "call" && aside)) continue;
+      this.p[e].forEach((q, i) => {
+        if ((i === 0) === (k === "call") || i >= this.node(e).ch.length) return;
+        let who = this.nodes[this.node(e).ch[i]];
+        // a.b.c: b may always have been there, and a have been picked.
+        for (let n = 0; n < 4 && q >= 0; n++) {
+          const [how, o] = this.origin(q);
+          if (how) {
+            if (!told.has(o) && (how === "alias" || (k !== "call" && !aside)) && !["self", "cls"].includes(this.source(who))) {
+              told.add(o);
+              out.push({ how, q: o, who: this.source(who).replace(/\.(items|values|keys)\(\)$/, "").replace(/\s+/g, " ") });
+            }
+            break;
+          }
+          if (!["sub", "attr"].includes(this.k[q]) || !this.p[q].length || !this.node(q).ch.length) break;
+          who = this.nodes[this.node(q).ch[0]];
+          q = this.p[q][0];
+        }
+      });
+    }
+    return out.slice(0, 2);
+  }
+
+  origin(q, deep = true) {
+    for (let n = 0; n < 40 && q >= 0; n++) {
+      const k = this.k[q];
+      if (k === "sorted" || k === "alias") return [k, q];
+      if (k === "call" && CHOOSERS.has(this.node(q).label) && this.s[q] >= 0) return ["chosen", q];
+      if (k === "set") {
+        const t = this.s[q];
+        if (t >= 0 && this.k[t] === "call" && CHOOSERS.has(this.node(t).label)) return ["chosen", t];
+        const c = this.c[q];
+        if (t >= 0 && this.isCondition(c) && this.node(c).kind !== "assert" && this.node(c).l0 !== this.node(q).l0) return ["set", q];
+        if (deep && this.w[q] && this.w[q][0] >= 0) {
+          // a, b = something: how was the something chosen?
+          const r = this.origin(this.w[q][0], false);
+          if (r[0]) return r;
+        }
+      }
+      if (k === "call" && ["items", "values", "keys"].includes(this.node(q).label) && this.p[q].length) {
+        q = this.p[q][0];
+        if (q >= 0 && this.k[q] === "attr" && this.s[q] < 0) break;
+        continue;
+      }
+      q = this.s[q];
+    }
+    return ["", -1];
   }
 
   // Whether there is more to a call than the constants it was given.
@@ -911,7 +1033,8 @@ class Trace {
       if (nd.file !== file || !nd.l0) continue;
       const st = this.nodes[nd.stmt];
       if (st.l0 !== line) continue;
-      const whole = nd.id === st.id ? nodeKind(nd.kind) === this.k[i] : st.kind === "expr" && st.ch[0] === nd.id && (this.k[i] === "call" || this.k[i] === "print");
+      const k = this.k[i];
+      const whole = nd.id === st.id ? nodeKind(nd.kind) === k : k === "param" || (k === "exc" && nd.kind !== "raise") || (st.kind === "expr" && st.ch[0] === nd.id && (k === "call" || k === "print"));
       if (whole) out.push(i);
     }
     return out;
@@ -953,11 +1076,7 @@ function wordAt(t, pos, a, b) {
   return [i, j];
 }
 
-// Positions count characters, JavaScript counts UTF-16 units. They differ only beyond the BMP.
-function cut(line, a, b) {
-  if (line === undefined) return "";
-  return /[\ud800-\udbff]/.test(line) ? Array.from(line).slice(a, b).join("") : line.slice(a, b);
-}
+const cut = (line, a, b) => (line === undefined ? "" : line.slice(a, b));
 
 function between(lines, [l0, c0], [l1, c1]) {
   if (l0 === l1) return cut(lines[l0 - 1], c0, c1);
@@ -987,7 +1106,7 @@ function h(tag, attrs, ...kids) {
     else if (k === "class") el.className = v;
     else el.setAttribute(k, v === true ? "" : v);
   }
-  for (const c of kids.flat(Infinity)) if (c != null && c !== false) el.append(c);
+  for (const c of kids.flat(Infinity)) if (c != null && c !== false) el.append(typeof c === "string" ? real(c) : c);
   return el;
 }
 
@@ -1002,15 +1121,16 @@ function mount(root, data, options = {}) {
 
   // -- the frame of the page
 
-  const outTabs = h("div", { class: "tabs", role: "tablist" });
+  const hint = h("span", { class: "hint" }, "Click any word");
+  const outTabs = h("div", { class: "tabs" });
   const paper = h("div", { class: "paper", tabindex: 0, role: "group", "aria-label": "What the program printed. Use the arrow keys to move and Enter to ask." });
-  const outPane = h("section", { class: "pane out" }, h("div", { class: "bar" }, h("h2", {}, "It printed"), outTabs), h("div", { class: "scroll" }, paper));
-  const trail = h("section", { class: "pane trail", "aria-live": "polite" });
-  const codeTabs = h("div", { class: "tabs", role: "tablist" });
-  const listing = h("div", { class: "listing" });
+  const outPane = h("section", { class: "pane out" }, h("div", { class: "bar" }, h("h2", {}, "It printed"), outTabs, hint), h("div", { class: "scroll" }, paper));
+  const trail = h("section", { class: "pane trail", "aria-live": "polite", "aria-label": "How come", tabindex: -1 });
+  const codeTabs = h("div", { class: "tabs" });
+  const listing = h("div", { class: "listing", tabindex: 0, role: "group", "aria-label": "The program. Use the up and down arrow keys to move between lines and Enter to ask what a line did." });
   const codePane = h("section", { class: "pane code" }, h("div", { class: "bar" }, h("h2", {}, "The program"), codeTabs), h("div", { class: "scroll" }, listing));
-  const srcTabs = h("div", { class: "tabs", role: "tablist" });
-  const input = h("div", { class: "listing input" });
+  const srcTabs = h("div", { class: "tabs" });
+  const input = h("div", { class: "listing input", tabindex: 0, role: "group", "aria-label": "What the program read. Use the arrow keys to move between words and Enter to ask where one went." });
   const srcPane = h("section", { class: "pane src" }, h("div", { class: "bar" }, h("h2", {}, "It read"), srcTabs), h("div", { class: "scroll" }, input));
   const wires = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   wires.setAttribute("class", "wires");
@@ -1019,10 +1139,15 @@ function mount(root, data, options = {}) {
   const grid = h("div", { class: "grid" }, outPane, trail, right);
   root.append(grid, wires);
 
-  const S = { out: 0, file: 0, src: -1, token: null, path: null, steps: [], closure: null, forward: null, line: null, hover: null, openRounds: false };
-  const shownSources = T.sources.map((s, i) => i).filter((i) => T.sources[i].text && !["program name"].includes(T.sources[i].name));
+  const S = { out: 0, file: 0, src: -1, token: null, path: null, steps: [], closure: null, forward: null, line: null, hover: null, open: new Set() };
+  // Arguments are shown if the program looked at them.
+  const wasRead = new Set(T.x.map((x) => (x && x.in ? x.in[0] : -1)));
+  const shownSources = T.sources.map((s, i) => i).filter((i) => T.sources[i].text && T.sources[i].name !== "program name" && (wasRead.has(i) || !/^argument/.test(T.sources[i].name)));
   if (!shownSources.length) srcPane.hidden = true;
   else S.src = shownSources.find((i) => !/^argument/.test(T.sources[i].name)) ?? shownSources[0];
+  const crash = T.outs.findIndex((o) => o.name === "error");
+  if (crash >= 0) S.out = crash; // the first thing to ask about
+  const oneColumn = matchMedia("(max-width: 700px)");
   if (!T.outs.length) T.outs.push({ name: "stdout", text: "", at: [], evs: [], starts: [0] });
 
   // -- the printout
@@ -1033,7 +1158,7 @@ function mount(root, data, options = {}) {
     outTabs.textContent = "";
     if (T.outs.length > 1)
       T.outs.forEach((o, i) =>
-        outTabs.append(h("button", { role: "tab", class: o.name === "error" ? "bad" : null, "aria-selected": String(i === S.out), onclick: () => ((S.out = i), drawOut(), paint()) }, outName(o.name))),
+        outTabs.append(h("button", { class: o.name === "error" ? "bad" : null, "aria-pressed": String(i === S.out), onclick: () => ((S.out = i), drawOut(), paint()) }, outName(o.name))),
       );
     const o = T.outs[S.out];
     paper.textContent = "";
@@ -1058,7 +1183,7 @@ function mount(root, data, options = {}) {
   function outLine(o, i) {
     const el = h("div", { class: "l" });
     el.dataset.i = i;
-    el.textContent = lineText(o, i) || "\u200b";
+    el.textContent = real(lineText(o, i)) || "\u200b";
     return el;
   }
 
@@ -1069,7 +1194,7 @@ function mount(root, data, options = {}) {
     const i = +el.dataset.i;
     const from = o.starts[i], t = lineText(o, i);
     if (!marks.length) {
-      if (el.firstElementChild) el.textContent = t || "\u200b";
+      if (el.firstElementChild) el.textContent = real(t) || "\u200b";
       return;
     }
     fillMarked(el, t, marks.map(([a, b, c]) => [a - from, b - from, c]));
@@ -1086,7 +1211,7 @@ function mount(root, data, options = {}) {
     for (let i = 0; i + 1 < at.length; i++) {
       const cls = [...new Set(marks.filter(([a, b]) => a <= at[i] && b >= at[i + 1]).map((m) => m[2]))];
       const s = t.slice(at[i], at[i + 1]);
-      el.append(cls.length ? h("mark", { class: cls.join(" ") }, s) : s);
+      el.append(cls.length ? h("mark", { class: cls.join(" ") }, s) : real(s));
     }
     if (!t) el.append("\u200b");
   }
@@ -1118,7 +1243,7 @@ function mount(root, data, options = {}) {
       if (ev.clientX < b.right && ev.clientX >= b.left) n--;
       else if (off >= node.length && ev.clientX > b.right + 2) return { el, pos: -1 };
     }
-    return { el, pos: n };
+    return { el, pos: REAL.size ? [...el.textContent.slice(0, n + 1)].length - 1 : n };
   }
 
   function outPos(ev) {
@@ -1178,6 +1303,9 @@ function mount(root, data, options = {}) {
     for (const [a, b] of S.shown?.[S.out] ?? []) marks.push([a, b, "came"]);
     if (S.token && S.token.out === S.out) marks.push([S.token.a, S.token.b, "asked"]);
     if (S.hover) marks.push([S.hover.a, S.hover.b, "hover"]);
+    const fresh = !S.path && !S.forward && !S.line;
+    if (fresh) for (const t of tips()) if (t.out === S.out) marks.push([t.a, t.b, "try"]);
+    hint.hidden = !fresh;
     const by = new Map();
     for (const m of marks) {
       for (let i = lineOf(o.starts, m[0]); i < o.starts.length && o.starts[i] < m[1]; i++) {
@@ -1209,7 +1337,7 @@ function mount(root, data, options = {}) {
     codeTabs.textContent = "";
     const files = T.files.map((f, i) => i).filter((i) => T.files[i].text);
     if (files.length > 1)
-      for (const i of files) codeTabs.append(h("button", { role: "tab", "aria-selected": String(i === S.file), onclick: () => ((S.file = i), drawCode(), paint()) }, T.files[i].name.split("/").pop()));
+      for (const i of files) codeTabs.append(h("button", { "aria-pressed": String(i === S.file), onclick: () => ((S.file = i), drawCode(), paint()) }, T.files[i].name.split("/").pop()));
     listing.textContent = "";
     const f = T.files[S.file];
     if (!f) return;
@@ -1227,6 +1355,21 @@ function mount(root, data, options = {}) {
     const row = ev.target.closest(".row");
     if (!row || String(getSelection())) return;
     askLine(S.file, +row.dataset.l);
+  });
+
+  listing.addEventListener("keydown", (ev) => {
+    const d = { ArrowDown: 1, ArrowUp: -1 }[ev.key];
+    if (d) {
+      S.cursor = Math.min(listing.children.length, Math.max(1, (S.cursor ?? S.line?.line ?? 1 - d) + d));
+      paintCode();
+      reveal(listing.children[S.cursor - 1]);
+      ev.preventDefault();
+    } else if (ev.key === "Enter" && S.cursor) askLine(S.file, S.cursor);
+    else if (ev.key === "Escape") clear();
+  });
+  listing.addEventListener("blur", () => {
+    S.cursor = null;
+    paintCode();
   });
 
   function paintCode() {
@@ -1252,6 +1395,7 @@ function mount(root, data, options = {}) {
       row.classList.toggle("main", lev === 2);
       row.classList.toggle("side", lev === 1);
       row.classList.toggle("here", S.line?.file === S.file && S.line.line === l);
+      row.classList.toggle("cursor", S.cursor === l);
       const t = f.lines[l - 1] ?? "";
       const marks = [...(tint(f)[l - 1] ?? [])];
       for (const [a, b, c] of spans.get(l) ?? []) marks.push([a, Math.min(b, t.length), c]);
@@ -1269,7 +1413,7 @@ function mount(root, data, options = {}) {
     srcTabs.textContent = "";
     if (S.src < 0) return;
     if (shownSources.length > 1)
-      for (const i of shownSources) srcTabs.append(h("button", { role: "tab", "aria-selected": String(i === S.src), onclick: () => ((S.src = i), drawSrc(), paint()) }, T.sources[i].name.split("/").pop()));
+      for (const i of shownSources) srcTabs.append(h("button", { "aria-pressed": String(i === S.src), onclick: () => ((S.src = i), drawSrc(), paint()) }, T.sources[i].name.split("/").pop()));
     else srcTabs.append(h("span", { class: "only" }, T.sources[S.src].name));
     input.textContent = "";
     const s = T.sources[S.src];
@@ -1281,7 +1425,7 @@ function mount(root, data, options = {}) {
       for (; i < end; i++) {
         const row = h("div", { class: "row" }, h("span", { class: "no" }, String(i + 1)), h("span", { class: "t l" }));
         row.lastChild.dataset.i = i;
-        row.lastChild.textContent = lineText(s, i) || "\u200b";
+        row.lastChild.textContent = real(lineText(s, i)) || "\u200b";
         f.append(row);
       }
       input.querySelector(".more")?.remove();
@@ -1304,6 +1448,27 @@ function mount(root, data, options = {}) {
     if (w) askInput(S.src, w[0], w[1]);
   });
 
+  input.addEventListener("keydown", (ev) => {
+    const d = { ArrowRight: 1, ArrowLeft: -1 }[ev.key];
+    if (d) {
+      const t = T.sources[S.src].text;
+      let p = S.word ? (d > 0 ? S.word[1] : S.word[0] - 1) : S.from?.src === S.src ? (d > 0 ? S.from.b : S.from.a - 1) : d > 0 ? 0 : t.length - 1;
+      while (p >= 0 && p < t.length && /\s/.test(t[p])) p += d;
+      if (p >= 0 && p < t.length) {
+        S.word = wordAt(t, p, 0, t.length);
+        drawSrc.until(lineOf(T.sources[S.src].starts, p));
+        paintSrc();
+        reveal(input.querySelector("mark.hover"));
+      }
+      ev.preventDefault();
+    } else if (ev.key === "Enter" && S.word) askInput(S.src, ...S.word);
+    else if (ev.key === "Escape") clear();
+  });
+  input.addEventListener("blur", () => {
+    S.word = null;
+    paintSrc();
+  });
+
   function paintSrc() {
     if (S.src < 0) return;
     const s = T.sources[S.src];
@@ -1316,6 +1481,7 @@ function mount(root, data, options = {}) {
       }
     });
     if (S.from && S.from.src === S.src) marks.push([S.from.a, S.from.b, "asked"]);
+    if (S.word) marks.push([...S.word, "hover"]);
     const by = new Map();
     for (const m of marks)
       for (let i = lineOf(s.starts, m[0]); i < s.starts.length && s.starts[i] < m[1]; i++) {
@@ -1390,6 +1556,8 @@ function mount(root, data, options = {}) {
     if (T.k[c] === "caught") return { text: T.show(c, 90), tail: `was caught on line ${nd.l0}` };
     if (T.k[c] === "end") return { text: T.source(nd).replace(/\s+/g, " "), tail: T.text(c) === "0" ? "had nothing to go through" : `came to its end after ${plural(T.text(c), "round")}` };
     if (nd.kind === "assert") return { text: "assert " + T.source(T.nodes[nd.ch[0]]).replace(/\s+/g, " "), tail: "held" };
+    if (nd.kind === "call") return { text: T.source(nd).replace(/\s+/g, " "), tail: "let it through" }; // filter(), takewhile()
+    if (nd.kind === "if" && /^assert\s/.test(T.source(nd))) return { text: T.source(nd).replace(/\s+/g, " "), tail: "failed" }; // pytest's version of an assert
     if (nd.kind === "case") return { text: "case " + T.source(nd), tail: "matched" };
     return { text: T.source(nd).replace(/\s+/g, " "), tail: `was ${T.text(c)}` };
   }
@@ -1398,8 +1566,10 @@ function mount(root, data, options = {}) {
     // The conditions a step ran under, leaving out the one the trail is about to go through.
     const seen = new Set(S.steps.filter((s) => s.because).map((s) => s.path[0].e));
     const list = T.under(step.root);
+    const st = T.nodes[T.node(step.root).stmt];
     const out = [];
     for (const c of list) {
+      if (T.k[c] === "test" && T.node(c).l0 === st.l0 && T.node(c).c0 === st.c0) continue; // an assert that pytest took apart
       const k = T.k[c];
       if (k === "called") break;
       if (k === "iter") {
@@ -1408,7 +1578,8 @@ function mount(root, data, options = {}) {
       } else if (T.isCondition(c) && !seen.has(c)) out.push({ c });
       if (out.length >= 3) break;
     }
-    const conds = out.filter((o) => o.c !== undefined).map((o) => {
+    // The nearest one, and what it was inside of; the failed tests of an elif before it say little.
+    const conds = out.filter((o) => o.c !== undefined).filter((o, j) => !j || T.text(o.c) !== "False").slice(0, 2).map((o) => {
       const { text, tail } = condition(o.c);
       return h("p", { class: "because" }, "only because ", chip(o.c, "why", () => turn(i, o.c, true), text), " " + tail);
     });
@@ -1522,7 +1693,7 @@ function mount(root, data, options = {}) {
     } else if (k === "exc") {
       const w = v.any ? v.el : h("code", { class: "vals" }, T.source(nd));
       // Right after "ran because X was caught", X need not be said again.
-      if (!S.steps[i - 1]?.because) w.append(h("i", {}, " raised "), h("mark", { class: "why" }, T.show(step.root, 200)));
+      if (!S.steps[i - 1]?.because) w.append(h("i", {}, " raised "), h("mark", { class: "why" }, T.show(step.path[0].e, 200)));
       li.append(w);
     } else if (nd.kind === "sub" || nd.kind === "attr") {
       const e = step.path[0].e;
@@ -1530,14 +1701,23 @@ function mount(root, data, options = {}) {
     } else if (v.any) {
       if (T.k[step.root] === "call" && nd.id !== nd.stmt && !v.marked) v.el.append(h("i", {}, " gave "), chip(step.root, "on", () => {}, T.show(step.root, 50)));
       li.append(v.el);
-    } else if (nd.id !== nd.stmt || k === "call") {
+    } else if (k !== "const" && (nd.id !== nd.stmt || k === "call")) {
       const e = step.path[0].e;
       const t = T.source(nd).replace(/\s+/g, " ");
       if (t !== code && t.length < 90) li.append(h("code", { class: "vals" }, t, h("i", {}, " gave "), chip(e, "on", () => {}, T.show(e, 60))));
     }
-    if (T.k[step.root] === "mut") {
-      const { n, lines } = T.fills(step.root);
-      if (n > 1) li.append(h("p", { class: "note" }, `The last of ${n} changes to it by then, on ${lines.size > 1 ? "lines" : "line"} ${[...lines.keys()].sort((a, b) => a - b).join(", ")}.`));
+    for (const { e } of step.path) {
+      if (T.x[e] && T.x[e].absent && T.p[e][1] >= 0) li.append(h("p", { class: "note" }, "There is no ", chip(T.p[e][1], "", () => turn(i, T.p[e][1]), T.show(T.p[e][1])), " in it", T.x[e].absent === 1 ? "." : [", but there is ", h("code", {}, T.x[e].absent), "."]));
+      if (T.x[e] && T.x[e].el && !T.x[e].el.length) li.append(h("p", { class: "note" }, "There was nothing to go through."));
+      const used = (T.w[e] || []).find((q) => q >= 0 && T.k[q] === "used");
+      if (used !== undefined) li.append(h("p", { class: "note" }, "It was used up by then: ", where(T.node(used)).replace(/^Line/, "line"), " had gone through all of it."));
+    }
+    li.append(...origins(step, i));
+    const mut = step.path.find((p) => T.k[p.e] === "mut");
+    if (mut) {
+      const { n, lines } = T.fills(mut.e);
+      const what = T.x[mut.e] && T.x[mut.e].foreign ? "changes to it" : "changes of its size";
+      if (n > 1) li.append(h("p", { class: "note" }, `The last of ${n} ${what} by then, on ${lines.size > 1 ? "lines" : "line"} ${[...lines.keys()].sort((a, b) => a - b).join(", ")}.`));
     }
     for (const q of T.inner(step)) {
       const v = values(step, i, q);
@@ -1551,10 +1731,41 @@ function mount(root, data, options = {}) {
     const r = rounds(step, i);
     if (r) li.append(r);
     li.append(...u.conds);
+    const f = T.filter(step);
+    if (f >= 0 && !S.steps.some((s) => s.because && s.path[0].e === f)) {
+      const { text, tail } = condition(f);
+      li.append(h("p", { class: "because" }, "picked because ", chip(f, "why", () => turn(i, f, true), text), " " + tail));
+    }
     return li;
   }
 
+  // Who sorted, picked or shared the object that a value was read from.
+  function origins(step, i) {
+    const told = new Set();
+    for (const s of S.steps.slice(0, i)) T.origins(s, told);
+    return T.origins(step, told).map(({ how, q, who }) => {
+      const nd = T.node(q);
+      const at = where(nd), name = h("code", {}, who);
+      const code = chip(q, "", () => turn(i, q), T.brief(T.nodes[nd.stmt]));
+      const c = how === "set" ? condition(T.c[q]) : null;
+      return h("p", { class: "note" }, ...{
+        sorted: [at, " put ", name, " there: ", code],
+        chosen: [at, " chose ", name, ": ", code],
+        set: c && [at, " set ", name, ": ", code, ", because ", chip(T.c[q], "why", () => turn(i, T.c[q], true), c.text), " " + c.tail],
+        alias: nd.kind === "param" ? [name, ` is the default on ${at.replace(/^Line/, "line")}, which was made once and is shared by all calls.`] : [name, " is shared: ", at.replace(/^Line/, "line"), " put the same one in several places: ", code],
+      }[how]);
+    });
+  }
+
   function drawTrail(jump) {
+    const held = trail.contains(document.activeElement);
+    const top = trail.querySelector(".scroll")?.scrollTop ?? 0;
+    writeTrail();
+    if (!jump) trail.querySelector(".scroll").scrollTop = top;
+    if (held) trail.focus({ preventScroll: true }); // what was pressed is gone now
+  }
+
+  function writeTrail() {
     trail.textContent = "";
     if (S.line) return drawLine();
     if (S.forward) return drawForward();
@@ -1567,14 +1778,14 @@ function mount(root, data, options = {}) {
     const ol = h("ol", { class: "steps" });
     const all = S.steps;
     const most = 24;
-    const fold = new Map(S.all ? [] : T.runs(all).map(([a, b]) => [a + 2, b - 1]));
+    const fold = new Map(S.all ? [] : T.runs(all).map(([a, b]) => [a + 2, b - 1]).filter(([a]) => !S.open.has(a)));
     let shown = 0, i = 0;
     for (; i < all.length && (S.all || shown < most); i++) {
       if (fold.has(i)) {
         const to = fold.get(i);
         const lines = [...new Set(all.slice(i, to + 1).map((s) => T.node(s.root).l0))].sort((a, b) => a - b);
         const from = i;
-        const li = h("li", { class: "step fold" }, h("button", { class: "link", onclick: () => { li.replaceWith(...all.slice(from, to + 1).map((s, j) => stepEl(s, from + j))); wire(); } }, `${to - from + 1} more steps round ${lines.length === 1 ? "line" : "lines"} ${lines.join(", ")}`));
+        const li = h("li", { class: "step fold" }, h("button", { class: "link", onclick: () => { const els = all.slice(from, to + 1).map((s, j) => stepEl(s, from + j)); S.open.add(from); li.replaceWith(...els); els[0].querySelector(".chip")?.focus({ preventScroll: true }); wire(); } }, `${to - from + 1} more steps round ${lines.length === 1 ? "line" : "lines"} ${lines.join(", ")}`));
         ol.append(li);
         i = to;
         continue;
@@ -1584,8 +1795,13 @@ function mount(root, data, options = {}) {
     }
     const cut = i < all.length;
     trail.append(h("div", { class: "scroll", onscroll: wire }, gist(all), ol, cut ? h("button", { class: "more", onclick: () => ((S.all = true), drawTrail(), wire()) }, `${all.length - i} more steps`) : ending(all)));
-    if (jump) trail.querySelector(".scroll").scrollTop = 0;
   }
+
+  trail.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") return;
+    clear();
+    paper.focus();
+  });
 
   // Where the trail ends, for the top of it.
   function gist(steps) {
@@ -1618,18 +1834,19 @@ function mount(root, data, options = {}) {
   }
 
   function drawWelcome() {
-    const tips = suggestions();
     trail.append(
       h("div", { class: "bar" }, h("h2", {}, "How come?")),
       h("div", { class: "scroll welcome" },
         h("p", { class: "lead" }, "Click anything it printed."),
         h("p", {}, "You get the steps that made it, back to where it began. Every value in a step can be asked about too."),
-        tips.length ? h("div", { class: "tips" }, h("p", {}, "Try"), tips.map((t) => h("button", { class: "chip", onclick: () => explain(t.out, t.a, true) }, T.outs[t.out].text.slice(t.a, t.b)))) : null,
+        tips().length ? h("div", { class: "tips" }, h("p", {}, "Try"), tips().map((t) => h("button", { class: "chip", onclick: () => explain(t.out, t.a, true) }, T.outs[t.out].text.slice(t.a, t.b)))) : null,
         h("p", { class: "also" }, "It works from the other side as well: click a line of the program to see what it did, or a word in a file to see where it ended up."),
         data.lost ? h("p", { class: "also" }, "This run was too long to keep in full. Some trails will stop early.") : data.thin ? h("p", { class: "also" }, "This was a long run. Its main causes were kept, and some of the weaker ones were not.") : null,
       ),
     );
   }
+
+  const tips = () => (S.tips ??= suggestions());
 
   function suggestions() {
     const out = [];
@@ -1648,6 +1865,7 @@ function mount(root, data, options = {}) {
     if (so >= 0) {
       add(so, /\d[\d.,]*/g, true);
       add(so, /[A-Za-z]{3,}/g, false);
+      if (!out.length) add(so, /[^\s.]/g, true);
     }
     return out.slice(0, 3);
   }
@@ -1656,7 +1874,8 @@ function mount(root, data, options = {}) {
 
   function clear() {
     Object.assign(S, { token: null, path: null, steps: [], closure: null, shown: null, forward: null, line: null, from: null, all: false, active: null });
-    drawTrail();
+    S.open.clear();
+    drawTrail(true);
     paint();
     options.onclear?.();
   }
@@ -1668,6 +1887,8 @@ function mount(root, data, options = {}) {
       S.out = oi;
       drawOut();
     }
+    drawOut.until(lineOf(T.outs[oi].starts, t.a));
+    S.open.clear();
     Object.assign(S, { token: t, line: null, forward: null, from: null, all: false, hover: null });
     follow(T.path(t.e, t.ea, t.eb));
     S.closure = T.closure(t.e, t.ea, t.eb);
@@ -1678,6 +1899,7 @@ function mount(root, data, options = {}) {
   }
 
   function ask(e) {
+    S.open.clear();
     Object.assign(S, { token: null, line: null, forward: null, from: null, all: false });
     follow(T.path(e));
     S.closure = T.closure(e);
@@ -1733,11 +1955,28 @@ function mount(root, data, options = {}) {
       S.file = files[0];
       drawCode();
     }
-    drawTrail(top);
+    for (const a of S.open) if (a >= from && from) S.open.delete(a);
+    drawTrail(!from);
     paint();
     lookAt();
+    if (from) {
+      const box = trail.querySelector(".scroll"), el = trail.querySelector(`.step[data-i="${from}"]`);
+      if (el && !oneColumn.matches) {
+        const r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+        if (r.top < b.top || r.top > b.bottom - 90) box.scrollTop += r.top - b.top - b.height / 3;
+      }
+    } else if (top) bring();
     draw(from);
   }
+
+  // On a phone the answer is above or below what was tapped.
+  function bring(line) {
+    if (!oneColumn.matches) return;
+    const r = trail.getBoundingClientRect();
+    if (line || r.top < 0 || r.top > innerHeight * 0.6) trail.scrollIntoView({ block: "start", behavior: still.matches ? "auto" : "smooth" });
+  }
+
+  const goBack = (text, el) => (oneColumn.matches ? h("button", { class: "plain", onclick: () => el()?.scrollIntoView({ block: "center" }) }, text) : null);
 
   function paint() {
     paintOut();
@@ -1802,6 +2041,7 @@ function mount(root, data, options = {}) {
     Object.assign(S, { token: null, path: null, steps: [], closure: null, shown: null, forward: null, from: null, line: { file, line, events: T.onLine(file, line), cold: (f.cold ?? []).includes(line) } });
     drawTrail(true);
     paint();
+    bring(true);
   }
 
   function whyNot(file, line) {
@@ -1829,7 +2069,7 @@ function mount(root, data, options = {}) {
   function drawLine() {
     const { file, line, events, cold } = S.line;
     const src = (T.files[file].lines[line - 1] ?? "").trim();
-    trail.append(h("div", { class: "bar" }, h("h2", {}, `Line ${line}`), h("button", { class: "plain", onclick: clear }, "Clear")));
+    trail.append(h("div", { class: "bar" }, h("h2", {}, `Line ${line}`), goBack("Back to the line", () => listing.children[line - 1]), h("button", { class: "plain", onclick: clear }, "Clear")));
     const box = h("div", { class: "scroll welcome" }, h("code", { class: "stmt big" }, src));
     if (cold) {
       box.append(h("p", { class: "lead" }, "This line never ran."));
@@ -1843,8 +2083,8 @@ function mount(root, data, options = {}) {
       const show = (from, to) =>
         events.slice(from, to).forEach((e) => {
           const ps = T.pieces(e);
-          const val = T.k[e] === "iter" ? [`round ${T.round(e)}: `, chip(e, "", () => ask(e), T.show(e, 70))] : [ps.map((p) => (p.e === undefined ? p.text : chip(p.e, "", () => ask(p.e), p.text)))];
-          list.append(h("li", {}, h("code", { class: "vals" }, val), T.k[e] === "aug" ? [h("span", { class: "gave" }, " made it "), chip(e, "", () => ask(e))] : T.k[e] === "test" ? h("span", { class: "gave" }, ` was ${T.text(e)}`) : null));
+          const val = T.k[e] === "param" ? [`${T.node(e).label} = `, chip(e, "", () => ask(e), T.show(e, 70))] : T.k[e] === "iter" ? [`round ${T.round(e)}: `, chip(e, "", () => ask(e), T.show(e, 70))] : [ps.map((p) => (p.e === undefined ? p.text : chip(p.e, "", () => ask(p.e), p.text)))];
+          list.append(h("li", {}, h("code", { class: "vals" }, val), T.k[e] === "aug" ? [h("span", { class: "gave" }, " made it "), chip(e, "", () => ask(e))] : T.k[e] === "test" ? h("span", { class: "gave" }, ` was ${T.text(e)}`) : T.k[e] === "exc" ? h("span", { class: "gave" }, " raised ", chip(e, "why", () => ask(e), T.show(e, 90))) : null));
         });
       show(0, 60);
       box.append(list);
@@ -1872,15 +2112,17 @@ function mount(root, data, options = {}) {
       S.out = hit;
       drawOut();
     }
+    if (hit >= 0) drawOut.until(lineOf(T.outs[S.out].starts, f.outs[S.out][0][0]));
     drawTrail(true);
     paint();
     reveal(paper.querySelector("mark.got"));
+    bring(true);
   }
 
   function drawForward() {
     const { src, a, b } = S.from;
     const said = T.sources[src].text.slice(a, b);
-    trail.append(h("div", { class: "bar" }, h("h2", {}, "Where did ", h("mark", { class: "asked" }, said.length > 30 ? said.slice(0, 28) + "…" : said), " go?"), h("button", { class: "plain", onclick: clear }, "Clear")));
+    trail.append(h("div", { class: "bar" }, h("h2", {}, "Where did ", h("mark", { class: "asked" }, said.length > 30 ? said.slice(0, 28) + "…" : said), " go?"), goBack("Back to the word", () => input.querySelector("mark.asked")), h("button", { class: "plain", onclick: clear }, "Clear")));
     const box = h("div", { class: "scroll welcome" });
     const list = h("ul", { class: "runs" });
     let n = 0;
@@ -1933,8 +2175,15 @@ function mount(root, data, options = {}) {
     const mk = paper.querySelector("mark.asked");
     if (mk && steps[0]) {
       const a = visible(mk, outPane.querySelector(".scroll")), b = visible(steps[0].querySelector(".n"), box);
-      if (a && b) line(Math.min(a.right + 1, outPane.getBoundingClientRect().right), a.top + a.height / 2, b.left - 1, b.top + b.height / 2, 0, "first");
+      if (a && b) {
+        // From the end of the line of output, so that it does not cross out what follows the word.
+        const all = document.createRange();
+        all.selectNodeContents(mk.closest(".l"));
+        const end = Math.max(a.right, all.getBoundingClientRect().right);
+        line(Math.min(end + 3, outPane.getBoundingClientRect().right), a.top + a.height / 2, b.left - 1, b.top + b.height / 2, 0, "first");
+      }
     }
+    if (codePane.getBoundingClientRect().left < trail.getBoundingClientRect().right - 20) return; // the program is not to the right of it
     steps.forEach((el) => {
       const i = +el.dataset.i;
       const s = S.steps[i];
@@ -1962,15 +2211,18 @@ function mount(root, data, options = {}) {
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {
         drawWires();
+        const order = new Map([...trail.querySelectorAll(".step")].map((el, j) => [el.dataset.i ?? "", j]));
+        const first = order.get(String(from)) ?? 0;
+        const wait = (i) => Math.min(420, Math.max(0, (order.get(String(i)) ?? 0) - first) * 60);
         for (const p of wires.children) {
           const i = +p.dataset.i;
           if (i < from) continue;
           const n = p.getTotalLength();
-          p.animate([{ strokeDasharray: `${n} ${n}`, strokeDashoffset: n }, { strokeDasharray: `${n} ${n}`, strokeDashoffset: 0 }], { duration: 260, delay: (i - from + (p.classList.contains("first") ? 0 : 0.6)) * 70, fill: "backwards", easing: "ease-out" });
+          p.animate([{ strokeDasharray: `${n} ${n}`, strokeDashoffset: n }, { strokeDasharray: `${n} ${n}`, strokeDashoffset: 0 }], { duration: 260, delay: wait(i) + (p.classList.contains("first") ? 0 : 40), fill: "backwards", easing: "ease-out" });
         }
         trail.querySelectorAll(".step").forEach((el) => {
           const i = +(el.dataset.i ?? el.previousElementSibling?.dataset.i ?? 0);
-          if (i >= from) el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, delay: (i - from) * 70, fill: "backwards" });
+          if (i >= from) el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, delay: wait(i), fill: "backwards" });
         });
       }),
     );
@@ -1993,10 +2245,10 @@ function mount(root, data, options = {}) {
     ask,
     clear,
     state: S,
-    // Explains the last place where the output says `text`.
+    // Explains the last place where the output says `text`, or what is at [line, column] of the first output.
     find(text) {
-      const at = T.find(text);
-      return at ? explain(at.out, at.pos, true) : false;
+      const at = Array.isArray(text) ? { out: S.out, pos: T.outs[S.out].starts[text[0] - 1] + text[1] - 1 } : T.find(text);
+      return at ? explain(at.out, at.pos, false) : false;
     },
     destroy() {
       seen.disconnect();

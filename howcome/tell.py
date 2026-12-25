@@ -875,12 +875,14 @@ class Tale:
         return -1
 
     def origins(self, step, told):
-        """Where the object came from that a value was read from: who sorted, picked or shared it."""
+        """Where the object came from that a value was read from: who sorted, picked or shared it. [(how, event, source)]"""
         out = []
-        for p in step["path"]:
-            e = p[0]
+        on = [p[0] for p in step["path"]]
+        whole = lambda q: self.w[q][0] if self.k[q] == "set" and self.w[q] and self.w[q][0] >= 0 else q  # for a, b in x
+        beside = [whole(q) for e in on for q in self.p[e] if q >= 0 and q not in on]  # of these only what is shared
+        for e in on + beside:
             k = self.k[e]
-            if k not in ("sub", "attr", "call", "iter"):
+            if k not in ("sub", "attr", "call", "iter") or (k == "call" and e in beside):
                 continue
             for i, q in enumerate(self.p[e]):
                 if i and k != "call" or not i and k == "call" or i >= len(self.node(e).ch):
@@ -891,9 +893,9 @@ class Tale:
                         break
                     how, o = self.origin(q)
                     if how:
-                        if ("origin", o) not in told:
+                        if ("origin", o) not in told and (how == "alias" or k != "call" and e not in beside) and self.source(who) not in ("self", "cls"):
                             told.add(("origin", o))
-                            out.append((how, o, re.sub(r"\s+", " ", self.source(who))))
+                            out.append((how, o, re.sub(r"\s+", " ", re.sub(r"\.(items|values|keys)\(\)$", "", self.source(who)))))
                         break
                     if self.k[q] not in ("sub", "attr") or not self.p[q] or not self.node(q).ch:
                         break
@@ -914,12 +916,18 @@ class Tale:
                 t = self.s[q]
                 if t >= 0 and self.k[t] == "call" and self.node(t).label in CHOOSERS:
                     return "chosen", t
-                if t >= 0 and self.condition(self.c[q]) and self.node(self.c[q]).kind != "assert":
+                c = self.c[q]
+                if t >= 0 and self.condition(c) and self.node(c).kind != "assert" and self.node(c).l0 != self.node(q).l0:
                     return "set", q
                 if deep and self.w[q] and self.w[q][0] >= 0:  # a, b = something: how was the something chosen?
                     how, o = self.origin(self.w[q][0], False)
                     if how:
                         return how, o
+            if k == "call" and nd.label in ("items", "values", "keys") and self.p[q]:
+                q = self.p[q][0]
+                if q >= 0 and self.k[q] == "attr" and self.s[q] < 0:
+                    break
+                continue
             q = self.s[q]
         return "", -1
 

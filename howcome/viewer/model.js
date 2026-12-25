@@ -6,9 +6,26 @@ const CHOOSERS = new Set(["max", "min", "heappop", "heapreplace", "heappushpop",
 const COPIES = new Set(["alias", "shape", "now", "set", "param", "ret", "iter", "put", "sorted", "kept", "field", "yield", "caught", "default", "await"]);
 const NOT_CODE = new Set(["def", "import", "lost", "const"]);
 
+// Positions in a trace count characters, as Python does. To JavaScript an emoji is two. So in here each of
+// those is swapped for a single character that means nothing, and swapped back when it is shown.
+const STANDS = new Map(), REAL = new Map();
+const single = (t) =>
+  /[\ud800-\udbff]/.test(t)
+    ? t.replace(/[\ud800-\udbff][\udc00-\udfff]/g, (c) => {
+        if (!STANDS.has(c)) {
+          const s = String.fromCharCode(0xe000 + (STANDS.size % 6400));
+          STANDS.set(c, s);
+          REAL.set(s, c);
+        }
+        return STANDS.get(c);
+      })
+    : t;
+const real = (t) => (REAL.size && /[\ue000-\uf8ff]/.test(t) ? t.replace(/[\ue000-\uf8ff]/g, (c) => REAL.get(c) ?? c) : t);
+
 class Trace {
   constructor(d) {
     this.d = d;
+    this.texts = d.texts.map(single);
     const c = d.events;
     this.n = c.n;
     this.p = c.p;
@@ -24,16 +41,17 @@ class Trace {
     this.nodes = d.nodes.map((a, id) => ({
       id, file: a[0], kind: a[1], l0: a[2], c0: a[3], l1: a[4], c1: a[5], label: a[6] || "", ch: a[7], stmt: a[8], op: a[9] || "",
     }));
-    this.files = d.files.map((f) => ({ ...f, lines: f.text.split("\n") }));
-    this.sources = d.sources.map((s) => ({ ...s, starts: lineStarts(s.text) }));
+    this.files = d.files.map((f) => ({ ...f, text: single(f.text), lines: single(f.text).split("\n") }));
+    this.sources = d.sources.map((s) => ({ ...s, text: single(s.text), starts: lineStarts(single(s.text)) }));
     this.outs = d.outs.map((o) => {
       const at = [];
+      const texts = o.chunks.map((c) => single(c[0]));
       let n = 0;
-      for (const [t] of o.chunks) {
+      for (const t of texts) {
         at.push(n);
         n += t.length;
       }
-      const text = o.chunks.map((c) => c[0]).join("");
+      const text = texts.join("");
       return { name: o.name, text, at, evs: o.chunks.map((c) => c[1]), starts: lineStarts(text) };
     });
   }
@@ -41,7 +59,7 @@ class Trace {
   // -- values
 
   text(e) {
-    return this.d.texts[this.v[e]] ?? "";
+    return this.texts[this.v[e]] ?? "";
   }
 
   isText(e) {
@@ -452,6 +470,7 @@ class Trace {
   // Where the output says some text, the last place whose origin is known: {out, pos}. A word that was worked out
   // is taken before one that is written out in the statement that put the text together.
   find(text) {
+    text = single(text);
     for (let out = 0; out < this.outs.length; out++) {
       let best = 0, found = null;
       for (let i = this.outs[out].text.lastIndexOf(text); i >= 0 && !found; i = i ? this.outs[out].text.lastIndexOf(text, i - 1) : -1)
@@ -748,9 +767,13 @@ class Trace {
   // Where the object came from that a value was read from: who sorted, picked or shared it. [{how, q, who}]
   origins(step, told = new Set()) {
     const out = [];
-    for (const { e } of step.path) {
+    const on = step.path.map((p) => p.e);
+    const whole = (q) => (this.k[q] === "set" && this.w[q] && this.w[q][0] >= 0 ? this.w[q][0] : q); // for a, b in x
+    const beside = on.flatMap((e) => this.p[e].filter((q) => q >= 0 && !on.includes(q)).map(whole)); // of these only what is shared
+    for (const e of [...on, ...beside]) {
       const k = this.k[e];
-      if (!["sub", "attr", "call", "iter"].includes(k)) continue;
+      const aside = beside.includes(e);
+      if (!["sub", "attr", "call", "iter"].includes(k) || (k === "call" && aside)) continue;
       this.p[e].forEach((q, i) => {
         if ((i === 0) === (k === "call") || i >= this.node(e).ch.length) return;
         let who = this.nodes[this.node(e).ch[i]];
@@ -758,8 +781,10 @@ class Trace {
         for (let n = 0; n < 4 && q >= 0; n++) {
           const [how, o] = this.origin(q);
           if (how) {
-            if (!told.has(o)) out.push({ how, q: o, who: this.source(who).replace(/\s+/g, " ") });
-            told.add(o);
+            if (!told.has(o) && (how === "alias" || (k !== "call" && !aside)) && !["self", "cls"].includes(this.source(who))) {
+              told.add(o);
+              out.push({ how, q: o, who: this.source(who).replace(/\.(items|values|keys)\(\)$/, "").replace(/\s+/g, " ") });
+            }
             break;
           }
           if (!["sub", "attr"].includes(this.k[q]) || !this.p[q].length || !this.node(q).ch.length) break;
@@ -779,12 +804,18 @@ class Trace {
       if (k === "set") {
         const t = this.s[q];
         if (t >= 0 && this.k[t] === "call" && CHOOSERS.has(this.node(t).label)) return ["chosen", t];
-        if (t >= 0 && this.isCondition(this.c[q]) && this.node(this.c[q]).kind !== "assert") return ["set", q];
+        const c = this.c[q];
+        if (t >= 0 && this.isCondition(c) && this.node(c).kind !== "assert" && this.node(c).l0 !== this.node(q).l0) return ["set", q];
         if (deep && this.w[q] && this.w[q][0] >= 0) {
           // a, b = something: how was the something chosen?
           const r = this.origin(this.w[q][0], false);
           if (r[0]) return r;
         }
+      }
+      if (k === "call" && ["items", "values", "keys"].includes(this.node(q).label) && this.p[q].length) {
+        q = this.p[q][0];
+        if (q >= 0 && this.k[q] === "attr" && this.s[q] < 0) break;
+        continue;
       }
       q = this.s[q];
     }
@@ -1001,7 +1032,8 @@ class Trace {
       if (nd.file !== file || !nd.l0) continue;
       const st = this.nodes[nd.stmt];
       if (st.l0 !== line) continue;
-      const whole = nd.id === st.id ? nodeKind(nd.kind) === this.k[i] : st.kind === "expr" && st.ch[0] === nd.id && (this.k[i] === "call" || this.k[i] === "print");
+      const k = this.k[i];
+      const whole = nd.id === st.id ? nodeKind(nd.kind) === k : k === "param" || (k === "exc" && nd.kind !== "raise") || (st.kind === "expr" && st.ch[0] === nd.id && (k === "call" || k === "print"));
       if (whole) out.push(i);
     }
     return out;
@@ -1043,11 +1075,7 @@ function wordAt(t, pos, a, b) {
   return [i, j];
 }
 
-// Positions count characters, JavaScript counts UTF-16 units. They differ only beyond the BMP.
-function cut(line, a, b) {
-  if (line === undefined) return "";
-  return /[\ud800-\udbff]/.test(line) ? Array.from(line).slice(a, b).join("") : line.slice(a, b);
-}
+const cut = (line, a, b) => (line === undefined ? "" : line.slice(a, b));
 
 function between(lines, [l0, c0], [l1, c1]) {
   if (l0 === l1) return cut(lines[l0 - 1], c0, c1);
@@ -1061,4 +1089,4 @@ function slice(lines, nd) {
   return nd.l0 ? between(lines, [nd.l0, nd.c0], [nd.l1, nd.c1]) : "";
 }
 
-if (typeof module !== "undefined") module.exports = { Trace, lineOf, lineStarts };
+if (typeof module !== "undefined") module.exports = { Trace, lineOf, lineStarts, real };

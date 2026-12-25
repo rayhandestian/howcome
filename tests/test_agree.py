@@ -27,12 +27,12 @@ EXAMPLES = {
 }
 JS = """
 const fs = require("fs");
-const { Trace } = require(process.argv[2]);
+const { Trace, real } = require(process.argv[2]);
 const t = new Trace(JSON.parse(fs.readFileSync(process.argv[3], "utf8")));
 const { asks, text } = JSON.parse(fs.readFileSync(0, "utf8"));
 const at = text && t.find(text);
 const found = at && t.token(at.out, at.pos);
-console.log(JSON.stringify({ found: found && [found.a, found.b, found.e], answers: asks.map(([o, p]) => {
+console.log(real(JSON.stringify({ found: found && [found.a, found.b, found.e], answers: asks.map(([o, p]) => {
   const k = t.token(o, p);
   if (!k) return null;
   const path = t.path(k.e, k.ea, k.eb);
@@ -46,7 +46,7 @@ console.log(JSON.stringify({ found: found && [found.a, found.b, found.e], answer
     ]),
     runs: t.runs(steps),
   };
-}) }));
+}) })));
 """
 
 

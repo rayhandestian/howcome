@@ -14,7 +14,7 @@ function h(tag, attrs, ...kids) {
     else if (k === "class") el.className = v;
     else el.setAttribute(k, v === true ? "" : v);
   }
-  for (const c of kids.flat(Infinity)) if (c != null && c !== false) el.append(c);
+  for (const c of kids.flat(Infinity)) if (c != null && c !== false) el.append(typeof c === "string" ? real(c) : c);
   return el;
 }
 
@@ -29,15 +29,16 @@ function mount(root, data, options = {}) {
 
   // -- the frame of the page
 
-  const outTabs = h("div", { class: "tabs", role: "tablist" });
+  const hint = h("span", { class: "hint" }, "Click any word");
+  const outTabs = h("div", { class: "tabs" });
   const paper = h("div", { class: "paper", tabindex: 0, role: "group", "aria-label": "What the program printed. Use the arrow keys to move and Enter to ask." });
-  const outPane = h("section", { class: "pane out" }, h("div", { class: "bar" }, h("h2", {}, "It printed"), outTabs), h("div", { class: "scroll" }, paper));
-  const trail = h("section", { class: "pane trail", "aria-live": "polite" });
-  const codeTabs = h("div", { class: "tabs", role: "tablist" });
-  const listing = h("div", { class: "listing" });
+  const outPane = h("section", { class: "pane out" }, h("div", { class: "bar" }, h("h2", {}, "It printed"), outTabs, hint), h("div", { class: "scroll" }, paper));
+  const trail = h("section", { class: "pane trail", "aria-live": "polite", "aria-label": "How come", tabindex: -1 });
+  const codeTabs = h("div", { class: "tabs" });
+  const listing = h("div", { class: "listing", tabindex: 0, role: "group", "aria-label": "The program. Use the up and down arrow keys to move between lines and Enter to ask what a line did." });
   const codePane = h("section", { class: "pane code" }, h("div", { class: "bar" }, h("h2", {}, "The program"), codeTabs), h("div", { class: "scroll" }, listing));
-  const srcTabs = h("div", { class: "tabs", role: "tablist" });
-  const input = h("div", { class: "listing input" });
+  const srcTabs = h("div", { class: "tabs" });
+  const input = h("div", { class: "listing input", tabindex: 0, role: "group", "aria-label": "What the program read. Use the arrow keys to move between words and Enter to ask where one went." });
   const srcPane = h("section", { class: "pane src" }, h("div", { class: "bar" }, h("h2", {}, "It read"), srcTabs), h("div", { class: "scroll" }, input));
   const wires = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   wires.setAttribute("class", "wires");
@@ -46,10 +47,15 @@ function mount(root, data, options = {}) {
   const grid = h("div", { class: "grid" }, outPane, trail, right);
   root.append(grid, wires);
 
-  const S = { out: 0, file: 0, src: -1, token: null, path: null, steps: [], closure: null, forward: null, line: null, hover: null, openRounds: false };
-  const shownSources = T.sources.map((s, i) => i).filter((i) => T.sources[i].text && !["program name"].includes(T.sources[i].name));
+  const S = { out: 0, file: 0, src: -1, token: null, path: null, steps: [], closure: null, forward: null, line: null, hover: null, open: new Set() };
+  // Arguments are shown if the program looked at them.
+  const wasRead = new Set(T.x.map((x) => (x && x.in ? x.in[0] : -1)));
+  const shownSources = T.sources.map((s, i) => i).filter((i) => T.sources[i].text && T.sources[i].name !== "program name" && (wasRead.has(i) || !/^argument/.test(T.sources[i].name)));
   if (!shownSources.length) srcPane.hidden = true;
   else S.src = shownSources.find((i) => !/^argument/.test(T.sources[i].name)) ?? shownSources[0];
+  const crash = T.outs.findIndex((o) => o.name === "error");
+  if (crash >= 0) S.out = crash; // the first thing to ask about
+  const oneColumn = matchMedia("(max-width: 700px)");
   if (!T.outs.length) T.outs.push({ name: "stdout", text: "", at: [], evs: [], starts: [0] });
 
   // -- the printout
@@ -60,7 +66,7 @@ function mount(root, data, options = {}) {
     outTabs.textContent = "";
     if (T.outs.length > 1)
       T.outs.forEach((o, i) =>
-        outTabs.append(h("button", { role: "tab", class: o.name === "error" ? "bad" : null, "aria-selected": String(i === S.out), onclick: () => ((S.out = i), drawOut(), paint()) }, outName(o.name))),
+        outTabs.append(h("button", { class: o.name === "error" ? "bad" : null, "aria-pressed": String(i === S.out), onclick: () => ((S.out = i), drawOut(), paint()) }, outName(o.name))),
       );
     const o = T.outs[S.out];
     paper.textContent = "";
@@ -85,7 +91,7 @@ function mount(root, data, options = {}) {
   function outLine(o, i) {
     const el = h("div", { class: "l" });
     el.dataset.i = i;
-    el.textContent = lineText(o, i) || "\u200b";
+    el.textContent = real(lineText(o, i)) || "\u200b";
     return el;
   }
 
@@ -96,7 +102,7 @@ function mount(root, data, options = {}) {
     const i = +el.dataset.i;
     const from = o.starts[i], t = lineText(o, i);
     if (!marks.length) {
-      if (el.firstElementChild) el.textContent = t || "\u200b";
+      if (el.firstElementChild) el.textContent = real(t) || "\u200b";
       return;
     }
     fillMarked(el, t, marks.map(([a, b, c]) => [a - from, b - from, c]));
@@ -113,7 +119,7 @@ function mount(root, data, options = {}) {
     for (let i = 0; i + 1 < at.length; i++) {
       const cls = [...new Set(marks.filter(([a, b]) => a <= at[i] && b >= at[i + 1]).map((m) => m[2]))];
       const s = t.slice(at[i], at[i + 1]);
-      el.append(cls.length ? h("mark", { class: cls.join(" ") }, s) : s);
+      el.append(cls.length ? h("mark", { class: cls.join(" ") }, s) : real(s));
     }
     if (!t) el.append("\u200b");
   }
@@ -145,7 +151,7 @@ function mount(root, data, options = {}) {
       if (ev.clientX < b.right && ev.clientX >= b.left) n--;
       else if (off >= node.length && ev.clientX > b.right + 2) return { el, pos: -1 };
     }
-    return { el, pos: n };
+    return { el, pos: REAL.size ? [...el.textContent.slice(0, n + 1)].length - 1 : n };
   }
 
   function outPos(ev) {
@@ -205,6 +211,9 @@ function mount(root, data, options = {}) {
     for (const [a, b] of S.shown?.[S.out] ?? []) marks.push([a, b, "came"]);
     if (S.token && S.token.out === S.out) marks.push([S.token.a, S.token.b, "asked"]);
     if (S.hover) marks.push([S.hover.a, S.hover.b, "hover"]);
+    const fresh = !S.path && !S.forward && !S.line;
+    if (fresh) for (const t of tips()) if (t.out === S.out) marks.push([t.a, t.b, "try"]);
+    hint.hidden = !fresh;
     const by = new Map();
     for (const m of marks) {
       for (let i = lineOf(o.starts, m[0]); i < o.starts.length && o.starts[i] < m[1]; i++) {
@@ -236,7 +245,7 @@ function mount(root, data, options = {}) {
     codeTabs.textContent = "";
     const files = T.files.map((f, i) => i).filter((i) => T.files[i].text);
     if (files.length > 1)
-      for (const i of files) codeTabs.append(h("button", { role: "tab", "aria-selected": String(i === S.file), onclick: () => ((S.file = i), drawCode(), paint()) }, T.files[i].name.split("/").pop()));
+      for (const i of files) codeTabs.append(h("button", { "aria-pressed": String(i === S.file), onclick: () => ((S.file = i), drawCode(), paint()) }, T.files[i].name.split("/").pop()));
     listing.textContent = "";
     const f = T.files[S.file];
     if (!f) return;
@@ -254,6 +263,21 @@ function mount(root, data, options = {}) {
     const row = ev.target.closest(".row");
     if (!row || String(getSelection())) return;
     askLine(S.file, +row.dataset.l);
+  });
+
+  listing.addEventListener("keydown", (ev) => {
+    const d = { ArrowDown: 1, ArrowUp: -1 }[ev.key];
+    if (d) {
+      S.cursor = Math.min(listing.children.length, Math.max(1, (S.cursor ?? S.line?.line ?? 1 - d) + d));
+      paintCode();
+      reveal(listing.children[S.cursor - 1]);
+      ev.preventDefault();
+    } else if (ev.key === "Enter" && S.cursor) askLine(S.file, S.cursor);
+    else if (ev.key === "Escape") clear();
+  });
+  listing.addEventListener("blur", () => {
+    S.cursor = null;
+    paintCode();
   });
 
   function paintCode() {
@@ -279,6 +303,7 @@ function mount(root, data, options = {}) {
       row.classList.toggle("main", lev === 2);
       row.classList.toggle("side", lev === 1);
       row.classList.toggle("here", S.line?.file === S.file && S.line.line === l);
+      row.classList.toggle("cursor", S.cursor === l);
       const t = f.lines[l - 1] ?? "";
       const marks = [...(tint(f)[l - 1] ?? [])];
       for (const [a, b, c] of spans.get(l) ?? []) marks.push([a, Math.min(b, t.length), c]);
@@ -296,7 +321,7 @@ function mount(root, data, options = {}) {
     srcTabs.textContent = "";
     if (S.src < 0) return;
     if (shownSources.length > 1)
-      for (const i of shownSources) srcTabs.append(h("button", { role: "tab", "aria-selected": String(i === S.src), onclick: () => ((S.src = i), drawSrc(), paint()) }, T.sources[i].name.split("/").pop()));
+      for (const i of shownSources) srcTabs.append(h("button", { "aria-pressed": String(i === S.src), onclick: () => ((S.src = i), drawSrc(), paint()) }, T.sources[i].name.split("/").pop()));
     else srcTabs.append(h("span", { class: "only" }, T.sources[S.src].name));
     input.textContent = "";
     const s = T.sources[S.src];
@@ -308,7 +333,7 @@ function mount(root, data, options = {}) {
       for (; i < end; i++) {
         const row = h("div", { class: "row" }, h("span", { class: "no" }, String(i + 1)), h("span", { class: "t l" }));
         row.lastChild.dataset.i = i;
-        row.lastChild.textContent = lineText(s, i) || "\u200b";
+        row.lastChild.textContent = real(lineText(s, i)) || "\u200b";
         f.append(row);
       }
       input.querySelector(".more")?.remove();
@@ -331,6 +356,27 @@ function mount(root, data, options = {}) {
     if (w) askInput(S.src, w[0], w[1]);
   });
 
+  input.addEventListener("keydown", (ev) => {
+    const d = { ArrowRight: 1, ArrowLeft: -1 }[ev.key];
+    if (d) {
+      const t = T.sources[S.src].text;
+      let p = S.word ? (d > 0 ? S.word[1] : S.word[0] - 1) : S.from?.src === S.src ? (d > 0 ? S.from.b : S.from.a - 1) : d > 0 ? 0 : t.length - 1;
+      while (p >= 0 && p < t.length && /\s/.test(t[p])) p += d;
+      if (p >= 0 && p < t.length) {
+        S.word = wordAt(t, p, 0, t.length);
+        drawSrc.until(lineOf(T.sources[S.src].starts, p));
+        paintSrc();
+        reveal(input.querySelector("mark.hover"));
+      }
+      ev.preventDefault();
+    } else if (ev.key === "Enter" && S.word) askInput(S.src, ...S.word);
+    else if (ev.key === "Escape") clear();
+  });
+  input.addEventListener("blur", () => {
+    S.word = null;
+    paintSrc();
+  });
+
   function paintSrc() {
     if (S.src < 0) return;
     const s = T.sources[S.src];
@@ -343,6 +389,7 @@ function mount(root, data, options = {}) {
       }
     });
     if (S.from && S.from.src === S.src) marks.push([S.from.a, S.from.b, "asked"]);
+    if (S.word) marks.push([...S.word, "hover"]);
     const by = new Map();
     for (const m of marks)
       for (let i = lineOf(s.starts, m[0]); i < s.starts.length && s.starts[i] < m[1]; i++) {
@@ -439,7 +486,8 @@ function mount(root, data, options = {}) {
       } else if (T.isCondition(c) && !seen.has(c)) out.push({ c });
       if (out.length >= 3) break;
     }
-    const conds = out.filter((o) => o.c !== undefined).map((o) => {
+    // The nearest one, and what it was inside of; the failed tests of an elif before it say little.
+    const conds = out.filter((o) => o.c !== undefined).filter((o, j) => !j || T.text(o.c) !== "False").slice(0, 2).map((o) => {
       const { text, tail } = condition(o.c);
       return h("p", { class: "because" }, "only because ", chip(o.c, "why", () => turn(i, o.c, true), text), " " + tail);
     });
@@ -561,7 +609,7 @@ function mount(root, data, options = {}) {
     } else if (v.any) {
       if (T.k[step.root] === "call" && nd.id !== nd.stmt && !v.marked) v.el.append(h("i", {}, " gave "), chip(step.root, "on", () => {}, T.show(step.root, 50)));
       li.append(v.el);
-    } else if (nd.id !== nd.stmt || k === "call") {
+    } else if (k !== "const" && (nd.id !== nd.stmt || k === "call")) {
       const e = step.path[0].e;
       const t = T.source(nd).replace(/\s+/g, " ");
       if (t !== code && t.length < 90) li.append(h("code", { class: "vals" }, t, h("i", {}, " gave "), chip(e, "on", () => {}, T.show(e, 60))));
@@ -618,6 +666,14 @@ function mount(root, data, options = {}) {
   }
 
   function drawTrail(jump) {
+    const held = trail.contains(document.activeElement);
+    const top = trail.querySelector(".scroll")?.scrollTop ?? 0;
+    writeTrail();
+    if (!jump) trail.querySelector(".scroll").scrollTop = top;
+    if (held) trail.focus({ preventScroll: true }); // what was pressed is gone now
+  }
+
+  function writeTrail() {
     trail.textContent = "";
     if (S.line) return drawLine();
     if (S.forward) return drawForward();
@@ -630,14 +686,14 @@ function mount(root, data, options = {}) {
     const ol = h("ol", { class: "steps" });
     const all = S.steps;
     const most = 24;
-    const fold = new Map(S.all ? [] : T.runs(all).map(([a, b]) => [a + 2, b - 1]));
+    const fold = new Map(S.all ? [] : T.runs(all).map(([a, b]) => [a + 2, b - 1]).filter(([a]) => !S.open.has(a)));
     let shown = 0, i = 0;
     for (; i < all.length && (S.all || shown < most); i++) {
       if (fold.has(i)) {
         const to = fold.get(i);
         const lines = [...new Set(all.slice(i, to + 1).map((s) => T.node(s.root).l0))].sort((a, b) => a - b);
         const from = i;
-        const li = h("li", { class: "step fold" }, h("button", { class: "link", onclick: () => { li.replaceWith(...all.slice(from, to + 1).map((s, j) => stepEl(s, from + j))); wire(); } }, `${to - from + 1} more steps round ${lines.length === 1 ? "line" : "lines"} ${lines.join(", ")}`));
+        const li = h("li", { class: "step fold" }, h("button", { class: "link", onclick: () => { const els = all.slice(from, to + 1).map((s, j) => stepEl(s, from + j)); S.open.add(from); li.replaceWith(...els); els[0].querySelector(".chip")?.focus({ preventScroll: true }); wire(); } }, `${to - from + 1} more steps round ${lines.length === 1 ? "line" : "lines"} ${lines.join(", ")}`));
         ol.append(li);
         i = to;
         continue;
@@ -647,8 +703,13 @@ function mount(root, data, options = {}) {
     }
     const cut = i < all.length;
     trail.append(h("div", { class: "scroll", onscroll: wire }, gist(all), ol, cut ? h("button", { class: "more", onclick: () => ((S.all = true), drawTrail(), wire()) }, `${all.length - i} more steps`) : ending(all)));
-    if (jump) trail.querySelector(".scroll").scrollTop = 0;
   }
+
+  trail.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") return;
+    clear();
+    paper.focus();
+  });
 
   // Where the trail ends, for the top of it.
   function gist(steps) {
@@ -681,18 +742,19 @@ function mount(root, data, options = {}) {
   }
 
   function drawWelcome() {
-    const tips = suggestions();
     trail.append(
       h("div", { class: "bar" }, h("h2", {}, "How come?")),
       h("div", { class: "scroll welcome" },
         h("p", { class: "lead" }, "Click anything it printed."),
         h("p", {}, "You get the steps that made it, back to where it began. Every value in a step can be asked about too."),
-        tips.length ? h("div", { class: "tips" }, h("p", {}, "Try"), tips.map((t) => h("button", { class: "chip", onclick: () => explain(t.out, t.a, true) }, T.outs[t.out].text.slice(t.a, t.b)))) : null,
+        tips().length ? h("div", { class: "tips" }, h("p", {}, "Try"), tips().map((t) => h("button", { class: "chip", onclick: () => explain(t.out, t.a, true) }, T.outs[t.out].text.slice(t.a, t.b)))) : null,
         h("p", { class: "also" }, "It works from the other side as well: click a line of the program to see what it did, or a word in a file to see where it ended up."),
         data.lost ? h("p", { class: "also" }, "This run was too long to keep in full. Some trails will stop early.") : data.thin ? h("p", { class: "also" }, "This was a long run. Its main causes were kept, and some of the weaker ones were not.") : null,
       ),
     );
   }
+
+  const tips = () => (S.tips ??= suggestions());
 
   function suggestions() {
     const out = [];
@@ -711,6 +773,7 @@ function mount(root, data, options = {}) {
     if (so >= 0) {
       add(so, /\d[\d.,]*/g, true);
       add(so, /[A-Za-z]{3,}/g, false);
+      if (!out.length) add(so, /[^\s.]/g, true);
     }
     return out.slice(0, 3);
   }
@@ -719,7 +782,8 @@ function mount(root, data, options = {}) {
 
   function clear() {
     Object.assign(S, { token: null, path: null, steps: [], closure: null, shown: null, forward: null, line: null, from: null, all: false, active: null });
-    drawTrail();
+    S.open.clear();
+    drawTrail(true);
     paint();
     options.onclear?.();
   }
@@ -731,6 +795,8 @@ function mount(root, data, options = {}) {
       S.out = oi;
       drawOut();
     }
+    drawOut.until(lineOf(T.outs[oi].starts, t.a));
+    S.open.clear();
     Object.assign(S, { token: t, line: null, forward: null, from: null, all: false, hover: null });
     follow(T.path(t.e, t.ea, t.eb));
     S.closure = T.closure(t.e, t.ea, t.eb);
@@ -741,6 +807,7 @@ function mount(root, data, options = {}) {
   }
 
   function ask(e) {
+    S.open.clear();
     Object.assign(S, { token: null, line: null, forward: null, from: null, all: false });
     follow(T.path(e));
     S.closure = T.closure(e);
@@ -796,11 +863,28 @@ function mount(root, data, options = {}) {
       S.file = files[0];
       drawCode();
     }
-    drawTrail(top);
+    for (const a of S.open) if (a >= from && from) S.open.delete(a);
+    drawTrail(!from);
     paint();
     lookAt();
+    if (from) {
+      const box = trail.querySelector(".scroll"), el = trail.querySelector(`.step[data-i="${from}"]`);
+      if (el && !oneColumn.matches) {
+        const r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+        if (r.top < b.top || r.top > b.bottom - 90) box.scrollTop += r.top - b.top - b.height / 3;
+      }
+    } else if (top) bring();
     draw(from);
   }
+
+  // On a phone the answer is above or below what was tapped.
+  function bring(line) {
+    if (!oneColumn.matches) return;
+    const r = trail.getBoundingClientRect();
+    if (line || r.top < 0 || r.top > innerHeight * 0.6) trail.scrollIntoView({ block: "start", behavior: still.matches ? "auto" : "smooth" });
+  }
+
+  const goBack = (text, el) => (oneColumn.matches ? h("button", { class: "plain", onclick: () => el()?.scrollIntoView({ block: "center" }) }, text) : null);
 
   function paint() {
     paintOut();
@@ -865,6 +949,7 @@ function mount(root, data, options = {}) {
     Object.assign(S, { token: null, path: null, steps: [], closure: null, shown: null, forward: null, from: null, line: { file, line, events: T.onLine(file, line), cold: (f.cold ?? []).includes(line) } });
     drawTrail(true);
     paint();
+    bring(true);
   }
 
   function whyNot(file, line) {
@@ -892,7 +977,7 @@ function mount(root, data, options = {}) {
   function drawLine() {
     const { file, line, events, cold } = S.line;
     const src = (T.files[file].lines[line - 1] ?? "").trim();
-    trail.append(h("div", { class: "bar" }, h("h2", {}, `Line ${line}`), h("button", { class: "plain", onclick: clear }, "Clear")));
+    trail.append(h("div", { class: "bar" }, h("h2", {}, `Line ${line}`), goBack("Back to the line", () => listing.children[line - 1]), h("button", { class: "plain", onclick: clear }, "Clear")));
     const box = h("div", { class: "scroll welcome" }, h("code", { class: "stmt big" }, src));
     if (cold) {
       box.append(h("p", { class: "lead" }, "This line never ran."));
@@ -906,8 +991,8 @@ function mount(root, data, options = {}) {
       const show = (from, to) =>
         events.slice(from, to).forEach((e) => {
           const ps = T.pieces(e);
-          const val = T.k[e] === "iter" ? [`round ${T.round(e)}: `, chip(e, "", () => ask(e), T.show(e, 70))] : [ps.map((p) => (p.e === undefined ? p.text : chip(p.e, "", () => ask(p.e), p.text)))];
-          list.append(h("li", {}, h("code", { class: "vals" }, val), T.k[e] === "aug" ? [h("span", { class: "gave" }, " made it "), chip(e, "", () => ask(e))] : T.k[e] === "test" ? h("span", { class: "gave" }, ` was ${T.text(e)}`) : null));
+          const val = T.k[e] === "param" ? [`${T.node(e).label} = `, chip(e, "", () => ask(e), T.show(e, 70))] : T.k[e] === "iter" ? [`round ${T.round(e)}: `, chip(e, "", () => ask(e), T.show(e, 70))] : [ps.map((p) => (p.e === undefined ? p.text : chip(p.e, "", () => ask(p.e), p.text)))];
+          list.append(h("li", {}, h("code", { class: "vals" }, val), T.k[e] === "aug" ? [h("span", { class: "gave" }, " made it "), chip(e, "", () => ask(e))] : T.k[e] === "test" ? h("span", { class: "gave" }, ` was ${T.text(e)}`) : T.k[e] === "exc" ? h("span", { class: "gave" }, " raised ", chip(e, "why", () => ask(e), T.show(e, 90))) : null));
         });
       show(0, 60);
       box.append(list);
@@ -935,15 +1020,17 @@ function mount(root, data, options = {}) {
       S.out = hit;
       drawOut();
     }
+    if (hit >= 0) drawOut.until(lineOf(T.outs[S.out].starts, f.outs[S.out][0][0]));
     drawTrail(true);
     paint();
     reveal(paper.querySelector("mark.got"));
+    bring(true);
   }
 
   function drawForward() {
     const { src, a, b } = S.from;
     const said = T.sources[src].text.slice(a, b);
-    trail.append(h("div", { class: "bar" }, h("h2", {}, "Where did ", h("mark", { class: "asked" }, said.length > 30 ? said.slice(0, 28) + "…" : said), " go?"), h("button", { class: "plain", onclick: clear }, "Clear")));
+    trail.append(h("div", { class: "bar" }, h("h2", {}, "Where did ", h("mark", { class: "asked" }, said.length > 30 ? said.slice(0, 28) + "…" : said), " go?"), goBack("Back to the word", () => input.querySelector("mark.asked")), h("button", { class: "plain", onclick: clear }, "Clear")));
     const box = h("div", { class: "scroll welcome" });
     const list = h("ul", { class: "runs" });
     let n = 0;
@@ -996,8 +1083,15 @@ function mount(root, data, options = {}) {
     const mk = paper.querySelector("mark.asked");
     if (mk && steps[0]) {
       const a = visible(mk, outPane.querySelector(".scroll")), b = visible(steps[0].querySelector(".n"), box);
-      if (a && b) line(Math.min(a.right + 1, outPane.getBoundingClientRect().right), a.top + a.height / 2, b.left - 1, b.top + b.height / 2, 0, "first");
+      if (a && b) {
+        // From the end of the line of output, so that it does not cross out what follows the word.
+        const all = document.createRange();
+        all.selectNodeContents(mk.closest(".l"));
+        const end = Math.max(a.right, all.getBoundingClientRect().right);
+        line(Math.min(end + 3, outPane.getBoundingClientRect().right), a.top + a.height / 2, b.left - 1, b.top + b.height / 2, 0, "first");
+      }
     }
+    if (codePane.getBoundingClientRect().left < trail.getBoundingClientRect().right - 20) return; // the program is not to the right of it
     steps.forEach((el) => {
       const i = +el.dataset.i;
       const s = S.steps[i];
@@ -1025,15 +1119,18 @@ function mount(root, data, options = {}) {
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {
         drawWires();
+        const order = new Map([...trail.querySelectorAll(".step")].map((el, j) => [el.dataset.i ?? "", j]));
+        const first = order.get(String(from)) ?? 0;
+        const wait = (i) => Math.min(420, Math.max(0, (order.get(String(i)) ?? 0) - first) * 60);
         for (const p of wires.children) {
           const i = +p.dataset.i;
           if (i < from) continue;
           const n = p.getTotalLength();
-          p.animate([{ strokeDasharray: `${n} ${n}`, strokeDashoffset: n }, { strokeDasharray: `${n} ${n}`, strokeDashoffset: 0 }], { duration: 260, delay: (i - from + (p.classList.contains("first") ? 0 : 0.6)) * 70, fill: "backwards", easing: "ease-out" });
+          p.animate([{ strokeDasharray: `${n} ${n}`, strokeDashoffset: n }, { strokeDasharray: `${n} ${n}`, strokeDashoffset: 0 }], { duration: 260, delay: wait(i) + (p.classList.contains("first") ? 0 : 40), fill: "backwards", easing: "ease-out" });
         }
         trail.querySelectorAll(".step").forEach((el) => {
           const i = +(el.dataset.i ?? el.previousElementSibling?.dataset.i ?? 0);
-          if (i >= from) el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, delay: (i - from) * 70, fill: "backwards" });
+          if (i >= from) el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, delay: wait(i), fill: "backwards" });
         });
       }),
     );
@@ -1056,10 +1153,10 @@ function mount(root, data, options = {}) {
     ask,
     clear,
     state: S,
-    // Explains the last place where the output says `text`.
+    // Explains the last place where the output says `text`, or what is at [line, column] of the first output.
     find(text) {
-      const at = T.find(text);
-      return at ? explain(at.out, at.pos, true) : false;
+      const at = Array.isArray(text) ? { out: S.out, pos: T.outs[S.out].starts[text[0] - 1] + text[1] - 1 } : T.find(text);
+      return at ? explain(at.out, at.pos, false) : false;
     },
     destroy() {
       seen.disconnect();

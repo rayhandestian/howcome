@@ -16,12 +16,13 @@ sys.path.insert(0, str(ROOT))
 from howcome.report import FONTS, VIEWER, dumps, script  # noqa: E402
 
 EXAMPLES = {
-    "bill": "bill.py",
-    "crash": "standings.py",
-    "life": "life.py",
-    "sphere": "sphere.py",
-    "log": "summary.py",
-    "interpreter": "bf.py",
+    "bill": ["bill.py"],
+    "test": ["-m", "pytest", "-p", "no:cacheprovider", "--no-header", "test_cart.py"],
+    "crash": ["standings.py"],
+    "life": ["life.py"],
+    "sphere": ["sphere.py"],
+    "log": ["summary.py"],
+    "interpreter": ["bf.py"],
 }
 
 
@@ -54,17 +55,18 @@ def main():
             i.compress_type = zipfile.ZIP_DEFLATED
             z.writestr(i, f.read_bytes())
 
-    for name, program in EXAMPLES.items():
+    for name, command in EXAMPLES.items():
         folder = ROOT / "examples" / name
         out = subprocess.run(
-            [sys.executable, "-m", "howcome", "-q", "--json", "/dev/stdout", program],
+            [sys.executable, "-m", "howcome", "-q", "--json", "/dev/stdout", *command],
             cwd=folder, capture_output=True, env={**os.environ, "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0"},
         )  # fmt: skip
         trace = json.loads(out.stdout)
-        trace["playground"] = {
-            "program": program,
-            "files": {p.name: p.read_text() for p in sorted(folder.iterdir()) if p.is_file()},
-        }
+        if command[0] != "-m":
+            trace["playground"] = {
+                "program": command[0],
+                "files": {p.name: p.read_text() for p in sorted(folder.iterdir()) if p.is_file()},
+            }
         data = squeeze(dumps(trace))
         (DOCS / "examples" / f"{name}.json.gz").write_bytes(data)
         print(f"{name:12} {len(trace['events']['n']):>8,} events {len(data):>10,} bytes")

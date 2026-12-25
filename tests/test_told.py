@@ -237,6 +237,11 @@ CASES = {
         "3",
         ["«3»"],
     ),
+    "beyond sixteen bits": (
+        "text = '🎉 cake,12\\n🎈 balloons,30\\nplates,8'\ntotal = 0\nfor line in text.split('\\n'):\n    name, n = line.split(',')\n    total += int(n)\nprint('🎉', total)\n",
+        "🎉 50",
+        ["How come 50?", "42 += 8", "plates,«8»"],
+    ),
     "asserts": (
         "def f(n):\n    assert n > 2, 'small'\n    return n * 2\nassert f(3) == 6\nprint('fine')\n",
         "fine",

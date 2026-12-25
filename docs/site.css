@@ -5,25 +5,33 @@ header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 18px; p
 h1 { margin: 0; font: 600 24px/1.1 "Plex Mono", ui-monospace, monospace; letter-spacing: -0.04em; }
 .pitch { margin: 0; font-size: 18px; line-height: 1.3; }
 .gh { margin-left: auto; }
+#copy { display: flex; gap: 10px; align-items: baseline; margin-left: auto; padding: 5px 10px; border: 0; background: #fdfefc; font-size: 14px; }
+#copy code { font: 400 13px/20px "Plex Mono", ui-monospace, monospace; white-space: nowrap; }
+#copy span { color: #2a4bb0; text-decoration: underline; text-underline-offset: 3px; min-width: 46px; }
+#copy + .gh { margin-left: 0; }
 a { color: #2a4bb0; text-underline-offset: 3px; }
 button { font: inherit; color: inherit; cursor: pointer; }
 :focus-visible { outline: 2px solid #2a4bb0; outline-offset: 2px; }
 
+#story { margin: 0; padding: 0 20px 10px; font-size: 15px; max-width: 110ch; }
+#story button { background: none; border: 0; padding: 0; color: #2a4bb0; text-decoration: underline; text-underline-offset: 3px; }
 nav { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 22px; padding-top: 12px; padding-bottom: 10px; font-size: 15px; }
 #examples { display: flex; flex-wrap: wrap; gap: 4px 18px; }
-nav button { background: none; border: 0; padding: 2px 0; color: #5a6d70; }
+nav button { background: none; border: 0; padding: 2px 0; color: #46585b; }
 nav button:hover { color: inherit; }
-nav button[aria-selected="true"] { color: inherit; box-shadow: inset 0 -2px 0 currentColor; }
+nav button[aria-pressed="true"] { color: inherit; box-shadow: inset 0 -2px 0 currentColor; }
 #own { color: #2a4bb0; text-decoration: underline; text-underline-offset: 3px; }
 
-#stage { height: calc(100svh - 118px); min-height: 480px; container-type: size; }
+.app { display: flex; flex-direction: column; height: 100svh; min-height: 620px; padding-bottom: 14px; box-sizing: border-box; }
+main { flex: 1; min-height: 0; }
+#stage { height: 100%; container-type: size; }
 #viewer { height: 100%; }
 #editor { height: 100%; display: flex; flex-direction: column; max-width: 980px; }
 [hidden] { display: none !important; }
 .files { display: flex; gap: 18px; align-items: baseline; padding-bottom: 6px; font-size: 14px; flex-wrap: wrap; }
 #tabs { display: flex; gap: 14px; flex-wrap: wrap; }
-.files button { background: none; border: 0; padding: 2px 0; color: #5a6d70; }
-.files button[aria-selected="true"] { color: inherit; box-shadow: inset 0 -2px 0 currentColor; }
+.files button { background: none; border: 0; padding: 2px 0; color: #46585b; }
+.files button[aria-pressed="true"] { color: inherit; box-shadow: inset 0 -2px 0 currentColor; }
 #add { color: #2a4bb0; }
 #code {
   flex: 1; min-height: 0; resize: none; border: 0; border-radius: 0; padding: 12px 16px; tab-size: 4;
@@ -33,14 +41,13 @@ nav button[aria-selected="true"] { color: inherit; box-shadow: inset 0 -2px 0 cu
 .go button { background: none; border: 0; padding: 6px 0; color: #2a4bb0; text-decoration: underline; text-underline-offset: 3px; }
 .go #run { background: #ffe432; color: #17282d; font-weight: 600; padding: 7px 20px; text-decoration: none; }
 .go #run:hover { background: #f5d900; }
-.go #run:disabled { opacity: 0.6; cursor: default; }
-#status { color: #5a6d70; font-size: 14px; }
-.fine { margin: 8px 0 0; color: #5a6d70; font-size: 13px; }
+#status { color: #46585b; font-size: 14px; }
+.fine { margin: 8px 0 0; color: #46585b; font-size: 13px; }
 
-article { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px 48px; padding-top: 40px; padding-bottom: 60px; max-width: 1320px; }
+article { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr); gap: 20px 48px; padding-top: 40px; padding-bottom: 60px; max-width: 1320px; }
 article h2 { margin: 0 0 8px; font: 600 19px/1.3 "Plex Sans", system-ui, sans-serif; }
 article p { margin: 0 0 12px; max-width: 62ch; }
-article pre { margin: 0 0 12px; padding: 10px 14px; background: #fdfefc; overflow-x: auto; font: 400 13.5px/21px "Plex Mono", ui-monospace, monospace; }
+article pre { margin: 0 0 12px; padding: 10px 14px; background: #fdfefc; white-space: pre-wrap; overflow-wrap: anywhere; font: 400 13.5px/21px "Plex Mono", ui-monospace, monospace; }
 .key { margin: 0 0 12px; padding: 0; list-style: none; }
 .key li { margin-bottom: 6px; max-width: 62ch; }
 .key mark { color: #17282d; padding: 0 4px; }
@@ -51,12 +58,17 @@ article pre { margin: 0 0 12px; padding: 10px 14px; background: #fdfefc; overflo
   a, #own, #add, .go button { color: #9db4ff; }
   :focus-visible { outline-color: #9db4ff; }
   nav button, .files button, #status, .fine { color: #9db0af; }
-  #code, article pre { background: #182427; }
+  #code, article pre, #copy { background: #182427; }
+  #copy span, #story button { color: #9db4ff; }
 }
 @media (max-width: 900px) { article { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 700px) {
   header, nav, main, article { padding-left: 14px; padding-right: 14px; }
-  #stage { height: auto; min-height: 0; container-type: normal; }
+  .app { height: auto; min-height: 0; }
+  #stage { height: auto; container-type: normal; }
   #editor { height: 80svh; }
-  .gh { margin-left: 0; }
+  .gh, #copy { margin-left: 0; }
+  #copy { max-width: 100%; }
+  #copy code { overflow: hidden; text-overflow: ellipsis; }
+  #story { padding: 0 14px 10px; }
 }
