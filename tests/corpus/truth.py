@@ -5,6 +5,8 @@ unchanged program) has to name the literal. A miss is a cause that was not liste
 
     python tests/corpus/truth.py FILE            one program, with details
     python tests/corpus/truth.py --all FOLDER    many programs, a summary as JSON lines
+
+EVERY=5 in the environment takes every fifth program, JOBS=4 runs four at a time.
 """
 
 import ast
@@ -320,6 +322,7 @@ def main():
             if f.endswith(".py") and "web_programming" not in p and (len(sys.argv) < 4 or sys.argv[3] in p):
                 paths.append(p)
     paths.sort()
+    paths = paths[int(os.environ.get("FROM", "0")) :: int(os.environ.get("EVERY", "1"))]
     tot = {"programs": 0, "literals": 0, "hit": 0, "miss": 0, "strong_hit": 0, "outside": 0, "stopped": 0}
     skips = {}
     with cf.ThreadPoolExecutor(int(os.environ.get("JOBS", "2"))) as ex, open(os.environ.get("OUT", "/tmp/truth.jsonl"), "w") as log:

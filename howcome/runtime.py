@@ -69,6 +69,9 @@ def user_frames(f):
         f = f.f_back
 
 
+EVERY = 50_000  # events between two looks at the memory
+
+
 class State:
     def __init__(self):
         self.pend = None  # the call that is about to enter a function
@@ -76,7 +79,7 @@ class State:
         self.lr = None  # (value, event) of the last return
         self.ly = None  # (value, event) of the last value an iterator produced
         self.full = False
-        self.check = 50_000
+        self.check = EVERY
         self.sweep = 20_000
         self.collect = 25_000_000
         self.budget = 40_000_000
@@ -149,13 +152,13 @@ def sweep():
 
 
 def housekeep(n):
-    """Every 50,000 events or so: collects garbage, forgets dead containers, watches the budget.
+    """Now and then: collects garbage, forgets dead containers, watches the budget.
 
     Events do not form cycles (see Call.called), so Python's collector would only waste time walking
     through them; it took most of the running time. It is off while recording, and this stands in for it. Looking
     at everything is put off until the heap has doubled, which keeps the total cost in proportion.
     """
-    ST.check = n + 50_000
+    ST.check = n + EVERY
     if sys.getallocatedblocks() > ST.collect:
         gc.collect()
         ST.collect = max(25_000_000, 2 * sys.getallocatedblocks())
@@ -1497,7 +1500,7 @@ class Frame:
                 break
         t = type(r)
         if t is tuple or t is list:
-            evs = fresh_all(evs, r)
+            evs = (LOST,) * len(r) if ST.full else fresh_all(evs, r)
             if len(ev[P]) == len(evs):
                 ev[P] = tuple(evs)
         if t is tuple:
@@ -1596,7 +1599,7 @@ class Frame:
             for f in flat:
                 if type(f) is Star:
                     byid.update(f.evs)
-                elif f[0] is not None and type(f[0][V]) in ATOM:
+                elif type(f) is tuple and f[0] is not None and type(f[0][V]) in ATOM:
                     byid[f[0][V]] = f
             for k, v in r.items():
                 f = byid.get(k) if type(k) in ATOM else None
@@ -2287,6 +2290,8 @@ class Frame:
         else:
             ev = [nid, "call", evs, None, None, self.ctl, None, tick(), None, None]
             aevs, kevs = spread(ev, evs, n, names)
+            if ST.full:
+                aevs, kevs = (LOST,) * len(a), dict.fromkeys(k, LOST)
             if ST.callees:
                 ST.callees.pop()
         r = call(self, ev, func, a, k, aevs, kevs)
@@ -2312,6 +2317,8 @@ class Frame:
         else:
             ev = [nid, "call", evs, None, None, self.ctl, None, tick(), None, None]
             aevs, kevs = spread(ev, evs, n, names)
+            if ST.full:
+                aevs, kevs = (LOST,) * len(a), dict.fromkeys(k, LOST)
             if ST.callees:
                 ST.callees.pop()
         fn = None

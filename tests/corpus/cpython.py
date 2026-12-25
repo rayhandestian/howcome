@@ -41,9 +41,11 @@ if mode == "recorded":
     import types
     from howcome import run, rewrite, runtime
     from howcome.run import Finder, Lines, LINES, hide_recorder
+    lose = os.environ.get("LOSE")  # recording runs out of memory after this many events
+    runtime.EVERY = int(lose or runtime.EVERY)
     run.reset()
     LINES[0] = Lines()
-    runtime.ST.budget = 12_000_000
+    runtime.ST.budget = 0 if lose else 12_000_000
     f = Finder([os.path.join(os.path.realpath(os.path.join(root, "test")))])
     only = "test." + name
     def mine(path, real=os.path.realpath(os.path.join(root, "test", name))):

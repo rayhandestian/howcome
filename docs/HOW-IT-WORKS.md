@@ -32,7 +32,7 @@ A list can be changed from anywhere, including C code that the recorder cannot s
 
 ## Functions it cannot see into
 
-About 260 builtins, methods and library functions have a *model* that says which operand the result came from: `max` returns one of its arguments, `sorted` returns all of them in another order. For everything else, such as `math.hypot` or a compiled extension, the result is taken to depend on all that went in. When such a function returns one of the objects it was given, or a string that is part of a string it was given, that is recognised too.
+About 250 builtins, methods and library functions have a *model* that says which operand the result came from: `max` returns one of its arguments, `sorted` returns all of them in another order. For everything else, such as `math.hypot` or a compiled extension, the result is taken to depend on all that went in. When such a function returns one of the objects it was given, or a string that is part of a string it was given, that is recognised too.
 
 Files beside the program are recorded, and installed packages are not.
 
@@ -53,6 +53,12 @@ print(found)
 A plain trace of `False` leads to line 1 and says nothing. So whenever a branch is not taken, every variable that it would have assigned gets a note: *kept, because this test was false*. The trail for `False` goes through the comparisons. `break`, `continue` and the end of a loop leave the same kind of note.
 
 It works for output too. If a loop looks for something, and `return -1` or an `else` comes after it, the answer says that the loop came to its end, how many rounds that took, and which test did not stop it. What follows an `assert` depends on the assert.
+
+## Errors and failing tests
+
+A traceback is printed by Python, not by your program, and what it says is only text by then. So howcome remembers where the message of every exception came from, and looks for that message in what gets printed.
+
+pytest needs one more step, because it rewrites `assert` statements itself, to be able to show both sides. howcome records what pytest made of the test. The 20.2 in `assert 20.2 == 17.0` is then the value that was compared, and not a piece of text.
 
 ## Which way the trail goes
 

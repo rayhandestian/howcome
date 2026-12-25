@@ -14,9 +14,11 @@ the node's *plan*, which the rewriter works out here.
 """
 
 import ast
+import contextlib
 import importlib.util
 import operator
 import sys
+import warnings
 
 from .nodes import FILES, FUNCS, NODES, Func, fetcher, new_node
 from .scopes import COMPREHENSIONS, FUNCTIONS, Builder
@@ -1373,9 +1375,21 @@ def rewrite_tree(tree, source, path):
         nd.stmt = NODES[nd.stmt].stmt
 
 
-def rewrite(source, path):
-    """Returns (code object, index of the file in FILES)."""
-    tree = ast.parse(source, path)
-    r = Rewriter(path, source, tree)
-    new = r.module()
-    return compile(new, path, "exec", dont_inherit=True), r.file
+def rewrite(source, path, known=False):
+    """Returns the code object. Unless `known`, Python gives its warnings about the source, as it would for any other."""
+    if not known:
+        compile(source, path, "exec", dont_inherit=True)
+    with hushed():
+        tree = ast.parse(source, path)
+        return compile(Rewriter(path, source, tree).module(), path, "exec", dont_inherit=True)
+
+
+@contextlib.contextmanager
+def hushed():
+    """Nobody wants to be warned twice, or about code that the rewriter made."""
+    show = warnings._showwarnmsg
+    warnings._showwarnmsg = lambda msg: None
+    try:
+        yield
+    finally:
+        warnings._showwarnmsg = show

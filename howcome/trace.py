@@ -7,6 +7,7 @@ kept. The format is described in docs/FORMAT.md.
 import os
 import re
 import traceback
+import warnings
 
 from . import runtime as rt
 from .nodes import FILES, NODES
@@ -165,7 +166,9 @@ def error_text(e):
 def code_lines(source, path):
     """The lines that hold something that can run."""
     out = set()
-    todo = [compile(source, path, "exec", dont_inherit=True)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        todo = [compile(source, path, "exec", dont_inherit=True)]
     while todo:
         code = todo.pop()
         first = code.co_firstlineno

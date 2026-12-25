@@ -34,19 +34,27 @@ More ways to use it:
 | `howcome -o report.html shop.py` | one file with everything in it, to send to somebody |
 | `howcome --json trace.json shop.py` | the raw recording ([format](docs/FORMAT.md)) |
 
-## It knows why nothing changed
+## Ask a failing test
 
-<img align="right" width="380" src="docs/img/life.png" alt="Conway's Game of Life drawn in text. One dead cell of the last board is marked, and the cells of the first board that decided it are lit.">
+`howcome -m pytest` runs your tests as usual, and then you can ask about what pytest printed. Here a cart with two mugs costs too much, but only when another test ran before it:
+
+```
+TEST_ANSWER
+```
+
+The line that matters is not in the traceback at all. `unittest` works too.
+
+## It knows why nothing changed
 
 The hard questions about a program are about what did *not* happen. Why is it still `False`? Why was nothing found? Why is this line of the program grey?
 
 When a branch is not taken, howcome notes which variables it would have changed. When a loop finds nothing, the answer says how many rounds it went and which test never came true. Click a line that never ran, and it says why not.
 
-On the right is Conway's Game of Life. The marked cell of the last board is empty, and a trace of the drawn character would end at the `" "` in the code. The lit cells are the ones on the first board that made it empty.
+This is Conway's Game of Life. The marked cell of the last board is dead, and a plain trace of its dot would end at the `"."` in the code. The lit cells are the ones that decided it, three and six generations earlier.
+
+<img src="docs/img/life.png" alt="Three boards of Conway's Game of Life drawn in text. One dead cell of the last board is marked. A diamond of cells on the second board is lit, and a square of nine on the first.">
 
 It works in the other direction as well: click a word in an input file to see which output it ended up in.
-
-<br clear="right">
 
 ## Is it right?
 
@@ -58,11 +66,13 @@ An explanation that is sometimes wrong is worse than none, so most of the work w
 
 **Do they help?** QUIX_PARAGRAPH
 
+**Do the page and the terminal agree?** They are separate programs, one in JavaScript and one in Python. AGREE_PARAGRAPH
+
 ## What it cannot do
 
 - **It is slow.** A recorded program takes 30 to 250 times as long, simple loops being at the lower end. A few million steps are fine, training a network is not.
 - **It needs memory:** about 250 MB for every million steps that some output depends on. At 2 GB (`--memory`) it starts to forget weaker causes.
-- **It sees only your code.** Files beside the program are recorded. Installed packages and C code are not, so a result of `numpy` is said to come from all that went in. About 260 builtins and library functions are modelled exactly.
+- **It sees only your code.** Files beside the program are recorded. Installed packages and C code are not, so a result of `numpy` is said to come from all that went in. About 250 builtins, methods and library functions are modelled exactly.
 - **Text that a library prints by itself** is linked to the call that printed it, and no further.
 - **The numbered trail is one path among many.** Where a value has several causes, howcome guesses which one you want ([how](docs/HOW-IT-WORKS.md#which-way-the-trail-goes)). All the others are underlined, one click away.
 - **Programs that look at themselves** can tell that they are recorded, for instance by reading their own bytecode or frames.
@@ -71,7 +81,7 @@ An explanation that is sometimes wrong is worse than none, so most of the work w
 
 The program is parsed, and every operation is wrapped in a call that performs it and notes which earlier results went into it. The values stay ordinary Python values, so `type(x)`, `x is y` and C code see nothing unusual. For text, howcome keeps track of single characters through slicing, joining, formatting, regular expressions, `csv` and `json`. That is how a click on a digit can end at a digit in a file.
 
-[How it works](docs/HOW-IT-WORKS.md) has the details, in four pages of plain words.
+[How it works](docs/HOW-IT-WORKS.md) has the details, in plain words.
 
 ## Who had the idea
 
@@ -86,6 +96,7 @@ python3 -m pytest                          # needs pytest, and Node for the test
 python3 tools/build_site.py                # makes the built files in docs/
 python3 tools/film.py                      # films the animation above; needs Playwright, Chrome and ffmpeg
 python3 tests/corpus/truth.py --all DIR    # changes literals in all programs under DIR and checks the answers
+python3 tests/corpus/suites.py DIR NAME    # runs the tests of the library DIR/NAME with and without howcome
 ```
 
 | | |
@@ -93,6 +104,7 @@ python3 tests/corpus/truth.py --all DIR    # changes literals in all programs un
 | [`howcome/rewrite.py`](howcome/rewrite.py) | turns a program into one that records itself |
 | [`howcome/runtime.py`](howcome/runtime.py) | what the rewritten program calls |
 | [`howcome/models.py`](howcome/models.py), [`text.py`](howcome/text.py) | what library functions do with their arguments |
+| [`howcome/testing.py`](howcome/testing.py) | links tracebacks and the reports of pytest and unittest |
 | [`howcome/trace.py`](howcome/trace.py) | packs what the output depends on |
 | [`howcome/viewer/model.js`](howcome/viewer/model.js), [`tell.py`](howcome/tell.py) | find the trail, for the page and for the terminal |
 

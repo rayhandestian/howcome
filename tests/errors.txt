@@ -187,3 +187,44 @@ def g():
     finally:
         print("fin")
 g()
+---
+import datetime
+import functools
+import warnings
+
+def old():
+    warnings.warn("old thing", DeprecationWarning, stacklevel=2)
+
+def plain():
+    warnings.warn("plain")
+
+class A:
+    m = functools.partial(int)
+
+old()
+plain()
+A().m()
+print(datetime.datetime.utcnow() is None)
+for i in range(2):
+    datetime.datetime.utcnow()
+x = "a" is "a"
+"\d"
+warnings.simplefilter("error")
+try:
+    datetime.datetime.utcnow()
+except DeprecationWarning as e:
+    print("caught", e)
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter("always")
+    datetime.datetime.utcfromtimestamp(0); datetime.datetime.utcfromtimestamp(0)
+    print([(x.lineno, x.filename[-8:], x.category) for x in w])
+---
+import warnings
+warnings.simplefilter("once")
+def f():
+    warnings.warn("again")
+f(); f()
+class T(int):
+    def __index__(self): return True
+print(range(3)[T(1)], "abc"[T(1)])
+raise UserWarning("not a warning")

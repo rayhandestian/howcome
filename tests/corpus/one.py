@@ -30,8 +30,11 @@ if mode == "native":
         error = e
 else:
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+    import howcome.runtime as rt
     from howcome.run import run
 
+    if "LOSE" in os.environ:  # recording runs out of memory after this many events
+        rt.EVERY, rt.ST.budget = int(os.environ["LOSE"]), 0
     r = run(source, path, roots=[os.environ.get("ROOT", os.path.dirname(path))])
     m, error = r.module, r.error and r.error[0]
     sys.modules["__main__"] = m

@@ -13,7 +13,7 @@ import traceback
 import types
 import warnings
 
-from . import models, rewrite, testing
+from . import models, rewrite, testing, text
 from . import runtime as rt
 from .models import FILES_IN, OUTF, StdinFile, Tee, stdin_source
 from .runtime import ATTR, MODF, SH, ST, Frame, Source
@@ -45,7 +45,6 @@ class Finder(importlib.abc.MetaPathFinder):
         spec.loader = Loader(spec.loader.name, spec.loader.path)
         return spec
 
-
     def pytest(self, name, path):
         spec = importlib.machinery.PathFinder.find_spec(name, path)
         if spec is not None and hasattr(spec.loader, "exec_module"):
@@ -63,7 +62,7 @@ class Loader(importlib.machinery.SourceFileLoader):
     def exec_module(self, module):
         with open(self.path, "rb") as f:
             source = importlib.util.decode_source(f.read())
-        code, _ = rewrite.rewrite(source, self.path)
+        code = rewrite.rewrite(source, self.path, known=os.path.exists(importlib.util.cache_from_source(self.path)))
         LINES[0].ran.setdefault(self.path, set())
         install(module)
         exec(code, module.__dict__)
@@ -154,6 +153,11 @@ def hide_from_callers():
 
     def our_warn(message, category=None, stacklevel=1, source=None, **more):
         f = seen(max(0, stacklevel - 1)) if type(stacklevel) is int and not more else None
+        skip = more.get("skip_file_prefixes")
+        if type(skip) is tuple and skip and type(stacklevel) is int and all(type(p) is str for p in skip):
+            who = seen(0)
+            here = who is not None and who.f_code.co_filename.startswith(skip)
+            return warn(message, category, max(2, stacklevel) + (not here), source, skip_file_prefixes=(*skip, rt.HERE))
         if f is None:
             return warn(message, category, stacklevel, source, **more)
         g = f.f_globals
@@ -176,7 +180,10 @@ def hide_from_callers():
     if name_of is not None:
         sys._getframemodulename = _getframemodulename
 
+    tell = redirect_warnings(seen)
+
     def undo():
+        tell()
         sys._getframe = getframe
         sys.setrecursionlimit, sys.getrecursionlimit = set_limit, limit
         traceback.walk_stack, inspect.getouterframes = old
@@ -185,6 +192,43 @@ def hide_from_callers():
             logging._is_internal_frame = internal
         if name_of is not None:
             sys._getframemodulename = name_of
+
+    return undo
+
+
+def redirect_warnings(seen):
+    """Warnings that C code gives, such as the one of datetime.utcnow(), name the line that called it.
+
+    That line is one of the recorder's now, and most warnings are only shown for a line of the main module.
+    So these modules pass for the main module as long as the program runs. What gets through is then given
+    a second time, for the line of the program that made the call.
+    """
+    show = warnings._showwarnmsg
+    ours = [m.__dict__ for m in (rt, models, text)]
+    names = [g["__name__"] for g in ours]
+    for g in ours:
+        g["__name__"] = "__main__"
+        g["__warningregistry__"] = None  # so that nothing is held back as a repetition
+
+    def again(msg):
+        f = seen(0) if msg.filename.startswith(rt.HERE) else None
+        if f is None:
+            return show(msg)
+        g = f.f_globals
+        warnings.onceregistry.pop((str(msg.message), msg.category), None)
+        warnings.warn_explicit(
+            msg.message, msg.category, f.f_code.co_filename, f.f_lineno, g.get("__name__") or "<sys>",
+            g.setdefault("__warningregistry__", {}), None, msg.source,
+        )  # fmt: skip
+
+    warnings._showwarnmsg = again
+
+    def undo():
+        if warnings._showwarnmsg is again:
+            warnings._showwarnmsg = show
+        for g, name in zip(ours, names):
+            g["__name__"] = name
+            del g["__warningregistry__"]
 
     return undo
 
@@ -250,7 +294,7 @@ def reset():
     old = ST.budget
     ST.__init__()
     ST.budget = old
-    ST.check = rt.tick() + 50_000
+    ST.check = rt.tick() + rt.EVERY
     ST.argv = None
 
 
@@ -305,7 +349,7 @@ def run(source, path, argv=(), roots=None, module=None):
     if not name:
         try:
             lines.ran[where] = set()
-            code, _ = rewrite.rewrite(source, where)
+            code = rewrite.rewrite(source, where)
         except SyntaxError as e:
             sys.argv = old_argv
             e.__traceback__ = None  # it is about the program, not about how it was read
@@ -337,7 +381,7 @@ def run(source, path, argv=(), roots=None, module=None):
                 source = importlib.util.decode_source(s.read())
             if finder.mine(where):
                 lines.ran[where] = set()
-                code, _ = rewrite.rewrite(source, where)
+                code = rewrite.rewrite(source, where)
             else:  # an installed program, such as pytest; only what it runs of ours is recorded
                 code = compile(source, where, "exec", dont_inherit=True)
         result.title = name or path
