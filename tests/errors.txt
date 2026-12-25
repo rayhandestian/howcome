@@ -996,3 +996,43 @@ x = (line() +
 print(x, f"{line()}",
       "a".join([str(line()),
                 str(line())]))
+---
+class R:
+    def __repr__(self): return repr(self.v)
+w = R()
+s = {w, 1}
+w.v = s
+print(repr(s) in ("{set(...), 1}", "{1, set(...)}"), str(s) == repr(s))
+x = R(); l = [x, 2]; x.v = l; print(l, repr(l))
+d = {}; y = R(); d["k"] = y; y.v = d; print(d)
+a = [1]; a.append(a); print(a); t = ([],); t[0].append(t); print(t)
+b = {}; b["b"] = b; print(b)
+import collections
+q = collections.deque(); q.append(q); print(q)
+o = collections.OrderedDict(); o["o"] = o; print(o)
+---
+l1, l2 = [], []
+l1.append(l2); l2.append(l1); l2.append(1)
+print(l1, l2, f"{l1!r}", "%s" % l2, "%r" % (l1,), str({"a": l1}))
+class Node:
+    def __init__(self, name, parent=None):
+        self.name, self.parent, self.children = name, parent, []
+        if parent: parent.children.append(self)
+    def __repr__(self): return f"Node({self.name}, {self.parent and self.parent.children})"
+root = Node("root"); a = Node("a", root); b = Node("b", root)
+print(root, a, root.children)
+from dataclasses import dataclass, field
+@dataclass
+class T:
+    v: int
+    kids: list = field(default_factory=list)
+    up: object = None
+t = T(1); u = T(2, up=t); t.kids.append(u)
+print(t); print(u); print([t, u], {"t": t})
+import types, collections
+n = types.SimpleNamespace(a=1); n.me = n; print(n)
+dd = collections.defaultdict(list); dd["x"].append(dd); print(dd)
+c = collections.Counter(); c["a"] = 2; print(c, [c, c])
+deep = cur = []
+for i in range(30): cur.append([]); cur = cur[0]
+print(deep)

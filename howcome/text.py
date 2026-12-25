@@ -11,6 +11,7 @@ import string
 import sys
 import types
 from collections import Counter, OrderedDict, defaultdict, deque, namedtuple
+from threading import get_ident
 
 from . import runtime as rt
 from .runtime import (
@@ -66,41 +67,15 @@ def repr_of(v, ev, F, nid, depth=0):
             n += len(p)
         r = repr(v)
         return r, ps if "".join(out) == r else [(0, len(r), ev, -1)]
-    if depth < 20 and (t in (list, tuple, set, frozenset) or t is dict) and len(v) < 20_000:
-        if t is dict:
-            left, right = "{", "}"
-            items = [(k, key_event(v, k), x, dict_get(v, k, x)) for k, x in v.items()]
-        elif t in (list, tuple):
-            left, right = ("[", "]") if t is list else ("(", ",)" if len(v) == 1 else ")")
-            items = [(x, e) for x, e in zip(v, all_elems(v, ev))]
-        else:
-            if not v:
-                return repr(v), [(0, len(repr(v)), ev, -1)]
-            left, right = ("{", "}") if t is set else ("frozenset({", "})")
-            s = SH.get(id(v))
-            known = s.evs if s is not None and s.obj is v else {}
-            items = [(x, known.get(rt.hk(x))) for x in v]
-        # Brackets and commas come from the container, and say how much is in it.
-        es = [e for it in items for e in it[1::2]] if len(items) <= 2000 else ()
-        cur = rt.current(v)
-        shape = [nid, "shape", (ev,), ev, None, F.ctl, None, tick(), None, (*es, cur)]
-        out, parts, n = [left], [(0, len(left), shape, -1)], len(left)
-        for i, it in enumerate(items):
-            for j in range(0, len(it), 2):
-                mark = ": " if j else ", " if i else ""
-                if mark:
-                    out.append(mark)
-                    parts.append((n, n + 2, shape, -1))
-                    n += 2
-                if it[j] is v:
-                    return repr(v), [(0, len(repr(v)), ev, -1)]
-                r, ps = repr_of(it[j], it[j + 1] if it[j + 1] is not None else ev, F, nid, depth + 1)
-                out.append(r)
-                parts += shift(ps, n)
-                n += len(r)
-        out.append(right)
-        parts.append((n, n + len(right), shape, -1))
-        return "".join(out), parts
+    if depth < 20 and t in DOTS and len(v) < 20_000:
+        me = get_ident(), id(v)
+        if me in BUSY:  # it contains itself
+            return DOTS[t], [(0, len(DOTS[t]), ev, -1)]
+        BUSY.add(me)
+        try:
+            return container(v, ev, F, nid, depth)
+        finally:
+            BUSY.discard(me)
     e = [nid, "str", (ev,), None, None, F.ctl, None, tick(), None, None]
     r = invoke(e, repr, (v,), NOKW, (ev,), NOKW, v, ev)
     e[rt.V] = r
@@ -110,6 +85,46 @@ def repr_of(v, ev, F, nid, depth=0):
         e[rt.W] = (w,) if w is not ev else None
         return r, [(0, len(r), e, -1)]
     return r, [(0, len(r), e, 0)]
+
+
+DOTS = {list: "[...]", tuple: "(...)", dict: "{...}", set: "set(...)", frozenset: "frozenset(...)"}
+BUSY = set()  # (thread, id) of the containers that are being written out
+
+
+def container(v, ev, F, nid, depth):
+    t = type(v)
+    if t is dict:
+        left, right = "{", "}"
+        items = [(k, key_event(v, k), x, dict_get(v, k, x)) for k, x in v.items()]
+    elif t in (list, tuple):
+        left, right = ("[", "]") if t is list else ("(", ",)" if len(v) == 1 else ")")
+        items = [(x, e) for x, e in zip(v, all_elems(v, ev))]
+    else:
+        if not v:
+            return repr(v), [(0, len(repr(v)), ev, -1)]
+        left, right = ("{", "}") if t is set else ("frozenset({", "})")
+        s = SH.get(id(v))
+        known = s.evs if s is not None and s.obj is v else {}
+        items = [(x, known.get(rt.hk(x))) for x in v]
+    # Brackets and commas come from the container, and say how much is in it.
+    es = [e for it in items for e in it[1::2]] if len(items) <= 2000 else ()
+    cur = rt.current(v)
+    shape = [nid, "shape", (ev,), ev, None, F.ctl, None, tick(), None, (*es, cur)]
+    out, parts, n = [left], [(0, len(left), shape, -1)], len(left)
+    for i, it in enumerate(items):
+        for j in range(0, len(it), 2):
+            mark = ": " if j else ", " if i else ""
+            if mark:
+                out.append(mark)
+                parts.append((n, n + 2, shape, -1))
+                n += 2
+            r, ps = repr_of(it[j], it[j + 1] if it[j + 1] is not None else ev, F, nid, depth + 1)
+            out.append(r)
+            parts += shift(ps, n)
+            n += len(r)
+    out.append(right)
+    parts.append((n, n + len(right), shape, -1))
+    return "".join(out), parts
 
 
 def spelled(v, ev, depth=0):
