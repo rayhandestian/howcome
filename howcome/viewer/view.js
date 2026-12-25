@@ -571,7 +571,7 @@ function mount(root, data, options = {}) {
       li.append(v.el);
     }
     const part = T.excerpt(step);
-    if (part) li.append(h("code", { class: "vals" }, part[0], h("mark", { class: "came" }, part[1]), part[2]));
+    if (part) li.append(h("code", { class: "vals" }, part[0], h("mark", { class: "came now" }, part[1]), part[2]));
     const kept = keptNote(step, i);
     if (kept) li.append(...kept);
     const r = rounds(step, i);
@@ -631,7 +631,13 @@ function mount(root, data, options = {}) {
     if (!last) return null;
     if (last.kind === "input") return h("p", { class: "end" }, "That is where it came in.");
     const e = last.path.at(-1).e;
-    if (T.k[e] === "const") return h("p", { class: "end" }, h("code", {}, T.show(e, 40)), ` is written in the program, on line ${T.node(e).l0}.`);
+    if (T.k[e] === "const") {
+      const nd = T.node(e), text = T.text(e), { a } = last.path.at(-1);
+      const part = T.excerpt(last);
+      // In a text of several lines, the line that it is on.
+      const down = T.t[e] === 1 && text.split("\n").length - 1 === nd.l1 - nd.l0 ? text.slice(0, a).split("\n").length - 1 : 0;
+      return h("p", { class: "end" }, h("code", {}, part ? part[1] : T.show(e, 40)), ` is written in the program, on line ${nd.l0 + down}.`);
+    }
     if (T.k[e] === "argv") return h("p", { class: "end" }, "That came from the command line.");
     if (T.k[e] === "call" && T.isOpaque(e)) return h("p", { class: "end" }, "The trail ends here: howcome does not see inside ", h("code", {}, (T.node(e).label || "the call") + "()"), ".");
     return null;
