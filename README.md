@@ -72,7 +72,7 @@ More ways to use it:
 ```
 $ howcome -q --why 20.2 -m pytest test_cart.py
 
-How come 20.2? (line 15 of the output)
+How come 20.2? (line 23 of the output)
 
   1  test_cart.py:13: assert cart.total() == 17.00
   2  cart.py:12: return round(sum(PRICES[name] * n for name, n in self.items.items()), 2)

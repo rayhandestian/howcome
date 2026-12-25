@@ -711,6 +711,9 @@ class Tale:
         walked = {root} if self.node(root).kind in ("sub", "attr") else set()
         if not walked:
             self.pieces(root, walked)
+        sieved = self.sieved(step)
+        if sieved:
+            walked.add(self.p[sieved[0]][0])  # that this was False is said already
         for p in step["path"]:
             e = p[0]
             if p[3] and e not in walked and self.k[e] in COMPUTED and self.node(e).l0:

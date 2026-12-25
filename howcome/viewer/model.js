@@ -1040,6 +1040,8 @@ class Trace {
     if (["iter", "exc", "raise"].includes(this.k[root])) return [];
     const walked = new Set([root]);
     if (!["sub", "attr"].includes(this.node(root).kind)) walked.delete(root), this.pieces(root, walked);
+    const sieved = this.sieved(step);
+    if (sieved) walked.add(this.p[sieved[0]][0]); // that this was False is said already
     const out = [];
     for (const { e, made } of step.path) {
       if (!made || walked.has(e) || !["op", "call", "bool", "ifexp"].includes(this.k[e]) || !this.node(e).l0) continue;
