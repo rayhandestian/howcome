@@ -42,7 +42,7 @@ def shift(parts, by):
 
 def repr_of(v, ev, F, nid, depth=0):
     """repr(v), and its parts."""
-    t = v.__class__
+    t = type(v)
     if t is str:
         r = repr(v)
         if len(r) == len(v) + 2:
@@ -97,7 +97,7 @@ def repr_of(v, ev, F, nid, depth=0):
 
 def text_of(v, ev, F, nid):
     """str(v), and an event that knows where its characters came from."""
-    t = v.__class__
+    t = type(v)
     if t is str:
         return v, ev
     e = [nid, "str", (ev,), None, None, F.ctl, None, tick(), None, None]
@@ -106,6 +106,9 @@ def text_of(v, ev, F, nid):
         e[X] = [(0, len(r), ev, -1)]
     elif t in (list, tuple, set, frozenset, dict):
         r, e[X] = repr_of(v, ev, F, nid)
+        cur = rt.current(v)
+        if cur is not None:
+            e[rt.W] = (cur,)
     else:
         r = invoke(e, str, (v,), NOKW, (ev,), NOKW, v, ev)
         if e[S] is None:
@@ -121,7 +124,7 @@ ALIGN = re.compile(r"(?:(.)?([<>=^]))?", re.S)
 def formatted(ev, v, conv, spec, e, F):
     """What f"{v!conv:spec}" produces; notes the parts on ev."""
     nid = ev[0]
-    t = v.__class__
+    t = type(v)
     if conv == 115:
         v, e = text_of(v, e, F, nid)
         t = str
@@ -184,7 +187,7 @@ PERCENT = re.compile(
 def percent(ev, fmt, args, evs, r, F):
     """fmt % args was r; finds the parts by doing it one directive at a time."""
     e = evs[1]
-    if args.__class__ is tuple:
+    if type(args) is tuple:
         vals, es = args, all_elems(args, e)
     else:
         vals, es = (args,), [e]
@@ -220,7 +223,7 @@ def percent(ev, fmt, args, evs, r, F):
                 v, ve = vals[i], es[i] or e
                 i += 1
             one = "%" + flags + (width or "") + ("." + prec if prec is not None else "") + kind
-            if kind == "s" and v.__class__ is str:
+            if kind == "s" and type(v) is str:
                 text = one % v
                 x = [0, "", (), None, None, None, None, 0, None, None]
                 place(x, text, v, ("<" if "-" in flags or not width else ">") + ("." + prec if prec else ""), ve)
@@ -228,7 +231,7 @@ def percent(ev, fmt, args, evs, r, F):
             elif kind == "s" and not width and prec is None:
                 text, x = text_of(v, ve, F, ev[0])
                 add(text, [(0, len(text), x, 0)])
-            elif v.__class__ in ATOM or v.__class__ in rt.PLAIN:
+            elif type(v) in ATOM or type(v) in rt.PLAIN:
                 text = one % (v,)
                 a, b = strip_span(text)
                 add(text, [(a, b, ve, -1)])
@@ -264,7 +267,7 @@ def m_format(F, ev, o, a, k, aevs, kevs, oe):
             if name == "":
                 name = auto
                 auto += 1
-            if name.__class__ is int:
+            if type(name) is int:
                 v, e = a[name], aevs[name]
             else:
                 v, e = k[name], kevs.get(name)

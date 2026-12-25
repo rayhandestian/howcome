@@ -490,7 +490,7 @@ class Tale:
             place = f"{self.d['files'][nd.file]['name']}:{nd.l0}" if many else f"line {nd.l0}"
             rnd = ""
             for c in self.under(s["root"]):
-                if self.k[c] == "call":
+                if self.k[c] == "called":
                     break
                 if self.k[c] == "iter" and self.x[c].__class__ is dict:
                     if self.node(c).l0 != nd.l0:
@@ -541,7 +541,7 @@ class Tale:
                         vals = vals[:6] + [f"… {len(vals) - 11} more …"] + vals[-5:]
                     res.append(f"{pad}{len(rs)} rounds, each {self.node(aug).op}=: {'  '.join(vals)}")
             for c in self.under(s["root"]):
-                if self.k[c] == "call":
+                if self.k[c] == "called":
                     break
                 if self.condition(c) and not any(z["because"] and z["path"][0][0] == c for z in steps):
                     res.append(f"{pad}{paint('only because ' + self.test_words(c), '35')}")
@@ -561,7 +561,7 @@ class Tale:
     def under(self, e, most=12):
         out, c = [], self.c[e]
         while c >= 0 and len(out) < most:
-            if not (out and self.n[out[-1]] == self.n[c] and self.k[c] != "call"):
+            if not (out and self.n[out[-1]] == self.n[c] and self.k[c] != "called"):
                 out.append(c)
             c = self.c[c]
         return out

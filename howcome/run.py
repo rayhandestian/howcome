@@ -4,10 +4,12 @@ import gc
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import logging
 import os
 import sys
 import traceback
 import types
+import warnings
 
 from . import models, rewrite
 from . import runtime as rt
@@ -81,6 +83,65 @@ def hide_recorder():
     return lambda: [setattr(traceback, name, old) for name, old in undo]
 
 
+def hide_from_callers():
+    """Some library functions look at who called them: namedtuple, Enum, logging, warnings.
+
+    Between them and the program stand the recorder's frames now, so while a program runs, asking for
+    a frame skips those.
+    """
+    getframe, name_of = sys._getframe, getattr(sys, "_getframemodulename", None)
+
+    def seen(depth):
+        f = getframe(2)
+        while f is not None and f.f_code.co_filename.startswith(rt.HERE):
+            f = f.f_back
+        while depth > 0 and f is not None:
+            f = f.f_back
+            if f is None or not f.f_code.co_filename.startswith(rt.HERE):
+                depth -= 1
+        return f
+
+    def _getframe(depth=0, /):
+        f = seen(depth)
+        if f is None:
+            raise ValueError("call stack is not deep enough")
+        return f
+
+    def _getframemodulename(depth=0):
+        f = seen(depth)
+        return None if f is None else f.f_globals.get("__name__")
+
+    warn = warnings.warn
+
+    def our_warn(message, category=None, stacklevel=1, source=None, **more):
+        f = seen(max(0, stacklevel - 1)) if type(stacklevel) is int and not more else None
+        if f is None:
+            return warn(message, category, stacklevel, source, **more)
+        g = f.f_globals
+        return warnings.warn_explicit(
+            message, None if isinstance(message, Warning) else category or UserWarning, f.f_code.co_filename,
+            f.f_lineno, g.get("__name__") or "<sys>", g.setdefault("__warningregistry__", {}), None, source,
+        )  # fmt: skip
+
+    warnings.warn = our_warn
+    internal = getattr(logging, "_is_internal_frame", None)
+    if internal is not None:
+        logging._is_internal_frame = lambda f: internal(f) or f.f_code.co_filename.startswith(rt.HERE)
+    sys._getframe = _getframe
+    if name_of is not None:
+        sys._getframemodulename = _getframemodulename
+
+    def undo():
+        sys._getframe = getframe
+        warnings.warn = warn
+        if internal is not None:
+            logging._is_internal_frame = internal
+        if name_of is not None:
+            sys._getframemodulename = name_of
+
+    return undo
+
+
 class Lines:
     """Which lines ran. sys.monitoring reports each line once and is then as good as free (Python 3.12 and later)."""
 
@@ -125,6 +186,7 @@ class Result:
         self.exited = False  # by sys.exit()
         self.events = 0
         self.lost_at = None
+        self.thin = False
 
 
 def reset():
@@ -190,6 +252,7 @@ def run(source, path, argv=(), name="__main__", roots=None, package=None):
     sys.modules["__main__"] = module
     sys.meta_path.insert(0, finder)
     show_recorder = hide_recorder()
+    show_callers = hide_from_callers()
     sys.setrecursionlimit(max(limit * 3, 3000))
     collecting = gc.isenabled()
     gc.disable()
@@ -219,6 +282,7 @@ def run(source, path, argv=(), name="__main__", roots=None, package=None):
         sys.setrecursionlimit(limit)
         sys.meta_path.remove(finder)
         show_recorder()
+        show_callers()
         for g in (sys.stdout, sys.stderr):
             try:
                 g.flush()
@@ -233,4 +297,5 @@ def run(source, path, argv=(), name="__main__", roots=None, package=None):
     result.srcs = ST.srcs
     result.events = rt.tick() - first
     result.lost_at = ST.lost_at
+    result.thin = ST.thin
     return result

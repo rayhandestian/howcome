@@ -18,6 +18,8 @@ import os
 import pathlib
 import re
 import sys
+import typing
+import warnings
 import weakref
 from collections import Counter, OrderedDict, defaultdict, deque
 
@@ -54,6 +56,7 @@ from .runtime import (
     file_in,
     hk,
     invoke,
+    is_a,
     key_event,
     new_dict,
     new_list,
@@ -75,7 +78,7 @@ def model(*fs):
 
 def gather(o, e, F, ev):
     """Everything an iterable gives: values and events."""
-    if o.__class__ is list or o.__class__ is tuple:
+    if type(o) is list or type(o) is tuple:
         es = all_elems(o, e)
         if None in es:
             nid, ctl = ev[N], F.ctl
@@ -112,7 +115,7 @@ def call_key(F, ev, key, vals, es):
 )  # fmt: skip
 def m_plain(F, ev, func, a, k, aevs, kevs):
     for x in a:
-        if x.__class__ not in ATOM:
+        if type(x) not in ATOM:
             if func is type and type(x) is It:
                 return x._cls
             if func in (type, isinstance, id, callable, hasattr, issubclass, object):
@@ -123,12 +126,19 @@ def m_plain(F, ev, func, a, k, aevs, kevs):
     return func(*a, **k)
 
 
+@model(*[getattr(typing, n) for n in ("TypeVar", "ParamSpec", "TypeVarTuple") if hasattr(typing, n)])
+def m_typevar(F, ev, func, a, k, aevs, kevs):
+    r = func(*a, **k)
+    r.__module__ = sys._getframe().f_globals.get("__name__")  # set in C, from the calling frame
+    return r
+
+
 @model(len)
 def m_len(F, ev, func, a, k, aevs, kevs):
     if len(a) != 1 or k:
         return len(*a, **k)
     o = a[0] if len(a) == 1 else None
-    if o.__class__ in rt.PLAIN:
+    if type(o) in rt.PLAIN:
         ev[W] = (current(o),)
         return len(o)
     r = invoke(ev, len, a, k, aevs, kevs, o, aevs[0] if aevs else None)
@@ -141,7 +151,7 @@ def m_str(F, ev, func, a, k, aevs, kevs):
         return rt.opaque(F, ev, func, a, k, aevs, kevs)
     r, e = text.text_of(a[0], aevs[0], F, ev[N])
     if e is not None:
-        if a[0].__class__ is str:
+        if type(a[0]) is str:
             ev[X] = [(0, len(r), e, 0)] if r else []
         else:
             ev[X], ev[S], ev[W] = e[X], e[S], e[W]
@@ -165,7 +175,7 @@ def m_fmt(F, ev, func, a, k, aevs, kevs):
 
 @model(getattr)
 def m_getattr(F, ev, func, a, k, aevs, kevs):
-    if len(a) < 2 or a[1].__class__ is not str:
+    if len(a) < 2 or type(a[1]) is not str:
         return getattr(*a)
     o, name = a[0], a[1]
     ST.lr = None
@@ -174,7 +184,7 @@ def m_getattr(F, ev, func, a, k, aevs, kevs):
     ST.lr = None
     if lr is not None and lr[0] is r:
         ev[S] = lr[1]
-    elif o.__class__ is rt.MODULE and id(o) in rt.MODF:
+    elif type(o) is rt.MODULE and id(o) in rt.MODF:
         ev[S] = rt.MODF[id(o)].v.get(name)
     else:
         ev[S] = rt.attr_event(o, name, r)
@@ -185,7 +195,7 @@ def m_getattr(F, ev, func, a, k, aevs, kevs):
 
 @model(setattr)
 def m_setattr(F, ev, func, a, k, aevs, kevs):
-    if len(a) != 3 or a[1].__class__ is not str:
+    if len(a) != 3 or type(a[1]) is not str:
         return setattr(*a)
     F.set_attr(ev[N], a[2], a[0], a[1], (aevs[2], aevs[0]))
 
@@ -198,18 +208,18 @@ def m_sum(F, ev, func, a, k, aevs, kevs):
     start = a[1:] or ((k["start"],) if "start" in k else ())
     ev[X] = ("el", es)
     ev[W] = (current(a[0]),)
-    if all([v.__class__ in NUM for v in vals]):
+    if all([type(v) in NUM for v in vals]):
         return sum(vals, *start)
     r = invoke(ev, sum, (vals,) + tuple(start), NOKW, aevs)
-    if r.__class__ is list:
+    if type(r) is list:
         flat = []
         for v, e in zip(vals, es):
-            flat += all_elems(v, e) if v.__class__ is list else []
+            flat += all_elems(v, e) if type(v) is list else []
         new_list(r, flat if len(flat) == len(r) else [None] * len(r), ev)
-    elif r.__class__ is tuple:
+    elif type(r) is tuple:
         flat = []
         for v, e in zip(vals, es):
-            flat += all_elems(v, e) if isinstance(v, tuple) else []
+            flat += all_elems(v, e) if is_a(v, tuple) else []
         ev[E] = tuple(flat) if len(flat) == len(r) else None
     return r
 
@@ -311,7 +321,7 @@ def m_tuple(F, ev, func, a, k, aevs, kevs):
         return tuple(*a, **k)
     vals, es = gather(a[0], aevs[0], F, ev)
     ev[W] = (current(a[0]),)
-    if a[0].__class__ is tuple:
+    if type(a[0]) is tuple:
         ev[S] = aevs[0]
         return a[0]
     ev[E] = tuple(es)
@@ -324,8 +334,11 @@ def m_set(F, ev, func, a, k, aevs, kevs):
         r = func(*a, **k)
         new_dict(r, {}, ev)
         return r
+    if func is frozenset and type(a[0]) is frozenset:
+        ev[S] = aevs[0]
+        return a[0]
     vals, es = gather(a[0], aevs[0], F, ev)
-    r = func(vals)
+    r = func(a[0] if type(a[0]) in rt.DICTS or type(a[0]) is set else vals)
     ev[W] = (current(a[0]),)
     d = {}
     for v, e in zip(vals, es):
@@ -339,7 +352,7 @@ def dict_items(F, ev, a, k, aevs, kevs):
     out = []
     if a:
         o, e = a[0], aevs[0]
-        if isinstance(o, dict):
+        if is_a(o, dict):
             for x, v in o.items():
                 out.append((x, v, dict_get(o, x, v), key_event(o, x)))
         elif hasattr(o, "keys"):
@@ -347,7 +360,7 @@ def dict_items(F, ev, a, k, aevs, kevs):
                 out.append((x, o[x], None, None))
         else:
             for pair, pe in pairs(o, e, F, ev[N]):
-                if pair.__class__ is not tuple and pair.__class__ is not list:
+                if type(pair) is not tuple and type(pair) is not list:
                     es = [pe, pe]
                     pair = tuple(pair)
                 else:
@@ -366,6 +379,13 @@ def dict_items(F, ev, a, k, aevs, kevs):
 def m_dict(F, ev, func, a, k, aevs, kevs):
     if len(a) > 1:
         return func(*a, **k)
+    if a and is_a(a[0], dict) and type(a[0]) not in rt.DICTS:
+        # A subclass may have its own idea of its keys.
+        r = invoke(ev, func, a, k, aevs, kevs)
+        old = rt.known(a[0])
+        new_dict(r, {hk(x): old[hk(x)] for x in r if hk(x) in old}, ev)
+        ev[W] = (current(a[0]),)
+        return r
     items = dict_items(F, ev, a, k, aevs, kevs)
     r = func([(x, v) for x, v, _, _ in items])
     if a:
@@ -415,9 +435,9 @@ def counts(F, ev, r, vals, es, old=None):
 
 @model(Counter)
 def m_counter(F, ev, func, a, k, aevs, kevs):
-    if not a or isinstance(a[0], dict) or k:
+    if not a or is_a(a[0], dict) or k:
         r = func(*a, **k)
-        if a and isinstance(a[0], dict):
+        if a and is_a(a[0], dict):
             new_dict(r, dict(rt.known(a[0])), ev)
         else:
             new_dict(r, {}, ev)
@@ -550,19 +570,30 @@ def m_filter(F, ev, func, a, k, aevs, kevs):
 def m_reversed(F, ev, func, a, k, aevs, kevs):
     if len(a) != 1 or k:
         return reversed(*a, **k)
-    o = a[0]
-    if o.__class__ in (list, tuple, str, range, deque):
-        vals, es = gather(o, aevs[0], F, ev) if o.__class__ is not str else (o, [e for _, e in pairs(o, aevs[0], F, ev[N])])
+    o, oe = a[0], aevs[0]
+    t = type(o)
+    if t in (list, tuple, str, range, deque):
+        back = reversed(o)
 
         def gen():
-            for i in range(len(vals) - 1, -1, -1):
-                yield vals[i], es[i]
+            nid = ev[N]
+            i = -1 if t is range else len(o) - 1
+            for v in back:
+                if t is range:
+                    e = [nid, "count", (oe,), None, v, F.ctl, None, tick(), None, None]
+                elif t is str:
+                    e = [nid, "str", (oe,), None, v, F.ctl, [(0, 1, oe, i)], tick(), None, None]
+                else:
+                    e = rt.elem(o, i, v, oe) or rt.item(nid, oe, v, F, i)
+                yield v, e
+                i -= 1
 
-        return ours(F, ev, type(reversed(o)), gen(), size=len(vals))
-    if o.__class__ in rt.DICTS:
+        return ours(F, ev, type(back), gen(), size=None if t is range else len(o))
+    if type(o) in rt.DICTS:
+        back = reversed(o)
 
         def gen():
-            for x in reversed(o):
+            for x in back:
                 yield x, key_event(o, x)
 
         return ours(F, ev, type(reversed(o)), gen())
@@ -574,11 +605,11 @@ def m_iter(F, ev, func, a, k, aevs, kevs):
     if len(a) != 1 or k:
         return iter(*a, **k)
     o = a[0]
-    if o.__class__ in rt.PAIRS:
+    if type(o) in rt.PAIRS:
         native = iter(o)
-        size = len(o) if hasattr(o, "__len__") else None
+        size = len(o) if hasattr(type(o), "__len__") and type(o) is not range else None
         return ours(F, ev, type(native), pairs(o, aevs[0], F, ev[N]), size=size)
-    if hasattr(o, "__next__"):
+    if hasattr(type(o), "__next__"):
         ev[S] = aevs[0]
         return iter(o)
     return invoke(ev, iter, a, k, aevs, kevs, o, aevs[0])
@@ -606,7 +637,7 @@ def m_next(F, ev, func, a, k, aevs, kevs):
         ev[S] = ly[1]
     elif lr is not None and lr[0] is r:
         ev[S] = lr[1]
-    elif isinstance(o, csv.DictReader) and ly is not None:
+    elif is_a(o, csv.DictReader) and ly is not None:
         ev[S] = dict_row(o, r, ly, ev, F)
     return r
 
@@ -657,7 +688,7 @@ def l_extend(F, ev, o, a, k, aevs, kevs, oe):
     s.evs += es
     if len(s.vals) != len(o):
         s.vals, s.evs = s.vals[-len(o) :], s.evs[-len(o) :]
-    grew(s, ev, F, es)
+    grew(s, ev, F, [*es, aevs[0], current(a[0])])
 
 
 def l_insert(F, ev, o, a, k, aevs, kevs, oe):
@@ -855,7 +886,7 @@ def d_setdefault(F, ev, o, a, k, aevs, kevs, oe):
 def d_update(F, ev, o, a, k, aevs, kevs, oe):
     if len(a) > 1:
         return o.update(*a, **k)
-    if a and a[0].__class__ not in PLAIN and not isinstance(a[0], It) and type(a[0]) is not It:
+    if a and type(a[0]) not in PLAIN and not is_a(a[0], It) and type(a[0]) is not It:
         return rt.opaque(F, ev, o.update, a, k, aevs, kevs)
     for x, v, e, ke in dict_items(F, ev, a, k, aevs, kevs):
         n = len(o)
@@ -864,10 +895,8 @@ def d_update(F, ev, o, a, k, aevs, kevs, oe):
 
 
 def d_view(name):
-    f = getattr(dict, name)
-
     def m(F, ev, o, a, k, aevs, kevs, oe):
-        r = f(o)
+        r = getattr(o, name)(*a, **k)
         SH[id(r)] = Shadow(r, o, None, current(o))
         ev[W] = (current(o),)
         return r
@@ -904,7 +933,7 @@ TM[dict] = {
 
 
 def c_update(F, ev, o, a, k, aevs, kevs, oe):
-    if not a or k or isinstance(a[0], dict):
+    if not a or k or is_a(a[0], dict):
         return rt.opaque(F, ev, o.update, a, k, aevs, kevs)
     vals, es = gather(a[0], aevs[0], F, ev)
     vals = list(vals)
@@ -954,7 +983,7 @@ def s_update(F, ev, o, a, k, aevs, kevs, oe):
             if hk(v) not in s.evs:
                 s.evs[hk(v)] = p = put(ev, F, v, e)
                 new.append(p)
-    grew(s, ev, F, new)
+    grew(s, ev, F, [*new, *aevs, *map(current, a)])
 
 
 def s_drop(name):
@@ -983,7 +1012,7 @@ def s_combine(name):
             for v, e in zip(vals, es):
                 merged.setdefault(hk(v), e)
         r = getattr(o, name)(*args)
-        if r.__class__ in (set, frozenset):
+        if type(r) in (set, frozenset):
             keep = {hk(x) for x in r}
             new_dict(r, {h: e for h, e in merged.items() if h in keep}, ev)
         ev[W] = tuple([whole(x, xe, ev[N], F.ctl, 1) for x, xe in zip((o,) + a, (oe,) + tuple(aevs))])
@@ -1010,18 +1039,18 @@ for _n in ("union", "intersection", "difference", "symmetric_difference", "issub
 
 def copy_shadow(o, r, ev, deep, seen=None):
     seen = {} if seen is None else seen
-    if id(o) in seen or o.__class__ in ATOM or o is r:
+    if id(o) in seen or type(o) in ATOM or o is r:
         return
     seen[id(o)] = o
     s = SH.get(id(o))
-    if s is not None and s.obj is o and s.obj.__class__ is r.__class__:
+    if s is not None and s.obj is o and s.obj.__class__ is type(r):
         if s.evs.__class__ is list and len(o) == len(r):
             sync(s, o)
             new_list(r, list(s.evs), ev)
             if deep:
                 for x, y in zip(o, r):
                     copy_shadow(x, y, ev, True, seen)
-        elif isinstance(o, dict) and len(o) == len(r):
+        elif is_a(o, dict) and len(o) == len(r):
             d = {}
             for (kx, x), (ky, y) in zip(o.items(), r.items()):
                 t = s.evs.get(hk(kx))
@@ -1030,9 +1059,9 @@ def copy_shadow(o, r, ev, deep, seen=None):
                 if deep:
                     copy_shadow(x, y, ev, True, seen)
             new_dict(r, d, ev)
-        elif isinstance(o, (set, frozenset)):
+        elif is_a(o, (set, frozenset)):
             new_dict(r, dict(s.evs), ev)
-    elif o.__class__ is tuple and deep:
+    elif type(o) is tuple and deep:
         for x, y in zip(o, r):
             copy_shadow(x, y, ev, True, seen)
     a = rt.attrs_of(o)
@@ -1052,11 +1081,11 @@ def copy_shadow(o, r, ev, deep, seen=None):
 def m_copy(F, ev, func, a, k, aevs, kevs):
     r = func(*a, **k)
     ST.lr = None
-    if r.__class__ in ATOM or r is a[0]:
+    if type(r) in ATOM or r is a[0]:
         ev[S] = aevs[0]
     else:
         copy_shadow(a[0], r, ev, func is copy.deepcopy)
-        if r.__class__ is tuple:
+        if type(r) is tuple:
             ev[S] = aevs[0]
     ev[W] = (current(a[0]),)
     return r
@@ -1149,7 +1178,7 @@ OUTF = {}  # id of a file open for writing -> (weak reference, name)
 
 def out_name(f):
     """What to file output under; None for a file object we know nothing about."""
-    if f.__class__ is Tee:
+    if type(f) is Tee:
         return f._name
     r = OUTF.get(id(f))
     return r[1] if r is not None and r[0]() is f else None
@@ -1167,7 +1196,7 @@ class Tee(io.TextIOBase):
         self._name = name
 
     def write(self, s):
-        if s.__class__ is str and not ST_MUTE:
+        if type(s) is str and not ST_MUTE:
             c = ST.opq
             e = None
             if c is not None:
@@ -1238,7 +1267,7 @@ def m_print(F, ev, func, a, k, aevs, kevs):
     if (name is None and buf is None) or not set(k) <= {"sep", "end", "file", "flush"}:
         return rt.opaque(F, ev, func, a, k, aevs, kevs)
     sep, end = k.get("sep"), k.get("end")
-    if (sep is not None and sep.__class__ is not str) or (end is not None and end.__class__ is not str):
+    if (sep is not None and type(sep) is not str) or (end is not None and type(end) is not str):
         return print(*a, **k)
     sep = " " if sep is None else sep
     end = "\n" if end is None else end
@@ -1269,7 +1298,7 @@ def m_print(F, ev, func, a, k, aevs, kevs):
 
 def f_write(F, ev, o, a, k, aevs, kevs, oe):
     name = out_name(o)
-    if name is None or len(a) != 1 or a[0].__class__ is not str:
+    if name is None or len(a) != 1 or type(a[0]) is not str:
         return o.write(*a, **k)
     r = real_write(o, a[0])
     emit(name, a[0], [ev[N], "print", (None,) + tuple(aevs), None, a[0], F.ctl, [(0, len(a[0]), aevs[0], 0)], tick(), None, None])
@@ -1280,7 +1309,7 @@ def f_writelines(F, ev, o, a, k, aevs, kevs, oe):
     name = out_name(o)
     vals, es = gather(a[0], aevs[0], F, ev)
     for v, e in zip(vals, es):
-        if name is not None and v.__class__ is str:
+        if name is not None and type(v) is str:
             emit(name, v, [ev[N], "print", (e,), None, v, F.ctl, [(0, len(v), e, 0)], tick(), None, None])
         real_write(o, v)
 
@@ -1289,7 +1318,7 @@ def f_read(name):
     def m(F, ev, o, a, k, aevs, kevs, oe):
         r = getattr(o, name)(*a, **k)
         f = file_in(o)
-        if f is not None and r.__class__ is str:
+        if f is not None and type(r) is str:
             ev[S] = f.take(r, ev[N], oe, F.ctl)
         return r
 
@@ -1332,7 +1361,7 @@ def opened(f, path, F, ev, newline=None):
         name = os.fspath(path) if not isinstance(path, int) else None
     except TypeError:
         return
-    if name is None or f.__class__ is not io.TextIOWrapper:
+    if name is None or type(f) is not io.TextIOWrapper:
         return
     if isinstance(name, bytes):
         name = os.fsdecode(name)
@@ -1380,7 +1409,7 @@ def p_read_text(F, ev, o, a, k, aevs, kevs, oe):
 
 def p_write_text(F, ev, o, a, k, aevs, kevs, oe):
     r = o.write_text(*a, **k)
-    if a and a[0].__class__ is str:
+    if a and type(a[0]) is str:
         name = os.fspath(o)
         ST.outs[name] = []
         emit(name, a[0], [ev[N], "print", (None,) + tuple(aevs), None, a[0], F.ctl, [(0, len(a[0]), aevs[0], 0)], tick(), None, None])
@@ -1445,7 +1474,7 @@ BUFS = {}  # id -> (weak reference, [(text, event)])
 @model(io.StringIO)
 def m_stringio(F, ev, func, a, k, aevs, kevs):
     r = func(*a, **k)
-    if a and a[0].__class__ is str and a[0]:
+    if a and type(a[0]) is str and a[0]:
         FILES_IN[id(r)] = TextIn(r, a[0], aevs[0])
     else:
         BUFS[id(r)] = (weakref.ref(r, lambda _, i=id(r): BUFS.pop(i, None)), [])
@@ -1473,7 +1502,7 @@ class TextIn(FileIn):
 
 def b_write(F, ev, o, a, k, aevs, kevs, oe):
     b = BUFS.get(id(o))
-    if b is not None and a and a[0].__class__ is str:
+    if b is not None and a and type(a[0]) is str:
         b[1].append((a[0], aevs[0]))
     return o.write(*a, **k)
 
@@ -1514,7 +1543,7 @@ def fields(row, line, le, d, ev, F):
     out, p = [], 0
     for x in row:
         e = None
-        if x.__class__ is str:
+        if type(x) is str:
             if d.skipinitialspace:
                 while line[p : p + 1] == " ":
                     p += 1
@@ -1606,11 +1635,11 @@ def m_dict_reader(F, ev, func, a, k, aevs, kevs):
 def dict_row(o, r, ly, ev, F):
     """The event of a row of a DictReader, which has just been made from the list in ly."""
     row, re_ = ly
-    if row.__class__ is not list:
+    if type(row) is not list:
         return None
     names = o.fieldnames or []
     es = all_elems(row, re_)
-    ks = all_elems(names, None) if names.__class__ is list else [None] * len(names)
+    ks = all_elems(names, None) if type(names) is list else [None] * len(names)
     d = {}
     for i, n in enumerate(names):
         if i < len(row) and n in r and r[n] is row[i]:
@@ -1651,10 +1680,10 @@ def write_row(F, ev, w, f, row, e):
     vals, es = gather(row, e, F, ev)
     parts, p = [], 0
     for v, x in zip(vals, es):
-        s = v if v.__class__ is str else "" if v is None else str(v)
+        s = v if type(v) is str else "" if v is None else str(v)
         i = t.find(s, p) if s else -1
         if i >= 0:
-            parts.append((i, i + len(s), x, 0 if v.__class__ is str else -1))
+            parts.append((i, i + len(s), x, 0 if type(v) is str else -1))
             p = i + len(s)
     o = [ev[N], "print", tuple(es), None, t, F.ctl, parts, tick(), None, None]
     name = out_name(f)
@@ -1666,18 +1695,19 @@ def write_row(F, ev, w, f, row, e):
 
 
 def w_writerow(F, ev, o, a, k, aevs, kevs, oe):
-    r = WR.get(id(o))
-    if r is not None:
-        if a[0].__class__ not in (list, tuple):
-            vals, es = gather(a[0], aevs[0], F, ev)
-            a = (list(vals),)
-            new_list(a[0], es, None)
-        write_row(F, ev, o, r[1], a[0], aevs[0])
+    f = WR.get(id(o))
+    if len(a) == 1 and type(a[0]) not in (list, tuple) and hasattr(type(a[0]), "__iter__"):
+        vals, es = gather(a[0], aevs[0], F, ev)
+        a = (list(vals),)
+        new_list(a[0], es, None)
     ST_MUTE.append(1)
     try:
-        return o.writerow(*a, **k)
+        r = o.writerow(*a, **k)
     finally:
         ST_MUTE.pop()
+    if f is not None:
+        write_row(F, ev, o, f[1], a[0], aevs[0])
+    return r
 
 
 def w_writerows(F, ev, o, a, k, aevs, kevs, oe):
@@ -1704,7 +1734,8 @@ def dw(name):
                 rows.append((list(row), [dict_get(d, n, d.get(n)) for n in o.fieldnames]))
         for row, es in rows:
             new_list(row, es if len(es) == len(row) else [None] * len(row), None)
-            w_writerow(F, ev, o.writer, (row,), NOKW, (None,), NOKW, oe)
+            r = w_writerow(F, ev, o.writer, (row,), NOKW, (None,), NOKW, oe)
+        return r if name != "writerows" else None
 
     return m
 
@@ -1771,7 +1802,7 @@ def json_events(o, tree, t, te, ev, F):
         return [nid, "str", (te,), None, t[a:b], ctl, [(0, b - a, te, a)], tick(), None, None]
 
     def leaf(v, a, b):
-        if v.__class__ is str and t[a + 1 : b - 1] == v:
+        if type(v) is str and t[a + 1 : b - 1] == v:
             return [nid, "str", (te,), None, v, ctl, [(0, len(v), te, a + 1)] if v else [], tick(), None, None]
         return [nid, "parsed", (piece(a, b),), None, snap(v), ctl, None, tick(), None, None]
 
@@ -1780,9 +1811,9 @@ def json_events(o, tree, t, te, ev, F):
         if sub is None:
             return leaf(v, a, b)
         e = [nid, "parsed", (te,), None, snap(v), ctl, None, tick(), None, None]
-        if v.__class__ is list and len(v) == len(sub):
+        if type(v) is list and len(v) == len(sub):
             new_list(v, [walk(x, s) for x, s in zip(v, sub)], e)
-        elif v.__class__ is dict:
+        elif type(v) is dict:
             d = {}
             for (ka, kb, _), s in sub:
                 k = t[ka + 1 : kb - 1]
@@ -1799,7 +1830,7 @@ def json_events(o, tree, t, te, ev, F):
 @model(json.loads)
 def m_json_loads(F, ev, func, a, k, aevs, kevs):
     r = invoke(ev, func, a, k, aevs, kevs)
-    if a and a[0].__class__ is str and not k:
+    if a and type(a[0]) is str and not k:
         try:
             ev[S] = json_events(r, json_tree(a[0]), a[0], aevs[0], ev, F)
         except (AttributeError, ValueError, RecursionError):
@@ -1824,16 +1855,16 @@ def json_parts(o, e, tree, F, nid):
     """Parts of a JSON text that was made from o."""
     a, b, sub = tree
     if sub is None:
-        if o.__class__ is str and b - a == len(o) + 2:
+        if type(o) is str and b - a == len(o) + 2:
             return [(a + 1, b - 1, e, 0)]
         return [(a, b, e, -1)]
     out = [(a, a + 1, e, -1)]
-    if isinstance(o, dict) and len(o) == len(sub):
+    if is_a(o, dict) and len(o) == len(sub):
         for (k, v), ((ka, kb, _), s) in zip(o.items(), sub):
             ke = key_event(o, k)
-            out.append((ka + 1, kb - 1, ke if ke is not None else e, 0 if k.__class__ is str and ke is not None else -1))
+            out.append((ka + 1, kb - 1, ke if ke is not None else e, 0 if type(k) is str and ke is not None else -1))
             out += json_parts(v, dict_get(o, k, v) or e, s, F, nid)
-    elif isinstance(o, (list, tuple)) and len(o) == len(sub):
+    elif is_a(o, (list, tuple)) and len(o) == len(sub):
         for v, ve, s in zip(o, all_elems(o, e), sub):
             out += json_parts(v, ve or e, s, F, nid)
     out.append((b - 1, b, e, -1))
@@ -1881,7 +1912,7 @@ def match_text(e):
         if e is None:
             return None
         x = e[X]
-        if x.__class__ is tuple and x[0] == "match":
+        if type(x) is tuple and x[0] == "match":
             return x[1]
         e = e[S]
     return None
@@ -1919,7 +1950,7 @@ def find_events(F, ev, o, t, te, args=()):
 
 def r_findall(F, ev, o, a, k, aevs, kevs, oe):
     r = o.findall(*a, **k)
-    if a and a[0].__class__ is str and not k:
+    if a and type(a[0]) is str and not k:
         es = find_events(F, ev, o, a[0], aevs[0], a[1:])
         if len(es) == len(r):
             new_list(r, es, ev)
@@ -1938,7 +1969,7 @@ def r_finditer(F, ev, o, a, k, aevs, kevs, oe):
 
 def r_split(F, ev, o, a, k, aevs, kevs, oe):
     r = o.split(*a, **k)
-    if a and a[0].__class__ is str:
+    if a and type(a[0]) is str:
         t, te = a[0], aevs[0]
         most = a[1] if len(a) > 1 else k.get("maxsplit", 0)
         es, at = [], 0
@@ -1960,6 +1991,7 @@ TEMPLATE = re.compile(r"\\(?:g<([^>]+)>|(\d{1,2})|(.))", re.S)
 
 def expanded(x, repl, re_, te, ev, F):
     """x.expand(repl), and where its parts came from: the template, and the groups of the match."""
+    s = x.expand(repl)
     out, parts, n, at = [], [], 0, 0
 
     def add(t, e, i):
@@ -1977,9 +2009,10 @@ def expanded(x, repl, re_, te, ev, F):
         else:
             g = m.group(1) or m.group(2)
             g = int(g) if g.isdigit() else g
+            if g.__class__ is int and g > x.re.groups:  # an octal escape after all
+                break
             add(x.group(g) or "", te, x.start(g))
     add(repl[at:], re_, at)
-    s = x.expand(repl)
     if "".join(out) != s:
         parts = [(0, len(s), te, -1)]
     return s, [ev[N], "str", (re_, te), None, s, F.ctl, parts, tick(), None, None]
@@ -1987,7 +2020,7 @@ def expanded(x, repl, re_, te, ev, F):
 
 def r_sub(name):
     def m(F, ev, o, a, k, aevs, kevs, oe):
-        if len(a) < 2 or a[1].__class__ is not str:
+        if len(a) < 2 or type(a[1]) is not str:
             return invoke(ev, getattr(o, name), a, k, aevs, kevs)
         repl, t = a[0], a[1]
         count = a[2] if len(a) > 2 else k.get("count", 0)
@@ -2048,6 +2081,9 @@ def module_re(name):
         k = dict(k)
         flags = k.pop("flags", 0)
         most = {"sub": 4, "split": 3}.get(name, 2)
+        if len(a) >= most > 2 and sys.version_info >= (3, 13):
+            for n in ({"sub": "count", "split": "maxsplit"}[name], "flags")[: len(a) - most + 1]:
+                warnings.warn(f"'{n}' is passed as positional argument", DeprecationWarning)
         if len(a) > most:
             flags = a[most]
             a, aevs = a[:most], aevs[:most]
@@ -2062,7 +2098,7 @@ for _n in ("match", "search", "fullmatch", "findall", "finditer", "split", "sub"
 def g_group(F, ev, o, a, k, aevs, kevs, oe):
     r = o.group(*a)
     te = match_text(oe)
-    if te is None or r.__class__ is bytes:
+    if te is None or type(r) is bytes:
         return r
     if len(a) < 2:
         if r is not None:
@@ -2095,10 +2131,10 @@ _getitem = rt.getitem
 
 def getitem(ev, o, k, evs):
     """match["name"] is match.group("name")."""
-    if o.__class__ is MATCH:
+    if type(o) is MATCH:
         r = o[k]
         te = match_text(evs[0])
-        if te is not None and r.__class__ is str:
+        if te is not None and type(r) is str:
             ev[X] = [(0, len(r), te, o.start(k))] if r else []
         return r
     return _getitem(ev, o, k, evs)
@@ -2122,6 +2158,7 @@ def m_chain(F, ev, func, a, k, aevs, kevs):
 def m_combos(func):
     @model(func)
     def m(F, ev, f, a, k, aevs, kevs):
+        vals, es = (), ()
         if func is itertools.product:
             got = [gather(o, e, F, ev) for o, e in zip(a, aevs)]
             native = func(*[list(range(len(v))) for v, _ in got], **k)
@@ -2134,7 +2171,7 @@ def m_combos(func):
         def gen():
             nid = ev[N]
             for t in native:
-                ps = pools or [(vals, es)] * len(t)
+                ps = pools if pools is not None else [(vals, es)] * len(t)
                 v = tuple([p[0][i] for p, i in zip(ps, t)])
                 x = tuple([p[1][i] for p, i in zip(ps, t)])
                 yield v, [nid, "tuple", x, None, snap(v), F.ctl, None, tick(), x, (ev,)]

@@ -426,7 +426,7 @@ function mount(root, data, options = {}) {
     const out = [];
     for (const c of list) {
       const k = T.k[c];
-      if (k === "call") break;
+      if (k === "called") break;
       if (k === "iter") {
         if (T.node(c).l0 === T.node(step.root).l0) continue;
         if (T.round(c) !== null && !out.some((o) => o.round)) out.push({ round: T.round(c), line: T.node(c).l0 });
@@ -526,7 +526,7 @@ function mount(root, data, options = {}) {
     }
     if (step.kind === "param") {
       const call = T.c[step.path[0].e];
-      li.append(num, h("p", { class: "at" }, `${where(nd)} was given it as `, h("code", {}, nd.label), call >= 0 && T.k[call] === "call" && T.node(call).l0 ? `, by the call on line ${T.node(call).l0}` : ""));
+      li.append(num, h("p", { class: "at" }, `${where(nd)} was given it as `, h("code", {}, nd.label), call >= 0 && T.k[call] === "called" && T.node(call).l0 ? `, by the call on line ${T.node(call).l0}` : ""));
       li.append(h("code", { class: "vals" }, `${nd.label} = `, chip(step.path[0].e, "on", () => {}, T.show(step.path[0].e))));
       const { conds } = under(step, i);
       li.append(...conds);
@@ -630,7 +630,7 @@ function mount(root, data, options = {}) {
         h("p", {}, "You get the steps that made it, back to where it began. Every value in a step can be asked about too."),
         tips.length ? h("div", { class: "tips" }, h("p", {}, "Try"), tips.map((t) => h("button", { class: "chip", onclick: () => explain(t.out, t.a, true) }, T.outs[t.out].text.slice(t.a, t.b)))) : null,
         h("p", { class: "also" }, "It works from the other side as well: click a line of the program to see what it did, or a word in a file to see where it ended up."),
-        data.whole === false ? h("p", { class: "also" }, "This run was too long to keep in full. What is nearest to the output was kept.") : null,
+        data.lost ? h("p", { class: "also" }, "This run was too long to keep in full. Some trails will stop early.") : data.thin ? h("p", { class: "also" }, "This was a long run. Its main causes were kept, and some of the weaker ones were not.") : null,
       ),
     );
   }

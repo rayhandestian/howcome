@@ -581,7 +581,7 @@ class Trace {
     const out = [];
     let c = this.c[e];
     while (c >= 0 && out.length < max) {
-      if (out.length && this.n[out[out.length - 1]] === this.n[c] && this.k[c] !== "call") {
+      if (out.length && this.n[out[out.length - 1]] === this.n[c] && this.k[c] !== "called") {
         c = this.c[c];
         continue;
       }

@@ -37,6 +37,7 @@ from .nodes import FUNCS, LOST, NODES, lost_fetcher
 N, K, P, S, V, C, X, T, E, W = range(10)
 
 tick = itertools.count(1).__next__
+getframe = sys._getframe  # run.py puts another one in its place
 
 NUM = frozenset((int, float, bool, complex))
 ATOM = frozenset((int, float, bool, complex, str, bytes, type(None)))
@@ -63,6 +64,7 @@ class State:
         self.srcs = []  # what was read: Source objects
         self.outs = {}  # what was written: name -> list of (text, event)
         self.lost_at = None
+        self.thin = False
         self.gave = {}  # id of a value -> (value, event of the coroutine's return)
 
 
@@ -96,6 +98,11 @@ class Shadow:
         self.hint = None
 
 
+def is_a(o, cls):
+    """isinstance, except that it never asks the object: an object may run code when asked for its __class__."""
+    return issubclass(type(o), cls)
+
+
 def _baseline():
     s = Shadow(object(), None, None, None)
     return sys.getrefcount(s.obj)
@@ -119,8 +126,8 @@ def sweep():
 def housekeep(n):
     """Every 50,000 events or so: collects garbage, forgets dead containers, watches the budget.
 
-    Events cannot form cycles, so Python's collector would only waste time walking through them;
-    it took most of the running time. It is off while recording, and this stands in for it. Looking
+    Events do not form cycles (see Call.called), so Python's collector would only waste time walking
+    through them; it took most of the running time. It is off while recording, and this stands in for it. Looking
     at everything is put off until the heap has doubled, which keeps the total cost in proportion.
     """
     ST.check = n + 50_000
@@ -130,10 +137,29 @@ def housekeep(n):
     if len(SH) > ST.sweep:
         sweep()
     if not ST.full and sys.getallocatedblocks() > ST.budget:
-        ST.full = True
-        ST.lost_at = n
-        for nd in NODES:
-            nd.kids = lost_fetcher(nd.plan)
+        before = sys.getallocatedblocks()
+        thin_out()
+        if sys.getallocatedblocks() > 0.75 * before:
+            ST.full = True
+            ST.lost_at = n
+            for nd in NODES:
+                nd.kids = lost_fetcher(nd.plan)
+
+
+def thin_out():
+    """Memory is running out: lets go of the weaker causes of everything so far.
+
+    They are what else was compared by max(), the tests that came out false, and the like. They keep
+    whole histories alive that the values themselves no longer need, so this can free a great deal.
+    """
+    ST.thin = True
+    sweep()
+    for o in gc.get_objects():
+        if type(o) is list and len(o) == 10 and type(o[K]) is str and type(o[P]) is tuple:
+            if type(o[T]) is int and type(o[N]) is int:
+                o[W] = None
+                if o[S] is not None and o[K] == "call":
+                    o[P] = (None,) * len(o[P])  # what was passed along or passed over; the result has its own trail
 
 
 # -- values ------------------------------------------------------------------
@@ -148,8 +174,11 @@ class Snap(tuple):
 SPOKEN = {"Decimal", "Fraction", "date", "datetime", "time", "timedelta", "PosixPath", "WindowsPath", "UUID", "range"}
 
 
+STANDARD = {"builtins", "decimal", "_decimal", "fractions", "datetime", "pathlib", "uuid"}
+
+
 def snap(v, depth=1):
-    t = v.__class__
+    t = type(v)
     if t in ATOM:
         return v if t is not bytes or len(v) < 400 else v[:400]
     f = SNAPS.get(t)
@@ -160,7 +189,7 @@ def snap(v, depth=1):
 
 def glance(x):
     """An even smaller picture, for things inside other things."""
-    t = x.__class__
+    t = type(x)
     if t in ATOM:
         return x
     if t is list or t is tuple or t is set or t in DICTS:
@@ -174,13 +203,13 @@ def glance(x):
 def snap_list(v, depth):
     if not depth:
         return Snap(("list", len(v), ()))
-    return Snap(("list", len(v), [x if x.__class__ in ATOM else glance(x) for x in v[:8]]))
+    return Snap(("list", len(v), [x if type(x) in ATOM else glance(x) for x in v[:8]]))
 
 
 def snap_tuple(v, depth):
     if not depth:
         return Snap(("tuple", len(v), ()))
-    return Snap(("tuple", len(v), [x if x.__class__ in ATOM else glance(x) for x in v[:8]]))
+    return Snap(("tuple", len(v), [x if type(x) in ATOM else glance(x) for x in v[:8]]))
 
 
 def snap_dict(v, depth):
@@ -193,7 +222,7 @@ def snap_dict(v, depth):
 
 
 def snap_set(v, depth):
-    return Snap((v.__class__.__name__, len(v), [glance(x) for x in itertools.islice(v, 8)] if depth else ()))
+    return Snap((type(v).__name__, len(v), [glance(x) for x in itertools.islice(v, 8)] if depth else ()))
 
 
 def snap_repr(v, depth):
@@ -209,7 +238,7 @@ def snap_function(v, depth):
 
 
 def snap_module(v, depth):
-    return Snap(("=", 0, f"<module {v.__name__}>"))
+    return Snap(("=", 0, f"<module {getattr(v, '__name__', '?')}>"))
 
 
 def snap_exception(v, depth):
@@ -219,8 +248,10 @@ def snap_exception(v, depth):
 def snapper(t):
     """Picks the function that takes pictures of objects of type t."""
     name = getattr(t, "__name__", "object")
-    if name in SPOKEN:
+    if name in SPOKEN and getattr(t, "__module__", "").partition(".")[0] in STANDARD:
         return snap_repr
+    if t is It:
+        return lambda v, depth: Snap((v._cls.__name__, -1, ()))
     if isinstance(t, type):
         if issubclass(t, type):
             return snap_class
@@ -230,6 +261,9 @@ def snapper(t):
             return lambda v, depth: Snap((name, -1, list(zip(t._fields, map(glance, v))) if depth else ()))
     small = Snap((name, -1, ()))
     get = object.__getattribute__
+    for c in getattr(t, "__mro__", ()):
+        if "__dict__" in c.__dict__ and type(c.__dict__["__dict__"]) is property:
+            return lambda v, depth: small  # reading it would run the program's code
 
     def snap_object(v, depth):
         if not depth:
@@ -238,9 +272,9 @@ def snapper(t):
             d = get(v, "__dict__")
         except AttributeError:
             return small
-        if d.__class__ is not dict or not d:
+        if type(d) is not dict or not d:
             return small
-        return Snap((name, -1, [(k, x if x.__class__ in ATOM else glance(x)) for k, x in itertools.islice(d.items(), 6)]))
+        return Snap((name, -1, [(k, x if type(x) in ATOM else glance(x)) for k, x in itertools.islice(d.items(), 6)]))
 
     return snap_object
 
@@ -260,17 +294,20 @@ SNAPS = {
 
 
 def describe_exception(e):
-    try:
-        text = str(e)
-    except Exception:
-        text = "?"
+    if type(type(e).__str__) is FUNCTION:  # the program's own; calling it is not ours to do
+        text = ", ".join([str(a) for a in e.args if type(a) in ATOM])
+    else:
+        try:
+            text = str(e)
+        except Exception:
+            text = "?"
     name = type(e).__name__
     return f"{name}: {text}" if text else name
 
 
 def hk(k):
     """Something to file a dict key under without running the program's own __hash__."""
-    t = k.__class__
+    t = type(k)
     if t in ATOM:
         return k
     if t is tuple:
@@ -347,13 +384,13 @@ def sync(s, o):
 
 def elem(o, i, v, ev):
     """The event of o[i], which is v. None if it is not known."""
-    t = o.__class__
+    t = type(o)
     if t is tuple:
         es = elems(ev, len(o))
         return es[i] if es is not None else None
     s = SH.get(id(o))
     if s is None or s.obj is not o:
-        if isinstance(o, tuple):
+        if is_a(o, tuple):
             es = elems(ev, len(o))
             return es[i] if es is not None else None
         return None
@@ -367,7 +404,7 @@ def elem(o, i, v, ev):
 
 def all_elems(o, ev):
     """Events for every element of a list or tuple, None where unknown."""
-    if isinstance(o, tuple):
+    if is_a(o, tuple):
         es = elems(ev, len(o))
         return list(es) if es is not None else [None] * len(o)
     s = SH.get(id(o))
@@ -473,7 +510,7 @@ def attr_event(obj, name, v):
 
 def whole(o, ev, nid, ctl, depth=3):
     """An event for a container as it is now: it depends on every element."""
-    t = o.__class__
+    t = type(o)
     if t in ATOM or depth == 0:
         return ev
     if t in (list, tuple, deque):
@@ -530,7 +567,7 @@ class Star:
 class Call:
     """A call in progress, for the function that is entered or called back from it."""
 
-    __slots__ = ("ev", "args", "kw", "aevs", "kevs", "self", "sev", "ctor", "index")
+    __slots__ = ("ev", "args", "kw", "aevs", "kevs", "self", "sev", "ctor", "index", "base")
 
     def __init__(self, ev, args, kw, aevs, kevs, self_=None, sev=None, ctor=False):
         self.ev = ev
@@ -542,6 +579,19 @@ class Call:
         self.sev = sev
         self.ctor = ctor
         self.index = None
+        self.base = None
+
+    def called(self):
+        """The control event of the function that is entered.
+
+        It is not the call's own event. That one will point at the return statement, which points back
+        here through its control events, and events that go in circles are never freed.
+        """
+        b = self.base
+        if b is None:
+            ev = self.ev
+            b = self.base = [ev[N], "called", (), None, None, ev[C], None, tick(), None, None]
+        return b
 
     def find(self, v):
         """The event of a value that is one of the arguments, or inside one."""
@@ -598,7 +648,7 @@ def text_parts(r, args, aevs):
 
 def enrich(ev, r, c):
     """What can still be said about the result of a function we cannot see into."""
-    t = r.__class__
+    t = type(r)
     if t in NUM or r is None:
         return
     args, aevs = c.args, c.aevs
@@ -630,9 +680,9 @@ def enrich(ev, r, c):
                         if j >= 0:
                             e = [ev[N], "str", (ev,), None, x, ev[C], [(0, len(x), text[1], j)], tick(), None, None]
                             at = j + len(x)
-                elif x.__class__ not in NUM and x is not None:
+                elif type(x) not in NUM and x is not None:
                     e = c.find(x)
-                if e is None and x.__class__ is not list:
+                if e is None and type(x) is not list:
                     e = c.find(x)
                 evs.append(e if e is not None else [ev[N], "item", (ev,), None, snap(x), ev[C], i, tick(), None, None])
             if t is list:
@@ -655,7 +705,7 @@ def fields_from_args(ev, r, t, names, c):
     for n, e in zip(names, c.aevs):
         evs[n] = e
     evs.update(c.kevs)
-    if isinstance(r, tuple):
+    if is_a(r, tuple):
         ev[E] = tuple(evs.get(n) for n in names)
         return
     d = attrs_of(r, True)
@@ -746,15 +796,15 @@ def pairs(o, ev, F, nid):
 
     Python's own iterator is made right away, as a for loop would, and the generators below only run it.
     """
-    f = PAIRS.get(o.__class__)
+    f = PAIRS.get(type(o))
     if f is not None:
         return f(o, ev, F, nid, iter(o))
     if type(o) is It:
         return it_ours(o, ev, F, nid)
-    t = o.__class__
-    if isinstance(o, (list, tuple)) and t.__iter__ in (list.__iter__, tuple.__iter__):
+    t = type(o)
+    if is_a(o, (list, tuple)) and t.__iter__ in (list.__iter__, tuple.__iter__):
         return it_list(o, ev, F, nid, iter(o))
-    if isinstance(o, dict) and t.__iter__ is dict.__iter__:
+    if is_a(o, dict) and t.__iter__ is dict.__iter__:
         return it_dict(o, ev, F, nid, iter(o))
     if file_in(o) is not None:
         return it_file(o, ev, F, nid)
@@ -850,11 +900,10 @@ def it_file(o, ev, F, nid):
 def it_other(it, ev, F, nid):
     """Generators and iterators of any other kind."""
     i = 0
-    step = it.__next__
     while True:
         ST.ly = ST.lr = None
         try:
-            v = step()
+            v = next(it)
         except StopIteration:
             return
         ly, lr = ST.ly, ST.lr
@@ -979,7 +1028,7 @@ def clean_traceback(e):
 
 
 def is_function(f):
-    return f.__class__ is FUNCTION or f.__class__ is METHOD
+    return type(f) is FUNCTION or type(f) is METHOD
 
 
 class Frame:
@@ -1080,7 +1129,7 @@ class Frame:
     # -- operators
 
     def bo(self, nid, a, b):
-        if a.__class__ in NUM and b.__class__ in NUM:
+        if type(a) in NUM and type(b) in NUM:
             nd = NODES[nid]
             r = nd.fn(a, b)
             e = nd.kids(self)
@@ -1098,7 +1147,7 @@ class Frame:
         nd = NODES[nid]
         evs = nd.kids(self)
         ev = [nid, "op", evs, None, None, self.ctl, None, tick(), None, None]
-        if a.__class__ in PLAIN:
+        if type(a) in PLAIN:
             r = nd.fn(a)
             if nd.label == "not ":
                 ev[W] = (current(a),)
@@ -1127,7 +1176,7 @@ class Frame:
     def link(self, nid, i, a, b):
         self.cvs.append(b)
         fn = NODES[nid].info[i]
-        if a.__class__ in PLAIN and b.__class__ in PLAIN:
+        if type(a) in PLAIN and type(b) in PLAIN:
             return fn(a, b)
         ev = [nid, "op", (), None, None, self.ctl, None, tick(), None, None]
         return invoke(ev, fn, (a, b), NOKW, (self.s[-2], self.s[-1]), NOKW, a, self.s[-2])
@@ -1170,7 +1219,7 @@ class Frame:
 
     def at(self, nid, o, name):
         evs = NODES[nid].kids(self)
-        t = o.__class__
+        t = type(o)
         src = None
         props = PROPS.get(t)
         if props is None:
@@ -1193,13 +1242,13 @@ class Frame:
                     src = f.v.get(name)
                 elif o is sys and name == "argv":
                     src = ST.argv
-            elif r.__class__ is not METHOD:
+            elif type(r) is not METHOD:
                 src = attr_event(o, name, r)
-                if src is None and isinstance(o, tuple) and name in getattr(t, "_fields", ()):
+                if src is None and is_a(o, tuple) and name in getattr(t, "_fields", ()):
                     es = elems(evs[0], len(o))
                     if es is not None:
                         src = es[t._fields.index(name)]
-        rt = r.__class__
+        rt = type(r)
         v = r if rt in ATOM else snap(r) if rt in PLAIN else glance(r)
         self.s.append([nid, "attr", evs, src, v, self.ctl, None, tick(), None, None])
         return r
@@ -1233,17 +1282,17 @@ class Frame:
         evs = nd.kids(self)
         ev = [nid, nd.kind, evs, None, None, self.ctl, None, tick(), None, None]
         for e in evs:
-            if e.__class__ is Star:
-                ev[P] = tuple([e.ev if e.__class__ is Star else e for e in evs])
+            if type(e) is Star:
+                ev[P] = tuple([e.ev if type(e) is Star else e for e in evs])
                 flat = []
                 for e in evs:
-                    if e.__class__ is Star:
+                    if type(e) is Star:
                         flat += e.evs
                     else:
                         flat.append(e)
                 evs = flat
                 break
-        t = r.__class__
+        t = type(r)
         if t is tuple:
             ev[E] = tuple(evs)
         elif t is list:
@@ -1254,7 +1303,7 @@ class Frame:
                 # Same length: no duplicates, so the elements are the operands (in some order).
                 pass
             for e in evs:
-                if e is not None and e[V].__class__ in ATOM:
+                if e is not None and type(e[V]) in ATOM:
                     d.setdefault(e[V], e)
             SH[id(r)] = Shadow(r, None, d, ev)
         ev[V] = snap(r)
@@ -1275,7 +1324,7 @@ class Frame:
 
     def sd1(self, nid, v):
         e = NODES[nid].kids(self)[0] if NODES[nid].plan else self.s.pop()
-        if isinstance(v, dict):
+        if is_a(v, dict):
             self.s.append(Star(e, {k: dict_get(v, k, v[k]) or e for k in list(v)}))
         else:
             self.s.append(Star(e, {}))
@@ -1301,17 +1350,17 @@ class Frame:
         else:
             byid = {}
             for f in flat:
-                if f.__class__ is Star:
+                if type(f) is Star:
                     byid.update(f.evs)
-                elif f[0] is not None and f[0][V].__class__ in ATOM:
+                elif f[0] is not None and type(f[0][V]) in ATOM:
                     byid[f[0][V]] = f
             for k, v in r.items():
-                f = byid.get(k) if k.__class__ in ATOM else None
-                if f.__class__ is tuple:
+                f = byid.get(k) if type(k) in ATOM else None
+                if type(f) is tuple:
                     d[hk(k)] = (v, f[1], f[0])
                 elif f is not None:
                     d[hk(k)] = (v, f, None)
-            ev[P] = tuple([e.ev if e.__class__ is Star else e for e in evs])
+            ev[P] = tuple([e.ev if type(e) is Star else e for e in evs])
         SH[id(r)] = Shadow(r, None, d, ev)
         ev[V] = snap(r)
         self.s.append(ev)
@@ -1377,7 +1426,7 @@ class Frame:
         ev = [nid, "set", (e,), e, snap(v), self.ctl, None, tick(), None, None]
         shape = nd.info
         star = any(type(x) is tuple and x[0] == "*" for x in shape)
-        if v.__class__ is not tuple and v.__class__ is not list:
+        if type(v) is not tuple and type(v) is not list:
             it = pairs(v, e, self, nid)
             if not star:
                 it = itertools.islice(it, len(shape) + 1)
@@ -1390,10 +1439,10 @@ class Frame:
 
     def bind(self, shape, v, e, whole_ev, ctl):
         """Gives each name of a tuple target the event of its part."""
-        if v.__class__ is not tuple and v.__class__ is not list:
-            if isinstance(v, (tuple, list)):
+        if type(v) is not tuple and type(v) is not list:
+            if is_a(v, (tuple, list)):
                 pass
-            elif v.__class__ is str:
+            elif type(v) is str:
                 e = [e[N] if e else 0, "tuple", (e,), None, v, ctl, None, tick(), tuple([x[1] for x in it_str(v, e, self, e[N] if e else 0, iter(v))]), None]
                 v = tuple(v)
             else:
@@ -1440,7 +1489,7 @@ class Frame:
 
     def sp(self, nid, n, star):
         v, e = self.q.pop()
-        if v.__class__ in (list, tuple):
+        if type(v) in (list, tuple):
             vals, evs = list(v), all_elems(v, e)
         else:
             it = pairs(v, e, self, nid)
@@ -1487,7 +1536,7 @@ class Frame:
 
     def set_attr(self, nid, v, o, name, evs):
         ev = [nid, "set", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
-        if o.__class__ is MODULE:
+        if type(o) is MODULE:
             setattr(o, name, v)
             f = MODF.get(id(o))
             if f is not None:
@@ -1508,9 +1557,9 @@ class Frame:
 
     def set_item(self, nid, v, o, k, evs):
         ev = [nid, "set", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
-        t = o.__class__
+        t = type(o)
         if t is list or t is deque:
-            i = k if k.__class__ is int else operator.index(k) if hasattr(k, "__index__") else None
+            i = k if type(k) is int else operator.index(k) if hasattr(type(k), "__index__") else None
             if i is None:
                 o[k] = v
                 return
@@ -1529,9 +1578,9 @@ class Frame:
         else:
             invoke(ev, operator.setitem, (o, k, v), NOKW, (evs[1], evs[2], evs[0]), NOKW, o, evs[1])
             ev[S] = evs[0]
-            if isinstance(o, dict):
+            if is_a(o, dict):
                 put_dict(o, k, v, ev, evs[2], False, nid, self.ctl)
-            elif isinstance(o, list) and type(k) is int:
+            elif is_a(o, list) and type(k) is int:
                 s = shadow_list(o)
                 s.evs[k] = ev
 
@@ -1540,9 +1589,9 @@ class Frame:
 
     def set_slice(self, nid, v, o, k, evs):
         ev = [nid, "mut", evs, None, None, self.ctl, None, tick(), None, (current(o),)]
-        if o.__class__ is list:
+        if type(o) is list:
             s = shadow_list(o)
-            if v.__class__ in (list, tuple):
+            if type(v) in (list, tuple):
                 new = all_elems(v, evs[0])
             else:
                 got = list(pairs(v, evs[0], self, nid))
@@ -1563,7 +1612,7 @@ class Frame:
 
     def ax(self, nid, old, v, owner):
         nd = NODES[nid]
-        if old.__class__ in NUM and v.__class__ in NUM:
+        if type(old) in NUM and type(v) in NUM:
             r = nd.fn(old, v)
             owner.v[nd.info[1]] = [nid, "aug", nd.kids(self), None, r, self.ctl, None, tick(), None, None]
             return r
@@ -1620,7 +1669,7 @@ class Frame:
             if s is not None:
                 if s.vals is not None and type(k) is int:
                     s.evs[k] = ev
-                elif s.vals is None and o.__class__ in DICTS:
+                elif s.vals is None and type(o) in DICTS:
                     h = hk(k)
                     if h in s.evs:
                         s.evs[h] = (r, ev, s.evs[h][2])
@@ -1682,11 +1731,11 @@ class Frame:
     def t(self, nid, d, v):
         nd = NODES[nid]
         evs = nd.kids(self)
-        if v.__class__ is not bool:
+        if type(v) is not bool:
             o = v
             v = True if v else False
             ST.lr = None
-            w = (current(o),) if o.__class__ in PLAIN and o.__class__ not in ATOM else None
+            w = (current(o),) if type(o) in PLAIN and type(o) not in ATOM else None
         else:
             w = None
         n = tick()
@@ -1731,9 +1780,9 @@ class Frame:
         if ST.full:
             c = e = None
         ev = [nid, "iter", (self.lq,), e, snap(x), c, self.li, n, None, None]
-        if shape.__class__ is tuple:
+        if type(shape) is tuple:
             self.v[shape[0]] = ev
-        elif shape.__class__ is list:
+        elif type(shape) is list:
             self.bind(shape, x, e, ev, ev)
         self.cs[d] = self.ctl = ev
         return True
@@ -1851,7 +1900,7 @@ class Frame:
         f.s = []
         f.m = self
         if fn.gen:
-            c = STARTS.pop(id(sys._getframe(1)), None)
+            c = STARTS.pop(id(getframe(1)), None)
         else:
             c = ST.pend
             ST.pend = None
@@ -1875,13 +1924,13 @@ class Frame:
                 if None in evs:
                     w = tuple([e for e in c.aevs if e is not None])
                     evs = [
-                        e if e is not None else [pn, "given", w, None, snap(p), c.ev, None, n, None, None]
+                        e if e is not None else [pn, "given", w, None, snap(p), c.called(), None, n, None, None]
                         for e, p, pn in zip(evs, params, fn.params)
                     ]
             skip = 0
         else:
             skip = evs.pop()
-        ctl = f.ctl = c.ev if c is not None else None
+        ctl = f.ctl = c.called() if c is not None else None
         f.cs = {0: ctl}
         v = f.v
         i = 0
@@ -1915,7 +1964,7 @@ class Frame:
     def yi(self, nid, v):
         evs = NODES[nid].kids(self)
         self.s.append(evs[0])
-        if v.__class__ in PLAIN:
+        if type(v) in PLAIN:
             return It(pairs(v, evs[0], self, nid), type(v))
         return v
 
@@ -1927,9 +1976,9 @@ class Frame:
         ev = [nid, "await", (e,), src, snap(v), self.ctl, None, tick(), None, None]
         if src is None and ST.gave:
             gave = ST.gave
-            if v.__class__ is list or v.__class__ is tuple:
+            if type(v) is list or type(v) is tuple:
                 evs = [r[1] if (r := gave.get(id(x))) is not None and r[0] is x else None for x in v]
-                if v.__class__ is list:
+                if type(v) is list:
                     new_list(v, evs, ev)
                 else:
                     ev[E] = tuple(evs)
@@ -1940,7 +1989,7 @@ class Frame:
 
     def hm(self, o, name):
         """Looks a method up before its arguments are evaluated, so that a missing one is reported in order."""
-        if o.__class__ in PLAIN:
+        if type(o) in PLAIN:
             getattr(o, name)
         return o
 
@@ -1995,22 +2044,20 @@ class Frame:
         g.drop = []
         g.lq = e
         g.li = -1
-        g.it0 = (iter(o) if o.__class__ is GENERATOR else o, e)
-        if o.__class__ not in PAIRS and o.__class__ is not GENERATOR:
-            iter(o) if not hasattr(o, "__next__") else None
+        g.it0 = (o, e, pairs(o, e, g, nid))
         self.gs.append(g)
-        return (g)
+        return g
 
     def i0(self, nid):
-        o, e = self.it0
-        return self.rounds(o, e, nid)
+        return self.rounds(self.it0[2], self.it0[1])
 
     def i1(self, nid, d, o):
-        return self.rounds(o, self.s.pop(), nid)
+        e = self.s.pop()
+        return self.rounds(pairs(o, e, self, nid), e)
 
-    def rounds(self, o, e, nid):
+    def rounds(self, them, e):
         i = 0
-        for x, xe in pairs(o, e, self, nid):
+        for x, xe in them:
             self.lx, self.le, self.li, self.lq = x, xe, i, e
             yield x
             i += 1
@@ -2041,7 +2088,8 @@ class Frame:
 
     def cg(self, nid, v):
         g = self.gs.pop()
-        self.s.append([nid, "gen", (g.it0[1],), None, Snap(("generator", -1, ())), self.ctl, None, tick(), None, None])
+        o, e, _ = g.it0
+        self.s.append([nid, "gen", (e,), None, Snap(("generator", -1, ())), self.ctl, None, tick(), None, (current(o),)])
         GENS[id(v)] = weakref.ref(v, lambda _, i=id(v): GENS.pop(i, None)), g
         return v
 
@@ -2052,7 +2100,7 @@ class Frame:
         ev = [nid, nd.kind, (), None, snap(r), self.ctl, None, tick(), None, None]
         ev[W] = tuple(g.drop) + (g.it0[1], current(g.it0[0]))
         acc = g.acc
-        t = r.__class__
+        t = type(r)
         if t is list:
             SH[id(r)] = Shadow(r, r[:], acc, ev)
             ev[P] = tuple(acc)
@@ -2064,10 +2112,10 @@ class Frame:
             else:
                 last = {}
                 for e, ke in zip(acc, g.keys):
-                    if ke is not None and ke[V].__class__ in ATOM:
+                    if ke is not None and type(ke[V]) in ATOM:
                         last[ke[V]] = (e, ke)
                 for k, v in r.items():
-                    p = last.get(k) if k.__class__ in ATOM else None
+                    p = last.get(k) if type(k) in ATOM else None
                     if p is not None:
                         d[hk(k)] = (v, p[0], p[1])
             ev[P] = tuple(acc) + tuple(g.keys)
@@ -2075,7 +2123,7 @@ class Frame:
         else:
             d = {}
             for e in acc:
-                if e is not None and e[V].__class__ in ATOM:
+                if e is not None and type(e[V]) in ATOM:
                     d.setdefault(e[V], e)
             ev[P] = tuple(acc)
             SH[id(r)] = Shadow(r, None, d, ev)
@@ -2103,7 +2151,7 @@ def spread(ev, evs, n, names):
     kevs = {}
     ps = [evs[0]]
     for i, e in enumerate(evs[1:]):
-        star = e.__class__ is Star
+        star = type(e) is Star
         ps.append(e.ev if star else e)
         if i < n:
             if star:
@@ -2155,14 +2203,14 @@ def match(fn, params, c):
     j = n
     if fn.var is not None:
         rest = c.aevs[m:]
-        evs.append([c.ev[N], "tuple", rest, None, snap(params[j]), c.ev, None, tick(), rest, None])
+        evs.append([c.ev[N], "tuple", rest, None, snap(params[j]), c.called(), None, tick(), rest, None])
         j += 1
     for name in fn.kwonly:
         evs.append(kevs.get(name) if name in c.kw else fn.defaults.get(name))
         j += 1
     if fn.kw is not None:
         d = params[j]
-        e = [c.ev[N], "dict", tuple(kevs.values()), None, snap(d), c.ev, None, tick(), None, None]
+        e = [c.ev[N], "dict", tuple(kevs.values()), None, snap(d), c.called(), None, tick(), None, None]
         new_dict(d, {k: (v, kevs.get(k), None) for k, v in d.items()}, e)
         evs.append(e)
     evs.append(off)
@@ -2170,26 +2218,26 @@ def match(fn, params, c):
 
 
 def call(F, ev, func, a, k, aevs, kevs):
-    t = func.__class__
+    t = type(func)
     if t is FUNCTION or t is BUILTIN or t is type or t is METHOD:
         m = MODELS.get(func) if t is not METHOD else None
         if m is not None:
             return m(F, ev, func, a, k, aevs, kevs)
         if t is FUNCTION:
             r = invoke(ev, func, a, k, aevs, kevs)
-            if r.__class__ in STARTED:
+            if type(r) in STARTED:
                 started(r, ev, a, k, aevs, kevs)
             return r
         if t is METHOD:
             o = func.__self__
             r = invoke(ev, func, a, k, aevs, kevs, o, None)
-            if r.__class__ in STARTED:
+            if type(r) in STARTED:
                 started(r, ev, a, k, aevs, kevs, o)
             return r
         if t is BUILTIN:
             o = func.__self__
-            if o is not None and o.__class__ is not MODULE:
-                m = method_model(o.__class__, func.__name__)
+            if o is not None and type(o) is not MODULE:
+                m = method_model(type(o), func.__name__)
                 if m is not None:
                     return m(F, ev, o, a, k, aevs, kevs, None)
             return opaque(F, ev, func, a, k, aevs, kevs)
@@ -2220,7 +2268,7 @@ def ours(cls):
     if r is None:
         f = getattr(cls, "__init__", None)
         r = OURS[cls] = (
-            f.__class__ is FUNCTION
+            type(f) is FUNCTION
             and "__hc0__" in f.__globals__
             and not hasattr(cls, "__dataclass_fields__")
         )
@@ -2243,7 +2291,7 @@ def properties(t):
 
 def construct(ev, cls, a, k, aevs, kevs):
     r = invoke(ev, cls, a, k, aevs, kevs, None, None, True)
-    if r.__class__ not in PLAIN:
+    if type(r) not in PLAIN:
         enrich(ev, r, Call(ev, a, k, aevs, kevs))
     return r
 
@@ -2269,7 +2317,7 @@ def opaque(F, ev, func, a, k, aevs, kevs, self_=None, sev=None):
     nid = ev[N]
     sizes = None
     for i, x in enumerate(a):
-        t = x.__class__
+        t = type(x)
         if t in ATOM:
             continue
         if t in PLAIN or id(x) in ATTR:
@@ -2280,7 +2328,7 @@ def opaque(F, ev, func, a, k, aevs, kevs, self_=None, sev=None):
             if t in (list, set, deque) or t in DICTS:
                 sizes.append((x, len(x)))
             full[i] = whole(x, aevs[i], nid, F.ctl)
-        elif x.__class__ is It or type(x) is It or t is GENERATOR:
+        elif type(x) is It or type(x) is It or t is GENERATOR:
             if sizes is None:
                 sizes = []
                 full = list(aevs)
@@ -2302,19 +2350,19 @@ def opaque(F, ev, func, a, k, aevs, kevs, self_=None, sev=None):
 
 
 def call_method(F, ev, o, name, a, k, aevs, kevs, oe):
-    t = o.__class__
+    t = type(o)
     m = method_model(t, name)
     if m is not None:
         return m(F, ev, o, a, k, aevs, kevs, oe)
     if t is MODULE:
         return call(F, ev, getattr(o, name), a, k, aevs, kevs)
-    if o.__class__ is not type(o):
+    if type(o) is not type(o):
         t = type(o)
     f = getattr(o, name)
-    ft = f.__class__
+    ft = type(f)
     if ft is METHOD:
         r = invoke(ev, f, a, k, aevs, kevs, f.__self__, oe)
-        if r.__class__ in STARTED:
+        if type(r) in STARTED:
             started(r, ev, a, k, aevs, kevs, f.__self__, oe)
         return r
     if ft is BUILTIN:
@@ -2367,7 +2415,7 @@ def put_dict(o, k, v, ev, ke, new, nid, ctl):
 
 
 def delete(o, k, ev, evs):
-    t = o.__class__
+    t = type(o)
     if t is list or t is deque:
         s = shadow_list(o)
         del o[k]
@@ -2388,11 +2436,13 @@ def delete(o, k, ev, evs):
 
 
 def getitem(ev, o, k, evs):
-    t = o.__class__
+    t = type(o)
+    if type(k) is slice and (t is list or t is tuple or t is str):
+        return getslice(ev, o, k, evs)
     if t is list or t is tuple or t is deque:
         r = o[k]
-        if k.__class__ is not int:
-            if not hasattr(k, "__index__"):
+        if type(k) is not int:
+            if not hasattr(type(k), "__index__"):
                 return r
             k = operator.index(k)
         ev[S] = elem(o, k + len(o) if k < 0 else k, r, evs[0])
@@ -2420,17 +2470,17 @@ def getitem(ev, o, k, evs):
         return o[k]
     r = invoke(ev, operator.getitem, (o, k), NOKW, evs, NOKW, o, evs[0])
     if ev[S] is None:
-        if isinstance(o, dict):
+        if is_a(o, dict):
             ev[S] = dict_get(o, k, r)
-        elif isinstance(o, tuple) and k.__class__ is int:
+        elif is_a(o, tuple) and type(k) is int:
             ev[S] = elem(o, k + len(o) if k < 0 else k, r, evs[0])
-        elif isinstance(o, list) and k.__class__ is int:
+        elif is_a(o, list) and type(k) is int:
             ev[S] = elem(o, k + len(o) if k < 0 else k, r, evs[0])
     return r
 
 
 def getslice(ev, o, k, evs):
-    t = o.__class__
+    t = type(o)
     if t is str:
         r = o[k]
         a, b, st = k.indices(len(o))
@@ -2458,7 +2508,7 @@ def getslice(ev, o, k, evs):
 
 def binary(ev, fn, sym, a, b, evs, F, inplace=False):
     """An operator on anything but two numbers."""
-    ta, tb = a.__class__, b.__class__
+    ta, tb = type(a), type(b)
     if ta not in PLAIN or tb not in PLAIN:
         r = invoke(ev, fn, (a, b), NOKW, evs, NOKW, a, evs[0])
         if sym in TESTS and ev[S] is not None and sym in ("in", "not in"):
@@ -2518,8 +2568,8 @@ def binary(ev, fn, sym, a, b, evs, F, inplace=False):
             seq, se, times = (a, evs[0], b) if ta in (list, tuple) else (b, evs[1], a)
             es = all_elems(seq, se)
             r = fn(a, b)
-            if times.__class__ in (int, bool):
-                if r.__class__ is list:
+            if type(times) in (int, bool):
+                if type(r) is list:
                     new_list(r, es * max(times, 0), ev)
                 else:
                     ev[E] = tuple(es * max(times, 0))
@@ -2543,7 +2593,7 @@ def binary(ev, fn, sym, a, b, evs, F, inplace=False):
     elif ta in (set, frozenset) or ta in DICTS or tb in (set, frozenset):
         ea, eb = known(a), known(b)
         r = fn(a, b)
-        if isinstance(r, (set, frozenset, dict)) and r.__class__ in PLAIN:
+        if is_a(r, (set, frozenset, dict)) and type(r) in PLAIN:
             merged = dict(ea)
             if sym == "|" and ta in DICTS:
                 merged.update(eb)

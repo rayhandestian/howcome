@@ -44,26 +44,51 @@ def parents(ev):
                 yield e
 
 
+def main_parents(ev):
+    """The events that ev's value was made from, and the condition or call it happened under."""
+    x = ev[X]
+    if ev[C] is not None:
+        yield ev[C]
+    if x.__class__ is list:
+        for _, _, e, _ in x:
+            if e is not None:
+                yield e
+        return
+    if ev[S] is not None:
+        yield ev[S]
+        return
+    for e in ev[P]:
+        if e is not None:
+            yield e
+    if x.__class__ is tuple and x[0] == "el":
+        for e in x[1]:
+            if e is not None:
+                yield e
+
+
 def reachable(roots, limit=LIMIT):
-    """Breadth first, so that when there is too much, what is nearest to the output is kept."""
+    """The events behind some outputs: {id: event}, and whether that is all of them.
+
+    When there are too many, the main causes come first, and the others in order of distance.
+    """
     seen = {}
-    layer = []
-    for e in roots:
-        if e is not None and id(e) not in seen:
-            seen[id(e)] = e
-            layer.append(e)
     whole = True
-    while layer:
-        nxt = []
-        for ev in layer:
-            for e in parents(ev):
-                if id(e) not in seen:
-                    if len(seen) >= limit:
-                        whole = False
-                        continue
-                    seen[id(e)] = e
-                    nxt.append(e)
-        layer = nxt
+    layer = [e for e in roots if e is not None]
+    for e in layer:
+        seen[id(e)] = e
+    for follow in (main_parents, parents):
+        while layer:
+            nxt = []
+            for ev in layer:
+                for e in follow(ev):
+                    if id(e) not in seen:
+                        if len(seen) >= limit:
+                            whole = False
+                            continue
+                        seen[id(e)] = e
+                        nxt.append(e)
+            layer = nxt
+        layer = list(seen.values())
     return seen, whole
 
 
@@ -263,7 +288,8 @@ def pack(result, title=None):
         ],
         "code": result.code,
         "count": result.events,
-        "whole": whole and result.lost_at is None,
+        "lost": result.lost_at is not None,
+        "thin": result.thin or not whole,
         "kinds": klist,
         "nodes": nodes,
         "texts": texts,

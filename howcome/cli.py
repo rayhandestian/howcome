@@ -99,6 +99,10 @@ def main(argv=None):
     if o.json:
         with open(o.json, "w", encoding="utf-8", errors="replace") as f:
             json.dump(trace, f, ensure_ascii=False, separators=(",", ":"))
+    if trace["lost"]:
+        say("howcome: recording ran out of memory, so parts of the answers are missing; --memory sets how much it may use")
+    elif trace["thin"]:
+        say("howcome: this was a long run; its main causes were kept, and some of the weaker ones were not")
     if o.why or o.at:
         tale = Tale(trace)
         if o.at:
@@ -126,8 +130,6 @@ def main(argv=None):
     with open(out, "w", encoding="utf-8") as f:
         f.write(page(trace, o.why))
     say(f"howcome: {os.path.relpath(out) if o.output else out}")
-    if not trace["whole"]:
-        say("howcome: this run was too long to keep in full; what is nearest to the output was kept")
     if not o.no_open and not o.output and sys.stdout.isatty():
         webbrowser.open("file://" + os.path.abspath(out))
     return result.code
