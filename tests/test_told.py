@@ -10,6 +10,136 @@ import pytest
 from helpers import Tale, record
 
 CASES = {
+    'suppressed error': (
+        'from contextlib import suppress\nn = 5\nwith suppress(ValueError):\n    if n != 1:\n        raise ValueError("bad")\ntotal = 3 * 7\nprint("total", total)\n',
+        'total 21',
+        ['line 6: total = 3 * 7', '!line 6 ran because'],
+    ),
+    'list in an attribute': (
+        "class Box:\n    def __init__(self):\n        self.xs = []\n    def add(self, v):\n        self.xs.append(v)\nb = Box()\nb.add(3); b.add(5)\nprint('n', len(sorted(b.xs)))\n",
+        '2',
+        ['line 5: self.xs.append(v)', 'the last of 2 changes of its size by then'],
+    ),
+    'emptied attribute': (
+        'class Box:\n    def __init__(self):\n        self.xs = []\n    def add(self, v):\n        self.xs.append(v)\nb = Box()\nb.add(3); b.add(5)\nb.xs.clear()\nprint(b.xs)\n',
+        '[]',
+        ['line 8: b.xs.clear()'],
+    ),
+    'OrderedDict': (
+        'from collections import OrderedDict\nout = OrderedDict()\nout["north"] = int("99")\nout["east"] = int("10")\nfor name, total in out.items():\n    print(name, total)\n',
+        '99',
+        ['line 3: out["north"] = int("99")'],
+    ),
+    'heapify': (
+        'import heapq\njobs = []\nfor line in "fetch 5\\nlint 1\\nzip 3".split("\\n"):\n    name, p = line.split()\n    jobs.append((int(p), name))\nheapq.heapify(jobs)\np, job = heapq.heappop(jobs)\nprint(job, p)\n',
+        'lint',
+        ['line 4, round 2 of the loop on line 3', "line = 'lint 1'"],
+    ),
+    'sum of booleans': (
+        'def paid(who):\n    return who == "bob"\nsent = [paid(w) for w in ["ann", "bob", "cy"]]\nprint(sum(sent), sent.count(True))\n',
+        '1 1',
+        ['return \'bob\' == "bob"'],
+    ),
+    'while that never ran': (
+        'k = 5\nwhile k < 3:\n    k += 1\nprint(k)\n',
+        '5',
+        ['line 3 did not change it, because `k < 3` was False on line 2'],
+    ),
+    'own class': (
+        'class Tree:\n    def __init__(self):\n        self.root = None\n    def walk(self):\n        if self.root is None:\n            return\n        yield self.root\nprint(list(Tree().walk()))\n',
+        '[]',
+        ['nothing got through, because `self.root is None` was True on line 5', 'line 3: self.root = None', '!does not see inside'],
+    ),
+    'extended by one word': (
+        "new = ['file']\nxs = []\nxs.extend(new)\nprint(xs)\n",
+        'file',
+        ['line 3: xs.extend(new)', "!extend('file')"],
+    ),
+    'length of a text': (
+        'out = ""\nfor ch in "a1b22c":\n    if ch.isalpha():\n        out += ch * 2\nprint(len(out))\n',
+        '6',
+        ['line 4, round 6', "3 rounds, each +=: 'aa'  'bb'  'cc'", '!could have changed'],
+    ),
+    'the same line again': (
+        'best = 0\nfor x in [9, 1]:\n    if x > 5:\n        best = x\nprint(best)\n',
+        '9',
+        ['best = 9', 'line 4 did not change it again, because `x > 5` was False on line 3'],
+    ),
+    'literal in a returned tuple': (
+        'def both(age):\n    if age < 18:\n        return False, "minor"\n    return True, "fine"\nok, why = both(5)\nprint(ok, why)\n',
+        'minor',
+        ['line 3: return False, "minor"', 'line 3 ran because `age < 18` was True on line 2'],
+    ),
+    'literal as an argument': (
+        'def fail(msg):\n    print("error:", msg)\nn = 3\nif n > 2:\n    fail("denied")\n',
+        'denied',
+        ["given as msg = 'denied'", 'line 5 ran because `n > 2` was True on line 4'],
+    ),
+    'literal among several arguments': (
+        'def say(*words):\n    print(" ".join(words))\nn = 3\nif n > 2:\n    say("it", "is locked")\n',
+        'locked',
+        ['line 5 ran because `n > 2` was True on line 4'],
+    ),
+    'break before the rest': (
+        'total = 0\nfor x in [200, 5, 50]:\n    if x < 10:\n        break\n    total += x\nprint(total)\n',
+        '200',
+        ['0 += 200', 'the loop was left after this, because `x < 10` was True on line 3'],
+    ),
+    'nothing to go through': (
+        'import re\nn = 0\nfor x in re.findall(r"\\d", "abc"):\n    n += int(x)\nprint(n)\n',
+        '0',
+        ['line 4 did not change it, because `for x in re.findall(r"\\d", "abc")` on line 3 had nothing to go through'],
+    ),
+    'item by variable key': (
+        "prices = {}\nfor name, p in [('tea', 3), ('oil', 9), ('tea', 4)]:\n    if name not in prices:\n        prices[name] = p\nprint(prices['tea'])\n",
+        '3',
+        ['line 4 did not change it again, because `name not in prices` was False on line 3'],
+    ),
+    'list in an item': (
+        "stats = {'bad': []}\nfor x in [1, 2]:\n    if x > 5:\n        stats['bad'].append(x)\nprint(stats['bad'])\n",
+        '[]',
+        ['line 4 did not change it, because `x > 5` was False on line 3, 2 times'],
+    ),
+    'attribute of a local object': (
+        'class P:\n    who = "nobody"\ndef make(rest):\n    p = P()\n    if len(rest) > 2:\n        p.who = rest[0]\n    return p\nprint(make([1]).who)\n',
+        'nobody',
+        ['line 2: who = "nobody"', 'line 6 did not change it, because `len(rest) > 2` was False on line 5'],
+    ),
+    'default_factory': (
+        "from dataclasses import dataclass, field\n@dataclass\nclass B:\n    name: str\n    tags: list = field(default_factory=list)\nprint(B('a').tags)\n",
+        '[]',
+        ['line 5: tags: list = field(default_factory=list)'],
+    ),
+    'moved elements': (
+        'xs = [3, 1, 2]\nxs.reverse()\nys = [4, 5, 6]\ndel ys[0]\nprint(xs[0], ys[0])\n',
+        '5',
+        ['line 4 moved it to ys[0]: del ys[0]'],
+    ),
+    'reversed list': (
+        'xs = [3, 1, 2]\nxs.reverse()\nprint(xs[0])\n',
+        '2',
+        ['line 2: xs.reverse()'],
+    ),
+    'key function without return': (
+        'def size(s):\n    s * 2\ntry:\n    sorted([3, 1], key=size)\nexcept TypeError as e:\n    print(e)\n',
+        'NoneType',
+        ['size() came to its end without returning anything'],
+    ),
+    'number in a PermissionError': (
+        'who, n = "ann", int("7")\ntry:\n    raise PermissionError(f"{who} is at {n}")\nexcept PermissionError as e:\n    print(e)\n',
+        '7',
+        ['int("7")'],
+    ),
+    'where the dict came from': (
+        "def load(t):\n    try:\n        return {'price': int(t)}\n    except ValueError:\n        return {'raw': t}\nprint(load('x')['price'])\n",
+        'KeyError',
+        ["return {'raw': t}", 'line 5 ran because ValueError'],
+    ),
+    'who put the key there': (
+        "from collections import defaultdict\nh = defaultdict(list)\ndef fire(name):\n    for fn in h[name]:\n        pass\nfire('out')\nprint('out' in h)\n",
+        'True',
+        ['line 4: for fn in h[name]', "given as name = 'out' by the call on line 6"],
+    ),
     'caught once each': (
         'ok = 0\nfor t in ["1", "x", "y"]:\n    try:\n        ok += int(t)\n    except ValueError:\n        pass\nprint(ok)\n',
         '1',

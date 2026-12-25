@@ -459,10 +459,10 @@ function mount(root, data, options = {}) {
   const where = (nd) => (T.files.filter((f) => f.text).length > 1 ? `${T.files[nd.file].name.split("/").pop()} line ${nd.l0}` : `Line ${nd.l0}`);
 
   function condition(c) {
-    // How a test is put into words.
+    // How a test is put into words. For a loop, `where` goes before the rest, and it is empty otherwise.
     const nd = T.node(c);
     if (T.k[c] === "caught") return { text: T.show(c, 90), tail: `was caught on line ${nd.l0}` };
-    if (T.k[c] === "end") return { text: T.source(nd).replace(/\s+/g, " "), tail: T.text(c) === "0" ? "had nothing to go through" : `came to its end after ${plural(T.text(c), "round")}` };
+    if (T.k[c] === "end") return { text: T.source(nd).replace(/\s+/g, " "), tail: T.text(c) === "0" ? "had nothing to go through" : `came to its end after ${plural(T.text(c), "round")}`, loop: true };
     if (nd.kind === "assert") return { text: "assert " + T.source(T.nodes[nd.ch[0]]).replace(/\s+/g, " "), tail: "held" };
     if (nd.kind === "call") return { text: T.source(nd).replace(/\s+/g, " "), tail: "let it through" }; // filter(), takewhile()
     if (T.asserts(c)) return { text: T.source(nd).replace(/\s+/g, " "), tail: "held" }; // pytest's version of one
@@ -470,9 +470,10 @@ function mount(root, data, options = {}) {
     return { text: T.source(nd).replace(/\s+/g, " "), tail: `${T.wasBool(c) ? "was" : "counted as"} ${T.text(c)}` };
   }
 
-  function under(step, i) {
+  function under(step, i, picked = -1) {
     // The conditions a step ran under, leaving out the one the trail is about to go through.
     const seen = new Set(S.steps.filter((s) => s.because).map((s) => s.path[0].e));
+    const said = picked < 0 ? -1 : T.n[picked];
     const list = T.under(step.root);
     const st = T.nodes[T.node(step.root).stmt];
     const out = [];
@@ -483,7 +484,7 @@ function mount(root, data, options = {}) {
       if (k === "iter") {
         if (T.node(c).l0 === T.node(step.root).l0) continue;
         if (T.round(c) !== null && T.within(st, c) && !out.some((o) => o.round)) out.push({ round: T.round(c), line: T.node(c).l0 });
-      } else if (T.isCondition(c) && !seen.has(c)) out.push({ c });
+      } else if (T.isCondition(c) && !seen.has(c) && T.n[c] !== said) out.push({ c });
       if (out.length >= 3) break;
     }
     // The nearest one, and what it was inside of; the failed tests of an elif before it say little.
@@ -521,7 +522,7 @@ function mount(root, data, options = {}) {
   }
 
   function keptNote(step, i) {
-    if (!step.kept || S.steps[i + 1]?.path[0].left) return null;
+    if (!step.kept || S.steps.slice(i + 1).some((s) => s.left && step.kept.includes(s.of))) return null;
     const by = new Map();
     for (const k of step.kept) {
       const g = T.c[k];
@@ -534,6 +535,7 @@ function mount(root, data, options = {}) {
       const nd = T.node(k);
       const { text, tail } = condition(g);
       const name = nd.label ? h("code", {}, nd.label) : "it";
+      if (nd.kind === "after" && T.k[g] === "test") return h("p", { class: "because" }, "the loop was left after this, because ", chip(g, "why", () => turn(i, g, true), text), ` ${tail} on ${where(T.node(g)).replace(/^Line/, "line")}`);
       return h("p", { class: "because" }, `${where(nd)} could have changed `, name, " after this, but ", chip(g, "why", () => turn(i, g, true), text), ` ${tail}${n > 1 ? `, ${n} times` : ""}`);
     });
   }
@@ -566,17 +568,19 @@ function mount(root, data, options = {}) {
     const k = T.k[step.path[0].e];
     if (step.because) {
       const c = step.path[0].e;
-      const { text, tail } = condition(c);
+      const { text, tail, loop } = condition(c);
       const { how, of } = T.reason(step);
+      const again = step.left && T.again(S.steps.slice(0, i), step.of) ? " again" : "";
       const about = of >= 0 ? T.node(step.left ? step.of : of) : null;
-      const head = { left: about && [where(about), " did not change it, because"], again: about && [where(about), " did not change it again, because"], out: ["The loop was left there, because"], end: ["Nothing ended it early, because"], fell: ["It came that far because"], picked: ["It was picked because"], ran: about && [where(about), " ran because"] }[how];
+      const head = { left: about && [where(about), ` did not change it${again}, because`], out: ["The loop was left there, because"], end: ["Nothing ended it early, because"], fell: ["It came that far because"], picked: ["It was picked because"], ran: about && [where(about), " ran because"] }[how];
       li.append(num, h("p", { class: "at" }, head ?? "That happened because"));
       if (T.k[c] === "caught") li.append(h("p", { class: "cond" }, h("mark", { class: "why" }, text), " " + tail));
       else {
         const n = step.left ? (S.steps[i - 1]?.kept ?? []).filter((q) => T.alike(T.c[q], c)).length : how === "end" || how === "fell" ? T.times(c) : 1;
-        li.append(h("p", { class: "cond" }, h("code", {}, text), " ", h("mark", { class: "why" }, tail), n > 1 ? `, ${n} times` : "", ` on ${where(nd).replace(/^Line/, "line")}`));
+        const there = ` on ${where(nd).replace(/^Line/, "line")}`;
+        li.append(h("p", { class: "cond" }, h("code", {}, text), loop ? there : "", " ", h("mark", { class: "why" }, tail), n > 1 ? `, ${n} times` : "", loop ? "" : there));
         const v = values(step, i);
-        if (v.any) li.append(v.el);
+        if (v.any && !["True", "False"].includes(v.el.textContent)) li.append(v.el);
       }
       return li;
     }
@@ -591,7 +595,8 @@ function mount(root, data, options = {}) {
       return li;
     }
     const v = values(step, i);
-    const u = under(step, i);
+    const f = T.filter(step);
+    const u = under(step, i, f);
     const code = T.brief(st);
     li.append(num, h("p", { class: "at" }, where(nd), u.round ? h("span", { class: "round" }, `, ${u.round}`) : k === "iter" || T.k[step.root] === "iter" ? h("span", { class: "round" }, `, round ${T.round(step.root)}`) : ""), h("code", { class: "stmt" }, code));
     if (T.k[step.root] === "iter" || k === "iter") {
@@ -609,7 +614,7 @@ function mount(root, data, options = {}) {
       li.append(w);
     } else if (nd.kind === "sub" || nd.kind === "attr") {
       const e = step.path[0].e;
-      li.append(h("code", { class: "vals" }, T.source(nd).replace(/\s+/g, " "), h("i", {}, " gave "), chip(e, "on", () => {}, T.show(e, 70))));
+      if (!["mut", "put"].includes(k) && T.source(nd) !== T.show(e, 70)) li.append(h("code", { class: "vals" }, T.source(nd).replace(/\s+/g, " "), h("i", {}, " gave "), chip(e, "on", () => {}, T.show(e, 70))));
     } else if (v.any) {
       if (T.k[step.root] === "call" && nd.id !== nd.stmt && !v.marked) v.el.append(h("i", {}, " gave "), chip(step.root, "on", () => {}, T.show(step.root, 50)));
       li.append(v.el);
@@ -654,7 +659,6 @@ function mount(root, data, options = {}) {
     const r = rounds(step, i);
     if (r) li.append(r);
     li.append(...u.conds);
-    const f = T.filter(step);
     if (f >= 0 && !S.steps.some((s) => s.because && s.path[0].e === f)) {
       const { text, tail } = condition(f);
       li.append(h("p", { class: "because" }, "picked because ", chip(f, "why", () => turn(i, f, true), text), " " + tail));
@@ -675,6 +679,7 @@ function mount(root, data, options = {}) {
         sorted: [at, " put ", name, " there: ", code],
         chosen: [at, " chose ", name, ": ", code],
         set: c && [at, " set ", name, ": ", code, ", because ", chip(T.c[q], "why", () => turn(i, T.c[q], true), c.text), " " + c.tail],
+        moved: [at, " moved it to ", name, ": ", code],
         alias: nd.kind === "param" ? [name, ` is the default on ${at.replace(/^Line/, "line")}, which was made once and is shared by all calls.`] : [name, " is shared: ", at.replace(/^Line/, "line"), " put the same one in several places: ", code],
       }[how]);
     });
