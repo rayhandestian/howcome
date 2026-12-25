@@ -86,9 +86,17 @@ The line that matters is not in the traceback at all. `unittest` works too.
 
 ## It knows why nothing changed
 
-The hard questions about a program are about what did *not* happen. Why is it still `False`? Why was nothing found? Why is this line of the program grey?
+The hard questions about a program are about what did *not* happen. Why is it still `False`? Why is this list empty? Why did that line never run?
 
-When a branch is not taken, howcome notes which variables it would have changed. When a loop finds nothing, the answer says how many rounds it went and which test never came true. Click a line that never ran, and it says why not.
+When a branch is not taken, howcome notes which variables it would have changed. When a loop or a comprehension finds nothing, the answer names the condition that kept everything out, and how many times:
+
+```
+  2  line 13: found = [x for x in xs if x > 5]
+     found = []
+     nothing got through, because `x > 5` was False, 2 times
+```
+
+Lines that never ran are grey. Click one, and it says why not.
 
 This is Conway's Game of Life. The marked cell of the last board is dead, and a plain trace of its dot would end at the `"."` in the code. The lit cells are the ones that decided it, three and six generations earlier.
 
@@ -98,7 +106,7 @@ It works in the other direction as well: click a word in an input file to see wh
 
 ## Is it right?
 
-An explanation that is sometimes wrong is worse than none, so most of the work went into checking. Everything here can be repeated with the scripts in [`tests/`](tests).
+An explanation that is sometimes wrong is worse than none, so a large part of the work went into checking. Everything here can be repeated with the scripts in [`tests/`](tests).
 
 **Does the program still do the same thing?** COMPARE_PARAGRAPH
 

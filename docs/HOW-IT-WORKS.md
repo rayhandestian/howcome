@@ -32,7 +32,7 @@ A list can be changed from anywhere, including C code that the recorder cannot s
 
 ## Functions it cannot see into
 
-About 250 builtins, methods and library functions have a *model* that says which operand the result came from: `max` returns one of its arguments, `sorted` returns all of them in another order. For everything else, such as `math.hypot` or a compiled extension, the result is taken to depend on all that went in. When such a function returns one of the objects it was given, or a string that is part of a string it was given, that is recognised too.
+About 250 builtins, methods and library functions have a *model* that says which operand the result came from: `max` returns one of its arguments, `sorted` returns all of them in another order. For everything else, such as `math.hypot` or a compiled extension, the result is taken to depend on all that went in. When such a function returns one of the objects it was given, or a string that is part of a string it was given, that is recognised too. When it runs through a generator of the program, everything that the generator gives it counts as well.
 
 Files beside the program are recorded, and installed packages are not.
 
@@ -51,6 +51,8 @@ print(found)
 ```
 
 A plain trace of `False` leads to line 1 and says nothing. So whenever a branch is not taken, every variable that it would have assigned gets a note: *kept, because this test was false*. The trail for `False` goes through the comparisons. `break`, `continue` and the end of a loop leave the same kind of note.
+
+A comprehension or a generator remembers the tests that kept something out. If nothing at all came through, the answer names them.
 
 It works for output too. If a loop looks for something, and `return -1` or an `else` comes after it, the answer says that the loop came to its end, how many rounds that took, and which test did not stop it. What follows an `assert` depends on the assert.
 

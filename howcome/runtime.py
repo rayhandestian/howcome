@@ -1950,7 +1950,7 @@ class Frame:
                 got = list(pairs(v, evs[0], self, nid))
                 v = [x[0] for x in got]
                 new = [x[1] for x in got]
-            new = [[nid, "set", (e,), e, snap(x), self.ctl, None, tick(), None, None] for x, e in zip(v, new)]
+            new = [[nid, "set", (e,), e, snap(x), self.ctl, None, tick(), None, (evs[0],)] for x, e in zip(v, new)]
             n = len(o)
             o[k] = v
             s.evs[k] = new
