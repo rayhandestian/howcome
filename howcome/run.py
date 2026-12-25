@@ -178,6 +178,17 @@ def hide_from_callers():
     if internal is not None:
         logging._is_internal_frame = lambda f: internal(f) or f.f_code.co_filename.startswith(rt.HERE)
     set_limit, limit = sys.setrecursionlimit, sys.getrecursionlimit
+    set_pace, get_pace = sys.setswitchinterval, sys.getswitchinterval
+    pace = get_pace()
+    asked = [pace]
+
+    def setswitchinterval(interval, /):
+        set_pace(interval)  # it may have something to say about the number
+        asked[0] = interval
+        set_pace(3600)
+
+    set_pace(3600)  # threads take turns in runtime.housekeep()
+    sys.setswitchinterval, sys.getswitchinterval = setswitchinterval, lambda: asked[0]
     old = traceback.walk_stack, inspect.getouterframes
     ST.deepest = limit()
     sys.setrecursionlimit, sys.getrecursionlimit = setrecursionlimit, getrecursionlimit
@@ -191,6 +202,8 @@ def hide_from_callers():
 
     def undo():
         tell()
+        sys.setswitchinterval, sys.getswitchinterval = set_pace, get_pace
+        set_pace(pace)
         sys._getframe = getframe
         sys.setrecursionlimit, sys.getrecursionlimit = set_limit, limit
         traceback.walk_stack, inspect.getouterframes = old

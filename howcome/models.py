@@ -1588,7 +1588,7 @@ def wrote(path, t):
     """The parts of a file that this program wrote itself, if that is all there is in it."""
     if not t:
         return None
-    for name, chunks in ST.outs.items():
+    for name, chunks in list(ST.outs.items()):
         if os.path.abspath(name) == path:
             whole_ = "".join([c for c, _ in chunks])
             if whole_ == t:
@@ -1887,8 +1887,8 @@ def it_dictreader(o, ev, F, nid, it):
             r = next(o)
         except StopIteration:
             return
-        e = dict_row(o, r, ST.ly, x, F) if ST.ly is not None else None
-        ST.ly = None
+        ly, ST.ly = ST.ly, None
+        e = dict_row(o, r, ly, x, F) if ly is not None else None
         yield r, e if e is not None else [nid, "item", (ev,), None, snap(r), F.ctl, None, tick(), None, None]
 
 
@@ -2403,8 +2403,9 @@ def g_send(F, ev, o, a, k, aevs, kevs, oe):
     if ST.ly is not None:
         rt.fed()
     r = o.send(*a, **k)
-    if ST.ly is not None and ST.ly[0] is r:
-        ev[S] = ST.ly[1]
+    ly = ST.ly
+    if ly is not None and ly[0] is r:
+        ev[S] = ly[1]
     ST.ly = ST.lr = None
     return r
 

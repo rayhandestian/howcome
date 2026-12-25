@@ -31,9 +31,10 @@ import operator
 import random
 import re
 import sys
+import time
 import types
 import weakref
-from threading import get_ident
+from threading import active_count, get_ident
 from collections import Counter, OrderedDict, defaultdict, deque
 from enum import Enum
 
@@ -81,7 +82,8 @@ class State:
         self.lr = None  # (value, event) of the last return
         self.ly = None  # (value, event, event of the iterator) of the last value an iterator produced
         self.full = False
-        self.check = EVERY
+        self.check = EVERY  # when to call housekeep() next
+        self.next = 0  # and when to look at the memory then
         self.sweep = 20_000
         self.collect = 25_000_000
         self.budget = 40_000_000
@@ -146,12 +148,12 @@ ALONE = _baseline()
 def sweep():
     """Forgets containers that only their shadow still refers to."""
     count = sys.getrefcount
-    dead = [i for i, s in SH.items() if count(s.obj) <= ALONE]
+    dead = [i for i, s in list(SH.items()) if count(s.obj) <= ALONE]
     for i in dead:
         SH.pop(i, None)
     if len(ATTR) > 1000:
-        for i in [i for i, a in ATTR.items() if type(a[0]) is not weakref.ref and count(a[0]) <= ALONE]:
-            del ATTR[i]
+        for i in [i for i, a in list(ATTR.items()) if type(a[0]) is not weakref.ref and count(a[0]) <= ALONE]:
+            ATTR.pop(i, None)
     ST.sweep = max(20_000, 2 * len(SH))
     return len(dead)
 
@@ -173,8 +175,19 @@ def housekeep(n):
     Events do not form cycles (see Call.called), so Python's collector would only waste time walking
     through them; it took most of the running time. It is off while recording, and this stands in for it. Looking
     at everything is put off until the heap has doubled, which keeps the total cost in proportion.
+
+    This is also the only place where one thread makes room for another, unless it waits for something. Python
+    itself would switch in the middle of the recorder's work (run.py turns that off), and what is one step for
+    the program, such as xs.append(x), would no longer be one.
     """
-    ST.check = n + EVERY
+    if active_count() > 1:
+        ST.check = n + min(EVERY, 500)
+        time.sleep(0.00005)
+        if n < ST.next:
+            return
+    else:
+        ST.check = n + EVERY
+    ST.next = n + EVERY
     if sys.getallocatedblocks() > ST.collect:
         gc.collect()
         ST.collect = max(25_000_000, 2 * sys.getallocatedblocks())
@@ -747,13 +760,13 @@ def invoke(ev, fn, args, kw, aevs, kevs=NOKW, self_=None, sev=None, ctor=False):
     outer = ST.opq
     ST.opq = ST.pend = c = Call(ev, args, kw, aevs, kevs, self_, sev, ctor)
     ST.lr = None
-    ST.depth += 1
+    d = ST.depth = ST.depth + 1
     try:
-        if ST.depth >= ST.deepest and ST.depth - 1 < ST.deepest:
-            too_deep()
+        if d >= ST.deepest and d - 1 < ST.deepest:
+            d = too_deep(d)
         r = fn(*args, **kw)
     finally:
-        ST.depth -= 1
+        ST.depth = d - 1
         ST.opq = outer
         ST.pend = None
     lr = ST.lr
@@ -769,11 +782,16 @@ def invoke(ev, fn, args, kw, aevs, kevs=NOKW, self_=None, sev=None, ctor=False):
     return r
 
 
-def too_deep():
+def too_deep(d):
     """Python's limit counts frames, and there are several of the recorder's to each of the program's.
 
-    So the real limit is set higher, and the one that the program knows is kept here.
+    So the real limit is set higher, and the one that the program knows is kept here. With several threads
+    the count is a mixture of all of theirs, so then the frames of this one are counted.
     """
+    if active_count() > 1:
+        n = sum(1 for _ in user_frames(getframe()))
+        if n < min(d, ST.deepest - 50):
+            return n
     raise RecursionError("maximum recursion depth exceeded")
 
 
@@ -961,8 +979,10 @@ def fed():
     Then all that is known of what comes out there is that it was made from this iterator, whose event `own`
     is. So the iterator gets a list of what it gave: the last value, and what came before.
     """
-    _, e, own = ST.ly
-    ST.ly = None
+    ly, ST.ly = ST.ly, None
+    if ly is None:  # another thread was quicker
+        return
+    _, e, own = ly
     if e is None or own is None or ST.full:
         return
     w = own[W] or ()
@@ -1550,9 +1570,10 @@ class Frame:
             fs = user_frames(o)
             next(fs, None)
             r = next(fs, None)
-        if ST.lr is not None:  # a __getattr__ of the program's own
-            if ST.lr[0] is r:
-                src = ST.lr[1]
+        lr = ST.lr
+        if lr is not None:  # a __getattr__ of the program's own
+            if lr[0] is r:
+                src = lr[1]
             ST.lr = None
         if src is None:
             if t is MODULE:
@@ -1666,6 +1687,13 @@ class Frame:
         q = getattr(f, "__qualname__", None)
         m = getattr(f, "__module__", None)
         return (str(f) if q is None else q if m in (None, "builtins") else f"{m}.{q}") + "()"
+
+    def made(self):
+        """The call that was being put together is made now."""
+        for i in range(len(ST.callees) - 1, -1, -1):
+            if ST.callees[i][0] is self:
+                del ST.callees[i]
+                break
 
     def call_so_far(self):
         """(function or object, method, keywords given up to now)"""
@@ -2369,9 +2397,10 @@ class Frame:
 
     def yr(self, nid, v):
         src = None
-        if ST.sent is not None:
-            if ST.sent[0] is v:
-                src = ST.sent[1]
+        sent = ST.sent
+        if sent is not None:
+            if sent[0] is v:
+                src = sent[1]
             ST.sent = None
         self.s.append([nid, "sent", (), src, snap(v), self.ctl, None, tick(), None, None])
         return v
@@ -2433,7 +2462,7 @@ class Frame:
             if ST.full:
                 aevs, kevs = (LOST,) * len(a), dict.fromkeys(k, LOST)
             if ST.callees:
-                ST.callees.pop()
+                self.made()
         r = call(self, ev, func, a, k, aevs, kevs)
         if ev[V] is None:
             ev[V] = snap(r)
@@ -2460,7 +2489,7 @@ class Frame:
             if ST.full:
                 aevs, kevs = (LOST,) * len(a), dict.fromkeys(k, LOST)
             if ST.callees:
-                ST.callees.pop()
+                self.made()
         fn = None
         if type(o) is Bound:
             o, fn = o.obj, o.fn
