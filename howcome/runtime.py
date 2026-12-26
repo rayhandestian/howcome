@@ -3270,7 +3270,10 @@ def call(F, ev, func, a, k, aevs, kevs):
         if m is not None:
             return m(F, ev, func, a, k, aevs, kevs)
         if t is FUNCTION:
-            r = invoke(ev, func, a, k, aevs, kevs)
+            if "__hc0__" in func.__globals__:
+                r = invoke(ev, func, a, k, aevs, kevs)
+            else:  # of a library, such as statistics.mean
+                r = opaque(F, ev, func, a, k, aevs, kevs)
             if type(r) in STARTED:
                 started(r, ev, a, k, aevs, kevs)
             return r

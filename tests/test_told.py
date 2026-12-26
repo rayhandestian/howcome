@@ -998,6 +998,11 @@ CASES = {
         "n 0",
         ["len({}) gave 0", "line 1: seen = {}", "line 2: seen.update", "there was nothing to add", "because `k > 9` was False, 2 times"],
     ),
+    "the mean of what was put in": (
+        "from statistics import mean\nxs = [0] * 3\nfor i in range(3):\n    xs[i] = i * 10 + 1\nprint('mean', mean(xs))\n",
+        "mean 11",
+        ["mean([1, 11, 21]) gave 11", "line 4, round 3", "xs[2] = 2 * 10 + 1"],
+    ),
 }  # fmt: skip
 
 

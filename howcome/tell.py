@@ -309,7 +309,13 @@ class Tale:
         if k == "fed":
             return self.p[e][0], 0, INF, 0, -1
         if k == "whole" and w and not any(self.k[q] == "mut" for q in (*self.p[e], *w)):
-            return w[0], 0, INF, 0, -1
+            o = w[0]
+            for _ in range(60):
+                if o < 0 or self.k[o] not in COPIES and self.s[o] < 0:
+                    break
+                o = self.s[o]
+            put = [q for q in self.p[e] if q > o >= 0 and self.k[q] == "set" and len(self.p[q]) > 2]
+            return max(put) if put else w[0], 0, INF, 0, -1  # what was put into it last, if it was made with other things in it
         if k in ("list", "tuple", "set", "dict", "shape") and sum(q >= 0 for q in self.p[e]) > 1:
             return None  # any one of its elements would be a guess
         q = self.choice(e, w)
