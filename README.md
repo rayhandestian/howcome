@@ -112,9 +112,9 @@ It works in the other direction as well: click a word in an input file to see wh
 
 An explanation that is sometimes wrong is worse than none, so a large part of the work went into checking. Everything here can be repeated with the scripts in [`tests/`](tests).
 
-**Does the program still do the same thing?** Half of [TheAlgorithms/Python](https://github.com/TheAlgorithms/Python) was run with and without howcome: 610 programs that print the same thing twice. 596 of them printed exactly the same when recorded. The other 14 were not done after two and a half minutes.
+**Does the program still do the same thing?** All of [TheAlgorithms/Python](https://github.com/TheAlgorithms/Python) was run with and without howcome: 1,215 programs that print the same thing twice. 1,182 of them printed exactly the same when recorded. 32 were not done after two and a half minutes, and one prints a set of objects, whose order depends on where they are in memory.
 
-Then the test suites of 19 libraries, among them Jinja, click, attrs, marshmallow and boltons, with the library and its tests both recorded. Of 12,372 tests, 12 come out differently: 8 measure time or memory, and 4 look at who refers to an object.
+Then the test suites of 19 libraries, among them Jinja, click, attrs, marshmallow and boltons, with the library and its tests both recorded. Of 12,372 tests, 11 come out differently: 7 measure time or memory, and 4 look at who refers to an object.
 
 CPython's own tests of the language are harsher, because they look at Python from the inside. Of 17,535 tests in 116 files, 170 (1%) come out differently. Most of those are about reference counts, stack frames, bytecode, sizes in memory, or copies of half-used iterators. Six more files gave no result, four of them because they took too long.
 
