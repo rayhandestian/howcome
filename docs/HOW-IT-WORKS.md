@@ -44,7 +44,7 @@ Files beside the program are recorded, and installed packages are not.
 
 ## Conditions, and things that did not happen
 
-Every event knows the test, loop round or call it happened under. That is the pink "only because" in an answer.
+Every event knows the test, loop round or call it happened under. That is the pink "only because" in an answer. After an `if` with a `return` in it, that also holds for all that follows. Where the other branch could have ended the function, but might not have, the answer says no more than that: *line 9 could have been skipped, but `n > 5` was True*.
 
 Some values are what they are because something did *not* happen:
 

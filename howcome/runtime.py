@@ -2780,6 +2780,10 @@ class Frame:
         if d and isinstance(cls, type):
             attrs_of(cls, True).update(d)
 
+    def dn(self, nid, owner):
+        """After `del name`. The name may stand for something else now, such as a builtin."""
+        owner.v.pop(NODES[nid].info, None)
+
     def dv(self, fid, name, v):
         e = self.s.pop()
         fn = FUNCS[fid]

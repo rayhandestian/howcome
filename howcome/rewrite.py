@@ -1115,6 +1115,9 @@ class Rewriter:
                 out.append(self.stmt_call("da", self.num(nd.id, t), *self.operands(nd, [t.value]), at=t))
             else:
                 out.append(ast.copy_location(ast.Delete([t]), s))
+                kind, owner = self.scope.resolve(t.id)
+                nd.info = f"{t.id}#{owner.id}" if kind == "c" else t.id
+                out.append(self.stmt_call("dn", self.num(nd.id, t), self.name(self.owner_var_of(kind, owner), t), at=t))
 
         for t in s.targets:
             one(t)

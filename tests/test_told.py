@@ -982,6 +982,11 @@ CASES = {
         'sum 7',
         ['5 + 2'],
     ),
+    "a name that is a builtin again": (
+        "sum = 3\ndel sum\ndef f():\n    xs = [1]\n    del xs\n    xs = [4, 5]\n    return sum(xs)\nprint('sum', sum([1, 2]) + f())\n",
+        "sum 12",
+        ["3 + 9", "!3("],
+    ),
 }  # fmt: skip
 
 

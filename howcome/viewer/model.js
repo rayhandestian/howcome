@@ -1439,7 +1439,7 @@ function nodeKind(k) {
 
 // Decimal('1.50') as 1.50
 const plain = (text) => (text.startsWith("Decimal('") ? text.slice(9, -2) : text);
-const number = (text) => (text === "True" ? 1 : text === "False" ? 0 : Number(plain(text) || "x")); // True counts as 1 in a sum
+const number = (text) => (text === "True" ? 1 : text === "False" ? 0 : /^\s*[-+]?(\d|\.\d)(?![xXbBoO])/.test(plain(text)) ? Number(plain(text)) : NaN); // True counts as 1 in a sum
 
 // Source on one line, without the comments. For one in pieces, `held` keeps the quotes that are still open.
 function flat(src, held) {
