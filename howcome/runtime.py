@@ -1481,9 +1481,57 @@ PAIRS = {
 # -- exceptions --------------------------------------------------------------
 
 
+HELD = {}  # id of an exception -> (weak reference or its args, its type, its event, the arguments of the call that raised it)
+ARGS = BaseException.args.__get__
+
+
+class Held:
+    """What is noted about an exception where it has to be kept in the exception itself."""
+
+    __slots__ = ("note",)
+
+    def __init__(self, note):
+        self.note = note
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        return type(None), ()
+
+
+def hold(e, ev, given):
+    """Notes the event of an exception. The program can look at what is in an exception, so it is kept beside it."""
+    i, args = id(e), ARGS(e)
+    try:
+        r = weakref.ref(e, lambda _, pop=HELD.pop: pop(i, None))
+    except TypeError:  # those that come with Python
+        r = args
+        while len(HELD) > 300:
+            HELD.pop(next(iter(HELD)), None)
+        if not args:  # it could not be told from another one in the same place
+            try:
+                e.__hc__ = Held((None, None, ev, given))
+            except AttributeError:
+                pass
+            return
+    HELD[i] = r, type(e), ev, given
+
+
+def held(e):
+    """(event, arguments of the call) of an exception, if they are known."""
+    r = HELD.get(id(e))
+    if r is None or r[1] is not type(e) or (r[0]() is not e if type(r[0]) is weakref.ref else r[0] is not ARGS(e)):
+        h = getattr(e, "__dict__", {}).get("__hc__")
+        if type(h) is not Held:
+            return None, ()
+        r = h.note
+    return r[2:]
+
+
 def exception_event(e):
     """The event of an exception: which operation raised it, and with which operands."""
-    old = getattr(e, "__hc__", None)
+    old = held(e)[0]
     if old is not None:
         return old
     user = rec = None
@@ -1536,12 +1584,7 @@ def exception_event(e):
     if c is not None and ev[S] is None:  # pytest.raises() did not like that one
         if (said := describe_exception(c).partition(": ")[2]) and len(said) > 3 and said in ev[V][2]:
             ev[W] = (*(ev[W] or ()), exception_event(c))
-    try:
-        e.__hc__ = ev
-        if rec is not None and type(rec.get("a")) is tuple:
-            e.__hca__ = rec["a"]
-    except AttributeError:
-        pass
+    hold(e, ev, rec["a"] if rec is not None and type(rec.get("a")) is tuple else ())
     return ev
 
 
@@ -2843,7 +2886,7 @@ class Frame:
                 fields_from_args(c.ev, params[0], type(params[0]), (), c)
             for p in params:
                 e = c.find(p) if c is not None else None
-                evs.append(getattr(p, "__hc__", None) if e is None and is_a(p, BaseException) else e)
+                evs.append(held(p)[0] if e is None and is_a(p, BaseException) else e)
             if c is not None:
                 if None in evs:
                     w = [e for e in (*c.aevs, *c.kevs.values(), c.sev) if e is not None]

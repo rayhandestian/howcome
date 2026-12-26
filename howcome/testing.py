@@ -55,7 +55,7 @@ def message(e, ev, text):
     if x is not None and x[E] and x[E][0] is not None and x[E][0][V] == text:
         m[S] = x[E][0]
         return m
-    args = getattr(e, "__hca__", ())
+    args = rt.held(e)[1]
     known = list(zip(args, ev[P][len(ev[P]) - len(args) :]))
     m[X] = filled(find_all(text, written(known, ev[N])), len(text), ev)
     return m

@@ -1590,3 +1590,29 @@ a, b = K(1), K(2)
 d = {a: "a", b: "b"}
 print(d[a], d[K(2)], K.n)
 print(d[K(3)])
+
+---
+# what is in an exception, and copies of it
+import copy, pickle
+class Bad(Exception):
+    def __init__(self, code):
+        super().__init__(f"code {code}")
+        self.code = code
+for make in (lambda: Bad(3).code / 0, lambda: int("x"), lambda: [].pop(), lambda: {}["k"], lambda: (_ for _ in ()).throw(ValueError())):
+    try:
+        make()
+    except Exception as e:
+        print(repr(e), copy.deepcopy(e).args, repr(pickle.loads(pickle.dumps(e))))
+try:
+    raise Bad(7)
+except Bad as e:
+    print(vars(e), e.__dict__, dir(e) == dir(Bad(1)))
+    again = copy.deepcopy(e)
+    print(vars(again), again.args)
+def f(x):
+    try:
+        return int(x)
+    except ValueError as e:
+        e.args = (f"{x}: {e.args[0]}",)
+        raise
+f("seven")

@@ -148,7 +148,7 @@ def error_chunks(e):
     for x in reversed(chain):
         line = rt.describe_exception(x).split("\n")[0]
         i = text.find("\n" + line, at) + 1
-        ev = getattr(x, "__hc__", None)
+        ev = rt.held(x)[0]
         if i <= 0 or ev is None:
             continue
         end = text.find("\nDuring handling of", i)
