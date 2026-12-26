@@ -472,6 +472,9 @@ function mount(root, data, options = {}) {
     return { text: T.source(nd).replace(/\s+/g, " "), tail: `${T.wasBool(c) ? "was" : "counted as"} ${T.text(c)}` };
   }
 
+  // An error and its message. Of a long one, as pytest makes them, the first line.
+  const said = (e) => T.show(e, 200).replace(/\n[^]*/, " …");
+
   function under(step, i, picked = -1) {
     // The conditions a step ran under, leaving out the one the trail is about to go through.
     const seen = new Set(S.steps.filter((s) => s.because).map((s) => s.path[0].e));
@@ -619,12 +622,12 @@ function mount(root, data, options = {}) {
     } else if (k === "str" && T.p[step.path[0].e][0] >= 0 && T.k[T.p[step.path[0].e][0]] === "exc" && ["sub", "attr", "call", "op"].includes(nd.kind)) {
       const x = T.p[step.path[0].e][0]; // its message, as a test runner shows it
       const w = values(step, i, x);
-      li.append(h("code", { class: "vals" }, ...(w.any ? w.el.childNodes : [T.source(nd)]), h("i", {}, " raised "), h("mark", { class: "why" }, T.show(x, 200))));
+      li.append(h("code", { class: "vals" }, ...(w.any ? w.el.childNodes : [T.source(nd)]), h("i", {}, " raised "), h("mark", { class: "why" }, said(x))));
     } else if (k === "exc") {
       const w = v.any ? v.el : h("code", { class: "vals" }, T.source(nd));
       // Right after "ran because X was caught", X need not be said again.
       const again = S.steps[i - 1]?.because;
-      if (!again) w.append(h("i", {}, " raised "), h("mark", { class: "why" }, T.show(step.path[0].e, 200)));
+      if (!again) w.append(h("i", {}, " raised "), h("mark", { class: "why" }, said(step.path[0].e)));
       if (!again || w.textContent !== code) li.append(w);
     } else if (nd.kind === "sub" || nd.kind === "attr") {
       const e = step.path[0].e;
@@ -652,14 +655,12 @@ function mount(root, data, options = {}) {
       else li.append(h("p", { class: "because" }, words, ", because ", ...said.flatMap((s, j) => (j ? [" and ", ...s] : s))));
     }
     let nothing = false;
-    for (const [j, { e, made: here }] of step.path.entries()) {
+    for (const [j, { e }] of step.path.entries()) {
       const key = T.x[e] && T.x[e].absent ? T.asked(e)[1] : -1;
       if (key >= 0) {
         const attr = T.node(e).label === "getattr";
         li.append(h("p", { class: "note" }, attr ? "It has no " : "There is no ", chip(key, "", () => turn(i, key), T.show(key)), attr ? "" : T.x[e].gone ? " in it any more" : " in it", T.x[e].absent === 1 ? "." : [", but there is ", h("code", {}, T.x[e].absent), "."]));
       }
-      const said = T.written(e, here);
-      if (said >= 0) li.append(h("p", { class: "note" }, h("code", {}, T.show(said)), ` is written on ${where(T.node(said)).replace(/^Line/, "line")}: `, h("code", {}, T.brief(T.nodes[T.node(said).stmt]))));
       const made = T.k[e] === "sub" ? T.s[e] : -1;
       if (made >= 0 && T.k[made] === "default" && T.n[made] === T.n[e] && T.p[e][1] >= 0) li.append(h("p", { class: "note" }, "There was no ", chip(T.p[e][1], "", () => turn(i, T.p[e][1]), T.show(T.p[e][1])), " in it, so that was made.")); // defaultdict
       const used = T.used(e, j ? step.path[j - 1].e : step.came);
@@ -677,7 +678,14 @@ function mount(root, data, options = {}) {
       const what = T.x[mut.e] && T.x[mut.e].foreign ? "changes to it" : "changes of its size";
       if (n > 1) li.append(h("p", { class: "note" }, `The last of ${n} ${what} by then, on ${lines.size > 1 ? "lines" : "line"} ${[...lines.keys()].sort((a, b) => a - b).join(", ")}.`));
     }
-    for (const q of T.inner(step)) {
+    const written = new Map(step.path.map(({ e, made }) => [e, T.written(e, made)]).filter(([, q]) => q >= 0));
+    const inner = T.inner(step);
+    for (const q of [...inner, ...[...written.keys()].filter((q) => !inner.includes(q))]) {
+      if (written.has(q)) {
+        const there = T.node(written.get(q));
+        li.append(h("p", { class: "note" }, h("code", {}, T.show(written.get(q))), ` is written on ${where(there).replace(/^Line/, "line")}: `, h("code", {}, T.brief(T.nodes[there.stmt]))));
+        continue;
+      }
       const v = values(step, i, q);
       v.el.append(h("i", {}, " gave "), chip(q, "", () => turn(i, q), T.show(q, 50)));
       li.append(v.el);

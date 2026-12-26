@@ -58,7 +58,7 @@ print(found)
 
 A plain trace of `False` leads to line 1 and says nothing. So whenever a branch is not taken, every variable that it would have assigned, and every item like `state["name"]`, gets a note: *kept, because this test was false*. The trail for `False` goes through the comparisons. `break`, `continue` and the end of a loop leave the same kind of note.
 
-A comprehension or a generator remembers the tests that kept something out. If nothing at all came through, the answer names them.
+A comprehension or a generator remembers the tests that kept something out. If nothing at all came through, the answer names them. If there was nothing to go through to begin with, it goes on to why that was empty.
 
 It works for output too. If a loop looks for something, and `return -1` or an `else` comes after it, the answer says that the loop came to its end, how many rounds that took, and which test did not stop it. What follows an `assert` depends on the assert. The `None` of a function that came to its end without a `return` depends on the tests that it passed on the way.
 
@@ -78,14 +78,14 @@ The full set of causes of a value is a graph, often a large one. The page lights
 
 * a value over a literal, or over something made from literals alone, like `Decimal("0.01")`,
 * what was added over the total so far, unless nothing was added,
-* of a sum, the largest part,
+* of `sum()`, the largest part, and of `0 + x`, the `x`,
 * of a product that is zero, the factor that is zero,
 * the divisor in a division by zero, the key in a `KeyError`,
 * for a key that is not there any more, the line that took it out,
 * for a list as a whole or its length, the last thing that changed it,
 * for a count, the thing that was counted.
 
-When it arrives at a literal, it goes on through whatever chose that literal: the condition, the key or index into a table, the other argument of `min`, the exception that was caught. These are guesses about what you want to know. Every other value in a step can be clicked, and the trail goes that way instead.
+When it arrives at a literal, it goes on through whatever chose that literal: the condition, the key or index into a table, the other argument of `min`, the exception that was caught. If the literal is written on another line, as in a table of prices, the answer says where. These are guesses about what you want to know. Every other value in a step can be clicked, and the trail goes that way instead.
 
 ## Memory
 

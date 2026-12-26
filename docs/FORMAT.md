@@ -26,7 +26,7 @@ The columns of `events`, by letter. An event is referred to by its index, -1 mea
 | `s` | the event that this value was copied from unchanged, or -1 |
 | `v`, `t` | the value, an index into `texts`; `t` is 1 if it is a string, and 0 if the text is the value written out |
 | `c` | the event it happened under: a test, a loop round, a call |
-| `x` | for text, its parts `[start, end, event, offset]`, with offset -1 where a value was written out as a whole. For something read, `{"in": [source, start, end]}`. For a loop round, `{"i": number}`. For `sum` and the like, `{"el": events}`. For a parameter that the call did not give, `{"default": 1}`. For an attribute that belongs to the class, `{"class": 1}`. For a key that was not found, `{"absent": a similar key or 1}`, with `"gone": 1` if the first event of `w` took it out |
+| `x` | for text, its parts `[start, end, event, offset]`, with offset -1 where a value was written out as a whole. For something read, `{"in": [source, start, end]}`. For a loop round, `{"i": number}`. For `sum` and the like, `{"el": events}`. For a parameter that the call did not give, `{"default": 1}`, and for an empty `*args` or `**kw`, `{"rest": 1}`. For something read from a list or a dict that had changed since the event of its name, `{"stale": 1}`. For an attribute that belongs to the class, `{"class": 1}`. For a key that was not found, `{"absent": a similar key or 1}`, with `"gone": 1` if the first event of `w` took it out |
 | `e` | for tuples, the events of the elements |
 | `w` | events that mattered in a weaker sense: what is in a container that was looked at, values that `max` passed over, earlier rounds of a loop that could have ended it |
 
@@ -43,6 +43,6 @@ Most kinds are named after the piece of source they come from (`op`, `call`, `su
 | `used` | the end of the loop that had gone through an iterator before |
 | `callback` | a call of a function that was given to another one, such as the `key` of `sorted` |
 | `yield`, `fed` | a value that a generator gave; the same when it went to a function that is not recorded, with the one before it as second operand |
-| `drop` | the tests in a generator that kept something back |
+| `drop` | the tests in a generator that kept something back, with -1 after those that came before something it gave |
 | `fell` | the `None` of a function that came to its end without a `return` |
 | `end`, `caught`, `exc` | a loop that ran out; an exception that was caught; an exception where it was raised |

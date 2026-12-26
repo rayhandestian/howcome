@@ -4,9 +4,11 @@
 
 const STILL = new Set(["set", "now", "kept", "default"]); // a constant that was only given a name is still one
 const CHOOSERS = new Set(["max", "min", "heappop", "heapreplace", "heappushpop", "popitem", "choice", "nlargest", "nsmallest", "popleft"]);
-const COPIES = new Set(["alias", "shape", "now", "set", "param", "ret", "iter", "put", "sorted", "kept", "field", "yield", "caught", "default", "await"]);
+const COPIES = new Set(["alias", "twin", "inside", "shape", "now", "set", "param", "ret", "iter", "put", "sorted", "kept", "field", "yield", "caught", "default", "await"]);
 const PLAIN_CALLS = new Set("len strip lstrip rstrip upper lower title split join replace str int float bool repr abs round sum min max sorted set list dict tuple frozenset deque defaultdict OrderedDict Counter".split(" "));
 const EMPTY = new Set("set list dict tuple frozenset deque defaultdict OrderedDict Counter str int float bool bytes".split(" "));
+const PARTS = new Set(["sum", "count", "index", "prod", "fsum"]); // calls that are about certain elements
+const COMPS = ["listcomp", "setcomp", "dictcomp"];
 const NOT_CODE = new Set(["def", "import", "lost", "const"]);
 
 // Positions in a trace count characters, as Python does. To JavaScript an emoji is two. So in here each of
@@ -41,6 +43,7 @@ class Trace {
     this.v = c.v;
     this.k = c.k.map((i) => d.kinds[i]);
     this.size = c.n.length;
+    this.base = new Map(); // what a note is about that something was not changed, where that is an element
     this.nodes = d.nodes.map((a, id) => ({
       id, file: a[0], kind: a[1], l0: a[2], c0: a[3], l1: a[4], c1: a[5], label: a[6] || "", ch: a[7], stmt: a[8], op: single(a[9] || ""),
     }));
@@ -339,15 +342,21 @@ class Trace {
   }
 
   // Where to go from a value that was made here: {e, a, b, because}, or null.
-  onward(e) {
+  // `by` is the event that the trail came from.
+  onward(e, by = -1) {
     const k = this.k[e];
     const to = (q, more) => ({ e: q, a: 0, b: Infinity, ...more });
     const count = this.counted(e);
     if (count) return count;
     const w = (this.w[e] || []).filter((q) => q >= 0);
-    if (w.some((q) => this.k[q] === "used")) return null;
-    const left = this.sieve(e);
+    if (this.used(e, by) >= 0) return null;
+    const [left] = this.sieve(e);
     if (left.length) return this.onward(left.at(-1)); // what is not there has no trail, but the test that kept it out has
+    if (COMPS.includes(k) && this.isEmpty(e)) {
+      // There was nothing to go through; why?
+      const q = w.find((q) => this.k[q] === "mut") ?? w.find((q) => this.noneIn(q));
+      return q === undefined ? null : to(q);
+    }
     if (k === "mut") {
       // A container grew or shrank: why, or with what.
       if (this.isCondition(this.c[e])) return to(this.c[e], { because: true, of: e });
@@ -356,21 +365,21 @@ class Trace {
     }
     if (k === "end") {
       // A loop ran out. If it could have been left early, what kept that from happening?
-      const t = w.find((q) => this.k[q] === "test");
-      if (t !== undefined && this.isCondition(t)) return to(t, { because: true, of: e });
+      const t = w.find((q) => ["test", "end", "caught"].includes(this.k[q]) && this.isCondition(q));
+      if (t !== undefined) return to(t, { because: true, of: e });
       const m = w.find((q) => this.k[q] === "mut");
       if (m !== undefined) return to(m);
     }
     const nd = this.node(e);
     if (this.x[e] && this.x[e].gone) return to(w[0]); // what took it out
     if (this.x[e] && this.x[e].absent && this.p[e].length > 1) {
-      let [q, key] = this.p[e];
+      let [q, key] = this.asked(e);
       if (key >= 0 && this.k[key] !== "const") return to(key);
       while (q >= 0 && ["now", "kept"].includes(this.k[q])) q = this.s[q]; // where did it get what it has?
       return q >= 0 && !["const", "def", "import"].includes(this.k[q]) ? to(q) : null;
     }
     if (k === "exc") {
-      const q = w.find((q) => this.k[q] === "callback");
+      const q = w.find((q) => this.k[q] === "callback" || this.k[q] === "exc");
       if (q !== undefined) return to(q);
     }
     const sized = (k === "call" && (nd.label === "len" || nd.label === "bool")) || (k === "op" && (nd.label === "in" || nd.label === "not in" || nd.label === "not ")) || k === "test";
@@ -378,7 +387,18 @@ class Trace {
       const key = k === "op" && this.text(e) === { in: "True", "not in": "False" }[nd.label] ? w.find((q) => !["mut", "whole", "fed"].includes(this.k[q])) : undefined;
       if (key !== undefined) return to(key);
       const m = w.find((q) => this.k[q] === "mut");
+      if (m === undefined && k === "op" && ["in", "not in"].includes(nd.label) && this.p[e][1] >= 0) {
+        // It is not in there.
+        const out = this.leftOut(...this.p[e].slice(0, 2));
+        return out >= 0 ? to(out, { because: true, out: true, of: this.p[e][1] }) : to(this.p[e][1]);
+      }
       if (m !== undefined) return to(m);
+    }
+    if (k === "op" && ["is", "is not"].includes(nd.label)) {
+      // Where the object came from, not what happened to it.
+      let q = this.p[e].find((q) => q >= 0 && !["const", "def", "import"].includes(this.k[q])) ?? -1;
+      while (q >= 0 && (this.k[q] === "now" || COPIES.has(this.k[q]) || ["sub", "attr"].includes(this.k[q])) && this.s[q] >= 0) q = this.s[q];
+      return q >= 0 ? to(q) : null;
     }
     if (k === "op") {
       // A comparison that a method of the program answered.
@@ -400,19 +420,51 @@ class Trace {
     return q === null ? null : to(q);
   }
 
+  // The event of what went through all of e before `by` did, or -1.
+  used(e, by) {
+    return (this.w[e] || []).find((q) => q >= 0 && this.k[q] === "used" && (by < 0 || q < by)) ?? -1;
+  }
+
+  // Of d[key], d.get(key) and getattr(o, name): what was asked, and for what.
+  asked(e) {
+    return this.k[e] === "call" && this.node(e).label === "getattr" && this.p[e].length > 2 ? this.p[e].slice(1, 3) : this.p[e].slice(0, 2);
+  }
+
+  // Whether nothing is in it, as far as one can see.
+  noneIn(q) {
+    return !["used", "drop"].includes(this.k[q]) && (this.isEmpty(q) || (this.t[q] === 0 && /^(<|dict_|odict_|range\()/.test(this.text(q))));
+  }
+
+  // The test in a comprehension that kept something out that was looked for, or -1.
+  leftOut(key, q) {
+    for (let i = 0; i < 60 && q >= 0 && !COMPS.includes(this.k[q]); i++) q = this.s[q];
+    if (q < 0 || key < 0) return -1;
+    const same = (r) => r >= 0 && this.v[r] === this.v[key] && this.t[r] === this.t[key];
+    for (const t of this.w[q] || []) {
+      if (t < 0 || this.k[t] !== "test") continue;
+      let c = t;
+      while (c >= 0 && this.k[c] === "test") c = this.c[c];
+      let r = c >= 0 && this.k[c] === "iter" ? c : -1;
+      for (let i = 0; i < 20 && r >= 0; i++, r = this.s[r]) if (same(r) || (this.e[r] || []).some(same)) return t;
+    }
+    return -1;
+  }
+
   // The operand to look at next when a value was computed from several.
   choice(e, w = []) {
-    const ops = [...this.p[e]].map((q, i) => ({ q, i })).filter((o) => o.q >= 0);
+    let ops = [...this.p[e]].map((q, i) => ({ q, i })).filter((o) => o.q >= 0);
     const x = this.x[e];
     const k = this.k[e];
     if (x && x.el) for (const q of x.el) if (q >= 0) ops.push({ q, i: 99 });
     if (k !== "whole") for (const q of w) if (this.k[q] === "whole" || this.k[q] === "fed") ops.push({ q, i: 98 });
     if (!ops.length) return null;
     if (k === "call" && ["any", "all"].includes(this.node(e).label) && x && x.el && x.el.length) return x.el.at(-1); // the one that decided it
+    if (k === "call" && this.node(e).label === "sum" && x && x.el && x.el.length > 1 && this.p[e].length > 1 && x.el.every((q) => q >= 0 && this.isLiteral(q) && this.v[q] === this.v[x.el[0]])) return this.p[e][1]; // sum(1 for ...) counts
     if (k === "whole") {
       const m = ops.findLast((o) => this.k[o.q] === "mut") ?? w.map((q) => ({ q })).find((o) => this.k[o.q] === "mut");
       if (m) return m.q;
     }
+    if (k === "exc" && this.node(e).label.startsWith("assert") && ops.some((o) => o.i > 0 && o.i < 90)) ops = ops.filter((o) => o.i > 0 && o.i < 90); // self.assertTrue(x) is about x
     const error = k === "exc" ? this.text(e) : "";
     const sign = k === "aug" ? this.node(e).op : this.node(e).label;
     const blame = !["eval", "exec"].includes(sign) && (this.node(e).kind === "call" ? /^(Key|Index)Error/ : /^(ZeroDivision|Key|Index)Error/).test(error);
@@ -426,10 +478,14 @@ class Trace {
       else if (this.isConstant(q)) s -= 7;
       if (this.node(e).kind === "aug") {
         if (i === 0) s -= 4;
-        else if (this.node(e).op === "+" && number(t) === 0) s -= 6; // it added nothing
+        else if (this.node(e).op === "+" && number(t) === 0 && number(this.text(this.p[e][0])) !== 0) s -= 6; // it added nothing
       }
-      if (this.sameLoop(e, q)) s -= 3;
-      if ((/^[-\d.]+$/.test(plain(this.text(e))) && /^-?[\d.]+(e[-+]?\d+)?$/.test(plain(t))) || (i === 99 && (sign === "sum" || sign === "count"))) s += 2;
+      if (k === "op" && sign === "+" && number(t) === 0 && this.p[e].some((r) => r !== q && r >= 0 && number(this.text(r)) !== 0)) s -= 6;
+      if (this.sameLoop(e, q)) s -= s > -7 ? 3 : 0.5;
+      else if (this.k[q] === "call" && this.x[q] && this.x[q].absent && k === "op") s -= 3 + (i === 0 ? 1 : 0); // the 0 in d.get(name, 0) + x
+      if (this.k[q] === "param" && this.node(q).label === "self") s -= 6;
+      if (/^[-\d.]+$/.test(plain(this.text(e))) && /^-?[\d.]+(e[-+]?\d+)?$/.test(plain(t))) s += 2;
+      if (i === 99 && PARTS.has(sign)) s += 12;
       if (nothing && number(t) === 0) s += 20; // times zero is zero, whatever the rest was
       else if (i === 99) s += number(t) === 0 ? -6 : Math.min(1, Math.log10(1 + Math.abs(number(t) || 0)) / 20); // of a sum, the largest
       if (this.k[q] === "whole" || this.k[q] === "fed") s += 1;
@@ -556,9 +612,9 @@ class Trace {
   }
 
   // Why a condition is told: how: left, again, out, end, picked or ran, and the event of what it decided about.
-  reason(step) {
+  reason(step, before) {
     const c = step.path[0].e;
-    const how = step.left ? (this.node(step.of).kind !== "after" || this.node(c).kind === "while" || this.k[c] === "end" ? "left" : "out") : step.of >= 0 && this.k[step.of] === "end" ? "end" : step.of >= 0 && this.k[step.of] === "fell" ? "fell" : ["test", "call"].includes(this.node(c).kind) ? "picked" : "ran";
+    const how = step.left ? (this.node(step.of).kind !== "after" || this.node(c).kind === "while" || this.k[c] === "end" ? "left" : "out") : step.path[0].out ? "absent" : step.of >= 0 && this.k[step.of] === "end" ? "end" : step.of >= 0 && this.k[step.of] === "fell" ? "fell" : ["test", "call"].includes(this.node(c).kind) ? (before && this.sieved(before) ? "fell" : "picked") : "ran";
     return { how, of: step.of >= 0 ? this.main(step.of) : -1 };
   }
 
@@ -582,6 +638,11 @@ class Trace {
     let cur = { e, a, b };
     let guard = -1, left = false, of = -1, weak = false;
     while (cur && out.length < max) {
+      if (this.k[cur.e] === "kept" && (this.node(cur.e).op || this.p[cur.e].length)) {
+        cur = { ...cur, e: this.s[cur.e] }; // about something in it, and not about itself
+        continue;
+      }
+      const came = out.length ? out.at(-1).e : -1;
       const key = cur.e + ":" + cur.a;
       if (been.has(key)) break;
       been.add(key);
@@ -592,16 +653,27 @@ class Trace {
           guard = c;
           of = cur.e;
           left = true;
-          weak = this.node(cur.e).kind === "after" && this.node(c).kind === "while"; // that a loop was over is the least of reasons
+          weak = this.node(cur.e).kind === "after"; // that a loop was over, or left, is the least of reasons
         }
-      } else if (k !== "iter" && !this.isBlank(cur.e) && !(left && COPIES.has(k))) {
+      } else if (k !== "iter" && !this.isBlank(cur.e) && !(left && COPIES.has(k)) && !(k === "param" && this.byDefault(cur.e))) {
         guard = this.isCondition(this.c[cur.e]) && !this.asserts(this.c[cur.e]) ? this.c[cur.e] : -1;
         of = cur.e;
         left = false;
       }
       const nxt = this.back(cur.e, cur.a, cur.b);
       // SHADES[i], with SHADES a literal: what matters is i.
-      const by = nxt && this.isLiteral(nxt.e) ? this.picker(cur.e) : -1;
+      const literal = nxt && this.isLiteral(nxt.e);
+      const asked = this.x[cur.e] && this.x[cur.e].absent;
+      if ((literal && (asked || this.sieve(cur.e)[0].length)) || (nxt && asked && this.isBlank(nxt.e))) {
+        // It was the default.
+        const next = this.onward(cur.e, came);
+        if (next) {
+          out.push({ ...cur, made: true });
+          cur = next;
+          continue;
+        }
+      }
+      const by = literal ? this.picker(cur.e) : -1;
       if (by >= 0) {
         out.push({ ...cur, made: true });
         cur = { e: by, a: 0, b: Infinity };
@@ -614,9 +686,10 @@ class Trace {
         for (const z of this.passed(cur.e, nxt.e)) {
           out.push({ e: z, a: 0, b: Infinity, made: false });
           const c = this.c[z];
+          this.base.set(z, nxt.e);
           if ((!left || weak) && this.stops(c)) {
             [guard, left, of] = [c, true, z];
-            weak = this.node(z).kind === "after" && this.node(c).kind === "while";
+            weak = this.node(z).kind === "after";
           }
         }
         if (guard < 0 && this.isBlank(nxt.e)) {
@@ -628,12 +701,12 @@ class Trace {
       }
       out.push({ ...cur, made: true });
       if (k === "input") break;
-      const next = this.onward(cur.e);
+      const next = this.onward(cur.e, came);
       // What could have changed a container since.
-      if (next && this.k[next.e] === "mut") for (const q of this.p[cur.e]) for (const z of this.since(q, next.e)) out.push({ e: z, a: 0, b: Infinity, made: false });
+      if (next && this.k[next.e] === "mut") for (const q of this.p[cur.e]) for (const z of this.since(q, next.e)) this.base.set(z, next.e), out.push({ e: z, a: 0, b: Infinity, made: false });
       if (next) cur = next;
       else if (guard >= 0) {
-        cur = { e: guard, a: 0, b: Infinity, because: true, left, of };
+        cur = { e: guard, a: 0, b: Infinity, because: of >= 0, left: of >= 0 && left, of };
         guard = -1;
         left = false;
       } else cur = null;
@@ -655,11 +728,13 @@ class Trace {
 
   // The condition over a literal q that got into e by way of a call or a container, and what it decided about.
   over(e, q) {
-    let d = -1;
+    let d = -1, via = -1;
     if (this.k[e] === "param") d = this.c[e];
     else if (!this.p[e].includes(q) || this.k[e] === "set") {
       for (let o of [...(this.w[e] || []).slice(0, 1), ...this.p[e]]) {
+        via = -1;
         for (let i = 0; i < 60 && o >= 0; i++) {
+          if (this.k[o] === "ifexp" || this.k[o] === "bool") via = this.picker(o);
           if (["tuple", "list", "dict"].includes(this.k[o]) && (this.p[o].includes(q) || (this.e[o] || []).includes(q))) {
             d = o;
             break;
@@ -670,15 +745,21 @@ class Trace {
       }
     }
     if (d < 0) return [-1, -1];
+    if (via >= 0) return [via, -1]; // return a, b if c else (None, None)
     if (this.k[d] !== "called" && this.c[d] >= 0 && this.k[this.c[d]] === "called" && this.n[this.c[d]] === this.n[d]) d = this.c[d]; // the *args of a call
     const c = this.c[d];
     return this.isCondition(c) && !this.asserts(c) ? [c, d] : [-1, -1];
   }
 
-  // Whether the statement that did not change something here had changed it before, as one of these steps says.
-  again(steps, z) {
-    const nz = this.node(z);
-    return steps.some((s) => ((st) => st.file === nz.file && st.l0 === nz.l0 && st.c0 === nz.c0)(this.nodes[s.stmt]));
+  // Whether the statement that did not change something here had changed it before.
+  again(z) {
+    const at = (a, b) => a.file === b.file && a.l0 === b.l0 && a.c0 === b.c0;
+    let q = this.base.get(z) ?? this.s[z];
+    for (let i = 0; i < 1000 && q >= 0; i++, q = this.s[q]) {
+      if (this.k[q] === "now" && this.w[q] && this.w[q][0] >= 0) q = this.w[q][0];
+      if (this.k[q] !== "kept" && this.k[q] !== "now") return at(this.nodes[this.node(q).stmt], this.node(z));
+    }
+    return false;
   }
 
   // The notes that a container could have been changed after m, latest first.
@@ -702,11 +783,13 @@ class Trace {
   picker(e) {
     const k = this.k[e];
     const ps = this.parts(e);
-    if (k === "call" && this.x[e] && this.x[e].absent && this.p[e].length > 1) {
-      // A key that was not there.
-      const q = this.x[e].gone ? this.w[e][0] : this.p[e][1];
+    if ((k === "sub" || (k === "call" && this.node(e).label === "get")) && !ps && this.s[e] >= 0 && this.k[this.s[e]] === "const" && this.p[e].length > 1) {
+      // {1: "gold", 2: "silver"}[place], unless place goes through all of them.
+      const q = this.p[e][1];
+      for (let o = q; o >= 0 && COPIES.has(this.k[o]); o = this.s[o]) if (this.k[o] === "iter") return -1;
       return q >= 0 && this.k[q] !== "const" ? q : -1;
     }
+    if (k === "call" && ["min", "max"].includes(this.node(e).label) && this.s[e] >= 0) return this.p[e].slice(1).find((q) => q >= 0 && q !== this.s[e] && !this.isConstant(q)) ?? -1; // min(x, 60)
     if (k === "op" && this.node(e).label === "*" && ps && ps.length) {
       // "-" * n
       const q = this.p[e][ps[0][2] === this.p[e][0] ? 1 : 0];
@@ -744,26 +827,27 @@ class Trace {
   // The path cut into steps, one per statement that ran.
   steps(path) {
     const out = [];
-    let kept = [], later = false;
-    for (const p of path) {
+    let kept = [], held = [], later = false;
+    for (const [i, p] of path.entries()) {
       const k = this.k[p.e];
       const nd = this.node(p.e);
       const last = out[out.length - 1];
       if (p.carried) {
-        [kept, later] = [[], true]; // it was changed again after what comes next
+        [kept, held, later] = [[], [], true]; // it was changed again after what comes next
         continue;
       }
-      if (k === "now" && last) continue;
+      if (last && (k === "now" || (k === "shape" && nd.stmt !== last.stmt))) continue;
       if (k === "param" && nd.label === "self") continue;
       if (k === "kept") {
         const c = this.c[p.e];
         if (!later && (this.k[c] === "end" ? this.text(c) === "0" : nd.kind !== "after" || (this.k[c] === "test" && this.node(c).kind !== "while"))) kept.push(p.e);
+        if (!later) held.push(p.e);
         continue;
       }
       const start = (kind) => {
-        out.push({ kind, stmt: nd.stmt, root: this.main(p.e), path: [p], because: !!p.because, left: !!p.left, of: p.of ?? -1 });
+        out.push({ kind, stmt: nd.stmt, root: this.main(p.e), path: [p], because: !!p.because, left: !!p.left, of: p.of ?? -1, held, came: i ? path[i - 1].e : -1 });
         if (kept.length) out[out.length - 1].kept = kept;
-        [kept, later] = [[], false];
+        [kept, held, later] = [[], [], false];
       };
       if (last && last.kind === "param" && this.byDefault(last.path[0].e) && this.plainDefault(p.e)) last.path.push(p); // which has been said
       else if (k === "input") {
@@ -779,11 +863,39 @@ class Trace {
   }
 
   plainDefault(e) {
-    return ["const", "alias"].includes(this.k[e]) || this.isConstant(e) || (["list", "dict", "set"].includes(this.k[e]) && !this.p[e].length);
+    return ["const", "alias"].includes(this.k[e]) || this.isConstant(e) || (["list", "dict", "set", "tuple"].includes(this.k[e]) && !this.p[e].length);
   }
 
   byDefault(e) {
-    return !!(this.x[e] && this.x[e].default);
+    return !!(this.x[e] && (this.x[e].default || this.x[e].rest));
+  }
+
+  // What the statement of e hung on when it ran, such as the round of a loop. It tells one run from another.
+  turn(e) {
+    const st = this.node(e).stmt;
+    let c = this.c[e];
+    for (let i = 0; i < 50 && c >= 0 && this.node(c).stmt === st; i++) c = this.c[c];
+    return c;
+  }
+
+  // The literal that was picked by a key, where that is written in another statement than e. Or -1.
+  written(e, made) {
+    let q = this.s[e];
+    if (!made || this.picker(e) < 0 || !this.isLiteral(q)) return -1;
+    while (this.k[q] !== "const") q = this.s[q];
+    return this.node(q).l0 && this.node(q).stmt !== this.node(e).stmt ? q : -1;
+  }
+
+  // The test that ended a loop early, after the last chance to change something had been passed over. Or -1.
+  broke(before, step) {
+    if (!step.because || !step.left) return -1;
+    const of = this.node(step.of);
+    for (const z of before.flatMap((t) => t.held)) {
+      if (z === step.of) break;
+      const nd = this.node(z), c = this.c[z];
+      if (nd.kind === "after" && nd.l0 === of.l0 && nd.file === of.file && c >= 0 && this.k[c] === "test" && this.node(c).kind !== "while" && c !== step.path[0].e) return c;
+    }
+    return -1;
   }
 
   // Long stretches that go round and round in the same few statements: [[first, last]], to be folded.
@@ -794,9 +906,11 @@ class Trace {
       let j = i;
       while (j < steps.length && steps[j].kind !== "input" && (seen.has(steps[j].stmt) || seen.size < 5)) seen.add(steps[j++].stmt);
       while (j > i && steps.slice(i, j).filter((s) => s.stmt === steps[j - 1].stmt).length < 2) j--;
-      const kinds = new Set(steps.slice(i, j).map((s) => s.stmt)).size;
-      if (j - i >= 8 && j - i >= 4 * kinds) {
-        out.push([i, j - 1]);
+      let a = i;
+      while (a < j && steps.slice(a, j).filter((s) => s.stmt === steps[a].stmt).length < 2) a++;
+      const kinds = new Set(steps.slice(a, j).map((s) => s.stmt)).size;
+      if (j - a >= 8 && j - a >= 4 * kinds) {
+        out.push([a, j - 1]);
         i = j;
       } else i++;
     }
@@ -818,6 +932,8 @@ class Trace {
     const nq = this.node(q);
     if (step.root === q || nq.label.startsWith("@py")) return true; // pytest makes several statements of an assert
     if (["aug", "set", "ret", "iter", "test"].includes(this.k[q]) && nq.stmt === nq.id) return false;
+    const a = this.turn(step.root), b = this.turn(q);
+    if (a >= 0 && b >= 0 && a !== b && this.k[q] !== "iter") return false; // a, b = b, a + b in the round before
     return this.k[q] === "str" || !step.path.some((p) => this.n[p.e] === nq.id && this.k[p.e] === this.k[q]);
   }
 
@@ -836,7 +952,8 @@ class Trace {
       else out.push({ text: t });
     };
     const chip = (q, src) => out.push({ e: q, text: this.show(q), name: src });
-    const walk = (q, depth) => {
+    // With `name`, what is changed is shown by its name and not by its value, but its index is filled in.
+    const walk = (q, depth, name = false) => {
       const nd = this.node(q);
       walked.add(q);
       const kids = [];
@@ -846,8 +963,8 @@ class Trace {
         if (r === undefined || !cn || !cn.l0) return;
         kids.push([cn, r]);
       });
-      // The object whose attribute or item is set reads better by its name.
-      if (this.k[q] === "set" && kids.length > 1) kids[1][1] = -1;
+      const old = this.x[q] && this.x[q].stale; // it had changed since it got its name
+      const named = (name || old) && kids.length ? kids[0][0] : this.k[q] === "set" && kids.length > 1 ? kids[1][0] : null;
       kids.sort((a, b) => a[0].l0 - b[0].l0 || a[0].c0 - b[0].c0);
       let at = [nd.l0, nd.c0];
       for (const [cn, r] of kids) {
@@ -864,7 +981,10 @@ class Trace {
         }
         const minus = nd.kind === "op" && ((nd.label === "**" && cn.id === nd.ch[0]) || (nd.label === "-" && nd.ch.length === 1)) && this.text(r).startsWith("-") && !before.endsWith("(");
         if (minus) put("(");
-        if (r < 0) put(src);
+        if (cn === named) {
+          if (r >= 0 && this.k[r] === "sub" && this.n[r] === cn.id && this.aligned(r) && depth < 6) walk(r, depth + 1, true);
+          else put(src);
+        } else if (r < 0) put(src);
         else if (this.k[r] === "const") put(src);
         else if (this.n[r] === (star ?? cn).id && depth < 6 && (INLINE.has(this.k[r]) || nd.kind === "raise")) walk(r, depth + 1);
         else if (["def", "import", "gen"].includes(this.k[r]) || (cn.kind === "genexp" && this.text(r) === "<generator>")) put(src);
@@ -876,7 +996,8 @@ class Trace {
       put(between(lines, at, [nd.l1, nd.c1]));
     };
     walk(e, 0);
-    for (const p of out) if (p.e === undefined) p.text = p.text.replace(/\s*\n\s*/g, " ");
+    const held = { quote: "" };
+    if (out.some((p) => p.e === undefined && p.text.includes("\n"))) for (const p of out) if (p.e === undefined) p.text = flat(p.text, held);
     return out;
   }
 
@@ -884,7 +1005,7 @@ class Trace {
   brief(st) {
     const src = ["const", "name"].includes(st.kind) && st.l0 ? this.files[st.file].lines[st.l0 - 1].trim() : this.source(st); // as in a decorator
     const lines = src.split("\n");
-    const code = lines.length > 5 ? lines[0] + " …" : src.replace(/\s*\n\s*/g, " ");
+    const code = lines.length > 5 ? lines[0] + " …" : flat(src);
     return code.length > 160 ? code.slice(0, 158) + " …" : code;
   }
 
@@ -897,30 +1018,46 @@ class Trace {
     return -1;
   }
 
-  // The test that let nothing through, if that is why something in this step came out empty, and how often.
+  // The tests that let nothing through, if that is why something in this step came out empty:
+  // [[test, how often, whether it was also something else that counts as False]], and whether something had
+  // got through before.
   sieved(step) {
     for (const { e } of step.path) {
-      const left = this.sieve(e);
-      if (left.length) return [left.at(-1), left.filter((r) => this.alike(r, left.at(-1))).length];
+      const [left, more] = this.sieve(e);
+      if (!left.length) continue;
+      const out = [];
+      for (const t of [...left].reverse()) {
+        if (out.length >= 3 || out.some((o) => this.n[o[0]] === this.n[t])) continue;
+        const same = left.filter((r) => this.n[r] === this.n[t]);
+        out.push([t, same.length, !same.every((r) => this.alike(r, t))]);
+      }
+      return [out, more];
     }
     return null;
   }
 
-  // The tests that let nothing through, if that is why e is empty.
+  // The tests that let nothing through, if that is why e is empty, and whether something had got through before.
   sieve(e) {
     const empty = this.isEmpty(e);
-    for (const q of [e, ...this.p[e]]) {
-      const w = q >= 0 ? (this.w[q] || []).filter((r) => r >= 0) : [];
-      let left = [];
-      if (["listcomp", "setcomp", "dictcomp"].includes(this.k[q])) {
-        if (this.isEmpty(q)) left = w.filter((r) => this.k[r] === "test");
-      } else {
-        const d = w.find((r) => this.k[r] === "drop");
-        if (empty && d !== undefined) left = this.p[d].filter((r) => r >= 0 && this.k[r] === "test");
+    for (let [i, q] of [e, ...this.p[e]].entries()) {
+      if (q < 0) continue;
+      if (COMPS.includes(this.k[q])) {
+        const left = this.isEmpty(q) ? (this.w[q] || []).filter((r) => r >= 0 && this.k[r] === "test") : [];
+        if (left.length) return [left, false];
+        continue;
       }
-      if (left.length) return left;
+      for (let n = 0; empty && n < 20; n++) {
+        const d = (this.w[q] || []).find((r) => r >= 0 && this.k[r] === "drop") ?? -1;
+        if (d >= 0) {
+          const last = this.p[d].lastIndexOf(-1);
+          const left = this.p[d].slice(last + 1).filter((r) => this.k[r] === "test");
+          if (left.length) return [left, last >= 0];
+        }
+        if (d >= 0 || !i || !COPIES.has(this.k[q]) || this.s[q] < 0) break;
+        q = this.s[q];
+      }
     }
-    return [];
+    return [[], false];
   }
 
   // Whether nothing is in it, or it is what was asked for in case there is nothing.
@@ -937,6 +1074,19 @@ class Trace {
     const on = step.path.map((p) => p.e);
     const whole = (q) => (this.k[q] === "set" && this.w[q] && this.w[q][0] >= 0 ? this.w[q][0] : q); // for a, b in x
     const beside = on.flatMap((e) => this.p[e].filter((q) => q >= 0 && !on.includes(q)).map(whole)); // of these only what is shared
+    // What was changed there, and is in several places.
+    for (const e of on) {
+      const nd = this.node(e), k = this.k[e];
+      let them, ch;
+      if (k === "put" && nd.ch.length) [them, ch] = [this.w[e] || [], nd.ch[0]];
+      else if (k === "set" && this.p[e].length > 1 && nd.ch.length > 1) [them, ch] = [[this.twin(this.p[e][1])], nd.ch[1]];
+      else if (k === "op" && ["is", "is not"].includes(nd.label)) [them, ch] = [this.p[e].map((q) => this.twin(q)), nd.ch[0]];
+      else continue;
+      const t = them.find((q) => q >= 0 && this.shares(q)) ?? -1;
+      if (t < 0 || told.has(t) || ["self", "cls"].includes(this.source(this.nodes[ch]))) continue;
+      told.add(t);
+      out.push({ how: this.k[t] === "alias" ? "alias" : this.k[t] === "twin" ? "twin" : "class", q: t, who: this.source(this.nodes[ch]).replace(/\s+/g, " ") });
+    }
     for (const e of [...on, ...beside]) {
       const k = this.k[e];
       const aside = beside.includes(e);
@@ -967,6 +1117,16 @@ class Trace {
       });
     }
     return out.slice(0, 2);
+  }
+
+  shares(q) {
+    return this.k[q] === "twin" || this.k[q] === "alias" || !!(this.x[q] && this.x[q].class);
+  }
+
+  // The event that put this object in several places, if there is one.
+  twin(q) {
+    for (let i = 0; i < 8 && q >= 0 && !this.shares(q); i++) q = this.s[q];
+    return q;
   }
 
   origin(q, deep = true) {
@@ -1041,9 +1201,11 @@ class Trace {
     if (["iter", "exc", "raise"].includes(this.k[root])) return [];
     const walked = new Set([root]);
     if (!["sub", "attr"].includes(this.node(root).kind)) walked.delete(root), this.pieces(root, walked);
+    const sieved = this.sieved(step);
+    if (sieved) for (const [t] of sieved[0]) walked.add(this.p[t][0]); // that these were False is said already
     const out = [];
     for (const { e, made } of step.path) {
-      if (!made || walked.has(e) || !["op", "call", "bool", "ifexp"].includes(this.k[e]) || !this.node(e).l0) continue;
+      if (!made || walked.has(e) || !["op", "call", "bool", "ifexp", "sub"].includes(this.k[e]) || !this.node(e).l0) continue;
       const vals = this.pieces(e, walked).filter((q) => q.e !== undefined);
       const t = this.text(e);
       if (vals.length && !t.startsWith("range(") && !(this.k[e] === "call" && vals.length === 1 && this.text(vals[0].e) === t)) out.push(e);
@@ -1056,7 +1218,7 @@ class Trace {
     const nd = this.node(e);
     const k = this.k[e];
     if (k === "bool") return true; // the operands after the last one shown were never looked at
-    if (this.p[e].length !== nd.ch.length) return false;
+    if (this.p[e].length !== nd.ch.length || (k === "print" && this.p[e][0] >= 0)) return false; // the latter by a csv.writer
     if (k === "op" || k === "bool" || k === "fstring" || k === "format" || k === "exc") return true;
     return ALIGNED[k] === nd.kind || (k === "test" && nd.kind !== "case");
   }
@@ -1085,7 +1247,7 @@ class Trace {
         continue;
       }
       if (this.node(cur).id !== nd.id) {
-        out.whole = true;
+        out.whole = k !== "aug" || this.node(cur).label !== nd.label; // or another line changed it before
         break;
       }
       let prev = -1, own = [];
@@ -1254,6 +1416,36 @@ function nodeKind(k) {
 // Decimal('1.50') as 1.50
 const plain = (text) => (text.startsWith("Decimal('") ? text.slice(9, -2) : text);
 const number = (text) => (text === "True" ? 1 : text === "False" ? 0 : Number(plain(text) || "x")); // True counts as 1 in a sum
+
+// Source on one line, without the comments. For one in pieces, `held` keeps the quotes that are still open.
+function flat(src, held) {
+  if (!src.includes("\n") && !held) return src;
+  if (held || /#|"""|'''/.test(src)) {
+    let out = "", quote = held ? held.quote : "";
+    for (let i = 0; i < src.length; ) {
+      let c = src[i];
+      if (quote) {
+        if (c === "\\") c = src.slice(i, i + 2);
+        else if (src.startsWith(quote, i)) [c, quote] = [quote, ""];
+        else if (c === "\n") {
+          out += "\\n";
+          i++;
+          continue;
+        }
+      } else if (c === '"' || c === "'") c = quote = src.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
+      else if (c === "#") {
+        const end = src.indexOf("\n", i);
+        i = end < 0 ? src.length : end;
+        continue;
+      }
+      out += c;
+      i += c.length;
+    }
+    src = out;
+    if (held) held.quote = quote;
+  }
+  return src.replace(/\s*\n\s*/g, " ");
+}
 
 function lineStarts(t) {
   const out = [0];
@@ -1754,7 +1946,7 @@ function mount(root, data, options = {}) {
 
   const where = (nd) => (T.files.filter((f) => f.text).length > 1 ? `${T.files[nd.file].name.split("/").pop()} line ${nd.l0}` : `Line ${nd.l0}`);
 
-  function condition(c) {
+  function condition(c, mixed) {
     // How a test is put into words. For a loop, `where` goes before the rest, and it is empty otherwise.
     const nd = T.node(c);
     if (T.k[c] === "caught") return { text: T.show(c, 90), tail: `was caught on line ${nd.l0}` };
@@ -1763,8 +1955,13 @@ function mount(root, data, options = {}) {
     if (nd.kind === "call") return { text: T.source(nd).replace(/\s+/g, " "), tail: "let it through" }; // filter(), takewhile()
     if (T.asserts(c)) return { text: T.source(nd).replace(/\s+/g, " "), tail: "held" }; // pytest's version of one
     if (nd.kind === "case") return { text: "case " + T.source(nd), tail: "matched" };
+    if (nd.kind === "match") return { text: "match " + T.source(nd).replace(/\s+/g, " "), tail: "found no case for it" };
+    if (mixed) return { text: T.source(nd).replace(/\s+/g, " "), tail: "was not true" }; // it was not always the same
     return { text: T.source(nd).replace(/\s+/g, " "), tail: `${T.wasBool(c) ? "was" : "counted as"} ${T.text(c)}` };
   }
+
+  // An error and its message. Of a long one, as pytest makes them, the first line.
+  const said = (e) => T.show(e, 200).replace(/\n[^]*/, " …");
 
   function under(step, i, picked = -1) {
     // The conditions a step ran under, leaving out the one the trail is about to go through.
@@ -1827,7 +2024,8 @@ function mount(root, data, options = {}) {
       if (!by.has(key)) by.set(key, { k, g, n: 0 });
       by.get(key).n++;
     }
-    return [...by.values()].slice(0, 3).map(({ k, g, n }) => {
+    const told = new Set(); // one test can be the reason for several notes
+    return [...by.values()].filter(({ g }) => !told.has(g) && told.add(g)).slice(0, 3).map(({ k, g, n }) => {
       const nd = T.node(k);
       const { text, tail } = condition(g);
       const name = nd.label ? h("code", {}, nd.label) : "it";
@@ -1865,25 +2063,31 @@ function mount(root, data, options = {}) {
     if (step.because) {
       const c = step.path[0].e;
       const { text, tail, loop } = condition(c);
-      const { how, of } = T.reason(step);
-      const again = step.left && T.again(S.steps.slice(0, i), step.of) ? " again" : "";
+      const { how, of } = T.reason(step, S.steps[i - 1]);
+      const again = step.left && T.again(step.of) ? " again" : "";
       const about = of >= 0 ? T.node(step.left ? step.of : of) : null;
-      const head = { left: about && [where(about), ` did not change it${again}, because`], out: ["The loop was left there, because"], end: ["Nothing ended it early, because"], fell: ["It came that far because"], picked: ["It was picked because"], ran: about && [where(about), " ran because"] }[how];
+      const head = { left: about && [where(about), ` did not change it${again}, because`], out: ["The loop was left there, because"], end: ["Nothing ended it early, because"], fell: ["It came that far because"], absent: ["It was left out there, because"], picked: ["It was picked because"], ran: about && [where(about), " ran because"] }[how];
       li.append(num, h("p", { class: "at" }, head ?? "That happened because"));
       if (T.k[c] === "caught") li.append(h("p", { class: "cond" }, h("mark", { class: "why" }, text), " " + tail));
       else {
-        const n = step.left ? (S.steps[i - 1]?.kept ?? []).filter((q) => T.alike(T.c[q], c)).length : how === "end" || how === "fell" ? T.times(c) : 1;
+        const n = step.left ? new Set(S.steps.slice(0, i).flatMap((s) => s.held).filter((q) => T.n[q] === T.n[step.of] && T.alike(T.c[q], c))).size : how === "end" || how === "fell" ? T.times(c) : 1;
         const there = ` on ${where(nd).replace(/^Line/, "line")}`;
         li.append(h("p", { class: "cond" }, h("code", {}, text), loop ? there : "", " ", h("mark", { class: "why" }, tail), n > 1 ? `, ${n} times` : "", loop ? "" : there));
         const v = values(step, i);
         if (v.any && !["True", "False"].includes(v.el.textContent)) li.append(v.el);
+      }
+      const z = T.broke(S.steps.slice(0, i), step);
+      if (z >= 0) {
+        const { text, tail } = condition(z);
+        li.append(h("p", { class: "because" }, "after that the loop was left, because ", chip(z, "why", () => turn(i, z, true), text), ` ${tail} on ${where(T.node(z)).replace(/^Line/, "line")}`));
       }
       return li;
     }
     if (step.kind === "param") {
       const call = T.c[step.path[0].e];
       const by = call >= 0 && T.k[call] === "called" && T.node(call).l0 ? where(T.node(call)).replace(/^Line/, "line") : "";
-      if (T.byDefault(step.path[0].e)) li.append(num, h("p", { class: "at" }, `${where(nd)} has it as the default of `, h("code", {}, nd.label), by ? `, because the call on ${by} does not give it` : ""));
+      if (T.byDefault(step.path[0].e) && T.x[step.path[0].e].rest) li.append(num, h("p", { class: "at" }, `${where(nd)} has nothing for `, h("code", {}, nd.label), by ? `, because the call on ${by} gives nothing more` : ""));
+      else if (T.byDefault(step.path[0].e)) li.append(num, h("p", { class: "at" }, `${where(nd)} has it as the default of `, h("code", {}, nd.label), by ? `, because the call on ${by} does not give it` : ""));
       else li.append(num, h("p", { class: "at" }, `${where(nd)} was given it as `, h("code", {}, nd.label), by ? `, by the call on ${by}` : ""));
       li.append(h("code", { class: "vals" }, `${nd.label} = `, chip(step.path[0].e, "on", () => {}, T.show(step.path[0].e))));
       const { conds } = under(step, i);
@@ -1903,11 +2107,16 @@ function mount(root, data, options = {}) {
       li.append(h("p", { class: "note" }, h("code", {}, nd.label + "()"), " came to its end without returning anything."));
     } else if (T.k[step.root] === "raise") {
       if (v.any) li.append(v.el);
+    } else if (k === "str" && T.p[step.path[0].e][0] >= 0 && T.k[T.p[step.path[0].e][0]] === "exc" && ["sub", "attr", "call", "op"].includes(nd.kind)) {
+      const x = T.p[step.path[0].e][0]; // its message, as a test runner shows it
+      const w = values(step, i, x);
+      li.append(h("code", { class: "vals" }, ...(w.any ? w.el.childNodes : [T.source(nd)]), h("i", {}, " raised "), h("mark", { class: "why" }, said(x))));
     } else if (k === "exc") {
       const w = v.any ? v.el : h("code", { class: "vals" }, T.source(nd));
       // Right after "ran because X was caught", X need not be said again.
-      if (!S.steps[i - 1]?.because) w.append(h("i", {}, " raised "), h("mark", { class: "why" }, T.show(step.path[0].e, 200)));
-      li.append(w);
+      const again = S.steps[i - 1]?.because;
+      if (!again) w.append(h("i", {}, " raised "), h("mark", { class: "why" }, said(step.path[0].e)));
+      if (!again || w.textContent !== code) li.append(w);
     } else if (nd.kind === "sub" || nd.kind === "attr") {
       const e = step.path[0].e;
       if (!["mut", "put"].includes(k) && T.source(nd) !== T.show(e, 70)) li.append(h("code", { class: "vals" }, T.source(nd).replace(/\s+/g, " "), h("i", {}, " gave "), chip(e, "on", () => {}, T.show(e, 70))));
@@ -1921,20 +2130,34 @@ function mount(root, data, options = {}) {
     }
     const sieved = T.sieved(step);
     if (sieved) {
-      const [g, n] = sieved;
-      const { text, tail } = condition(g);
-      const there = T.node(g).l0 === nd.l0 ? "" : ` on ${where(T.node(g)).replace(/^Line/, "line")}`;
-      const by = chip(g, "why", () => turn(i, g, true), text);
-      if (T.node(g).kind === "call") li.append(h("p", { class: "because" }, "nothing got through: ", by, `${there} kept ${n > 1 ? `all ${n}` : "it"} out`)); // filter() and the like
-      else li.append(h("p", { class: "because" }, "nothing got through, because ", by, ` ${tail}${there}${n > 1 ? `, ${n} times` : ""}`));
+      const [these, more] = sieved;
+      const words = more ? "nothing more got through" : "nothing got through";
+      const said = these.map(([g, n, mixed]) => {
+        const { text, tail } = condition(g, mixed);
+        const there = T.node(g).l0 === nd.l0 ? "" : ` on ${where(T.node(g)).replace(/^Line/, "line")}`;
+        const by = chip(g, "why", () => turn(i, g, true), text);
+        if (T.node(g).kind === "call") return [by, `${there} kept ${n > 1 ? `all ${n}` : "it"} out`]; // filter() and the like
+        return [by, ` ${tail}${there}${n > 1 ? `, ${n} times` : ""}`];
+      });
+      if (T.node(these[0][0]).kind === "call") li.append(h("p", { class: "because" }, words, ": ", ...said[0]));
+      else li.append(h("p", { class: "because" }, words, ", because ", ...said.flatMap((s, j) => (j ? [" and ", ...s] : s))));
     }
-    for (const { e } of step.path) {
-      if (T.x[e] && T.x[e].absent && T.p[e][1] >= 0) li.append(h("p", { class: "note" }, "There is no ", chip(T.p[e][1], "", () => turn(i, T.p[e][1]), T.show(T.p[e][1])), T.x[e].gone ? " in it any more" : " in it", T.x[e].absent === 1 ? "." : [", but there is ", h("code", {}, T.x[e].absent), "."]));
+    let nothing = false;
+    for (const [j, { e }] of step.path.entries()) {
+      const key = T.x[e] && T.x[e].absent ? T.asked(e)[1] : -1;
+      if (key >= 0) {
+        const attr = T.node(e).label === "getattr";
+        li.append(h("p", { class: "note" }, attr ? "It has no " : "There is no ", chip(key, "", () => turn(i, key), T.show(key)), attr ? "" : T.x[e].gone ? " in it any more" : " in it", T.x[e].absent === 1 ? "." : [", but there is ", h("code", {}, T.x[e].absent), "."]));
+      }
       const made = T.k[e] === "sub" ? T.s[e] : -1;
       if (made >= 0 && T.k[made] === "default" && T.n[made] === T.n[e] && T.p[e][1] >= 0) li.append(h("p", { class: "note" }, "There was no ", chip(T.p[e][1], "", () => turn(i, T.p[e][1]), T.show(T.p[e][1])), " in it, so that was made.")); // defaultdict
-      if (!sieved && T.x[e] && T.x[e].el && !T.x[e].el.length) li.append(h("p", { class: "note" }, "There was nothing to go through."));
-      const used = (T.w[e] || []).find((q) => q >= 0 && T.k[q] === "used");
-      if (used !== undefined) li.append(h("p", { class: "note" }, "It was used up by then: ", where(T.node(used)).replace(/^Line/, "line"), " had gone through all of it."));
+      const used = T.used(e, j ? step.path[j - 1].e : step.came);
+      const comp = ["listcomp", "setcomp", "dictcomp"].includes(T.k[e]) && T.isEmpty(e) && used < 0;
+      if (!sieved && !nothing && (comp || (T.x[e] && T.x[e].el && !T.x[e].el.length))) {
+        li.append(h("p", { class: "note" }, "There was nothing to go through."));
+        nothing = true;
+      }
+      if (used >= 0) li.append(h("p", { class: "note" }, "It was used up by then: ", where(T.node(used)).replace(/^Line/, "line"), " had gone through all of it."));
     }
     li.append(...origins(step, i));
     const mut = step.path.find((p) => T.k[p.e] === "mut");
@@ -1943,7 +2166,14 @@ function mount(root, data, options = {}) {
       const what = T.x[mut.e] && T.x[mut.e].foreign ? "changes to it" : "changes of its size";
       if (n > 1) li.append(h("p", { class: "note" }, `The last of ${n} ${what} by then, on ${lines.size > 1 ? "lines" : "line"} ${[...lines.keys()].sort((a, b) => a - b).join(", ")}.`));
     }
-    for (const q of T.inner(step)) {
+    const written = new Map(step.path.map(({ e, made }) => [e, T.written(e, made)]).filter(([, q]) => q >= 0));
+    const inner = T.inner(step);
+    for (const q of [...inner, ...[...written.keys()].filter((q) => !inner.includes(q))]) {
+      if (written.has(q)) {
+        const there = T.node(written.get(q));
+        li.append(h("p", { class: "note" }, h("code", {}, T.show(written.get(q))), ` is written on ${where(there).replace(/^Line/, "line")}: `, h("code", {}, T.brief(T.nodes[there.stmt]))));
+        continue;
+      }
       const v = values(step, i, q);
       v.el.append(h("i", {}, " gave "), chip(q, "", () => turn(i, q), T.show(q, 50)));
       li.append(v.el);
@@ -1966,7 +2196,15 @@ function mount(root, data, options = {}) {
   function origins(step, i) {
     const told = new Set();
     for (const s of S.steps.slice(0, i)) T.origins(s, told);
-    return T.origins(step, told).map(({ how, q, who }) => {
+    const next = S.steps[i + 1];
+    const shown = (q) => next && !next.because && next.stmt === T.node(q).stmt; // that comes next
+    return T.origins(step, told).filter(({ q }) => !shown(q)).map(({ how, q, who }) => {
+      if (how === "class") {
+        let made = T.s[q];
+        while (made >= 0 && ["now", "kept", "twin"].includes(T.k[made])) made = T.s[made];
+        const nd = T.node(made >= 0 ? made : q);
+        return h("p", { class: "note" }, h("code", {}, who), " belongs to the class, and all its objects share it: ", where(nd).replace(/^Line/, "line"), ": ", chip(made, "", () => turn(i, made), T.brief(T.nodes[nd.stmt])));
+      }
       const nd = T.node(q);
       const at = where(nd), name = h("code", {}, who);
       const code = chip(q, "", () => turn(i, q), T.brief(T.nodes[nd.stmt]));
@@ -1976,6 +2214,7 @@ function mount(root, data, options = {}) {
         chosen: [at, " chose ", name, ": ", code],
         set: c && [at, " set ", name, ": ", code, ", because ", chip(T.c[q], "why", () => turn(i, T.c[q], true), c.text), " " + c.tail],
         moved: [at, " moved it to ", name, ": ", code],
+        twin: [name, " is in both: ", at.replace(/^Line/, "line"), " made a copy, but not of what is in it: ", code],
         alias: nd.kind === "param" ? [name, ` is the default on ${at.replace(/^Line/, "line")}, which was made once and is shared by all calls.`] : [name, " is shared: ", at.replace(/^Line/, "line"), " put the same one in several places: ", code],
       }[how]);
     });

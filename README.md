@@ -75,11 +75,15 @@ $ howcome -q --why 20.2 -m pytest test_cart.py
 How come 20.2? (line 23 of the output)
 
   1  test_cart.py:13: assert cart.total() == 17.00
+     assert cart.total() == 17.00 raised AssertionError: assert 20.2 == 17.0 …
   2  cart.py:12: return round(sum(PRICES[name] * n for name, n in self.items.items()), 2)
      return 20.2
      self.items is the default on cart.py:5, which was made once and is shared by all calls
      8.5 * 2 gave 17.0
-  3  cart.py:1: PRICES = {"tea": 3.20, "mug": 8.50, "tin": 5.00}
+     8.5 is written on cart.py:1: PRICES = {"tea": 3.20, "mug": 8.50, "tin": 5.00}
+  3  cart.py:9: self.items[name] = self.items.get(name, 0) + n
+  4  cart.py:8: given as name = 'mug' by the call on test_cart.py:12
+  5  test_cart.py:12: cart.add("mug", 2)
 ```
 
 The line that matters is not in the traceback at all. `unittest` works too.
@@ -112,7 +116,7 @@ An explanation that is sometimes wrong is worse than none, so a large part of th
 
 Then the test suites of 14 libraries, among them Jinja, attrs, cachetools and boltons, with the library and its tests both recorded. Of 8,562 tests, 11 come out differently: 7 measure time or memory, and 4 look at who still refers to an object. CPYTHON_SENTENCE
 
-163 small programs in [`tests/errors.txt`](tests/errors.txt), most of them with a mistake in them, have to give the same output and the same traceback as without howcome, down to the carets, on Python 3.10 to 3.14. (Where an error passes through the standard library on its way, as from `re.sub` into your function and back, the lines about the library itself can be missing.)
+234 small programs in [`tests/errors.txt`](tests/errors.txt), most of them with a mistake in them, have to give the same output and the same traceback as without howcome, down to the carets, on Python 3.10 to 3.14 (two of them on all but one of these). (Where an error passes through the standard library on its way, as from `re.sub` into your function and back, the lines about the library itself can be missing.)
 
 **Are the answers true?** There is a way to find out without trusting howcome. Change one literal in a program, run it with plain Python, and see which words of the output changed. For each of those, howcome's answer, recorded before the change, has to name that literal. This was done with every fifth program of the same collection, parts of which had been used during development. 557 literals were changed, 986 words came out different, and the answers named the literal for 984 of them. The other two were an element that a slice had moved, which is fixed, and a value whose place in a stream depended on the ones before it, which is not.
 

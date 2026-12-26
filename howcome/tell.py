@@ -1118,12 +1118,12 @@ class Tale:
                     res.append(f"{pad}{filled}")
             elif self.k[e0] == "str" and self.p[e0] and self.p[e0][0] >= 0 and self.k[self.p[e0][0]] == "exc" and nd.kind in ("sub", "attr", "call", "op"):
                 x = self.p[e0][0]  # its message, as a test runner shows it
-                res.append(f"{pad}{self.filled(x, paint) or self.source(nd)} raised {paint(self.show(x, 200), '35')}")
+                res.append(f"{pad}{self.filled(x, paint) or self.source(nd)} raised {paint(self.said(x), '35')}")
             elif self.k[e0] == "exc":
                 what = self.filled(s["root"] if nd.kind == "assert" else e0, paint) or self.source(nd)
                 again = i > 1 and steps[i - 2]["because"]  # it was just said what was caught
                 if not (again and what == code):
-                    res.append(f"{pad}{what}" + ("" if again else f" raised {paint(self.show(e0, 200), '35')}"))
+                    res.append(f"{pad}{what}" + ("" if again else f" raised {paint(self.said(e0), '35')}"))
             else:
                 filled = self.filled(s["root"], paint)
                 gave = nd.kind in ("sub", "attr") and self.k[e0] not in ("mut", "put") or nd.id != nd.stmt and self.k[s["root"]] == "call"
@@ -1150,10 +1150,6 @@ class Tale:
                     near = self.x[x[0]]["absent"]
                     key = paint(self.show(self.asked(x[0])[1]), "33")
                     res.append(f"{pad}{f'it has no {key}' if self.node(x[0]).label == 'getattr' else f'there is no {key} in it'}" + (" any more" if "gone" in self.x[x[0]] else "") + (f", but there is {near}" if near != 1 else ""))
-                said = self.written(x[0], x[3])
-                if said >= 0:
-                    there = self.nodes[self.node(said).stmt]
-                    res.append(f"{pad}{paint(self.show(said), '33')} is written on {at(self.node(said))}: {self.brief(there)}")
                 new = self.s[x[0]] if self.k[x[0]] == "sub" else -1
                 if new >= 0 and self.k[new] == "default" and self.n[new] == self.n[x[0]] and self.p[x[0]][1] >= 0:  # defaultdict
                     res.append(f"{pad}there was no {paint(self.show(self.p[x[0]][1]), '33')} in it, so that was made")
@@ -1175,8 +1171,13 @@ class Tale:
                     where = ", ".join(map(str, sorted(lines)))
                     what = "changes to it" if self.x[mut].__class__ is dict else "changes of its size"
                     res.append(f"{pad}the last of {n} {what} by then, on line{'s' * (len(lines) > 1)} {where}")
-            for q in self.inner(s):
-                res.append(f"{pad}{self.filled(q, paint)} gave {paint(self.show(q), '33')}")
+            written = {x[0]: q for x in s["path"] if (q := self.written(x[0], x[3])) >= 0}
+            for q in [*(inner := self.inner(s)), *(q for q in written if q not in inner)]:
+                if q in written:
+                    there = self.node(written[q])
+                    res.append(f"{pad}{paint(self.show(written[q]), '33')} is written on {at(there)}: {self.brief(self.nodes[there.stmt])}")
+                else:
+                    res.append(f"{pad}{self.filled(q, paint)} gave {paint(self.show(q), '33')}")
             part = self.excerpt(s)
             if part:
                 res.append(f"{pad}{part[0]}{paint(part[1], '30;46') if color else '«' + part[1] + '»'}{part[2]}")
@@ -1222,6 +1223,11 @@ class Tale:
             if end:
                 res += ["", f"     {end}"]
         return "\n".join(r.replace("\n", "\n     ") for r in res)
+
+    def said(self, e):
+        """An error and its message. Of a long one, as pytest makes them, the first line."""
+        text = self.show(e, 200)
+        return text if "\n" not in text else text[: text.index("\n")] + " …"
 
     def written(self, e, made):
         """The literal that was picked by a key, where that is written in another statement than e."""
