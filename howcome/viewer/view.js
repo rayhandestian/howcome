@@ -676,7 +676,7 @@ function mount(root, data, options = {}) {
     if (mut) {
       const { n, lines } = T.fills(mut.e);
       const what = T.x[mut.e] && T.x[mut.e].foreign ? "changes to it" : "changes of its size";
-      if (n > 1) li.append(h("p", { class: "note" }, `The last of ${n} ${what} by then, on ${lines.size > 1 ? "lines" : "line"} ${[...lines.keys()].sort((a, b) => a - b).join(", ")}.`));
+      if (n > 1 && !(T.x[mut.e] && T.x[mut.e].bytes)) li.append(h("p", { class: "note" }, `The last of ${n} ${what} by then, on ${lines.size > 1 ? "lines" : "line"} ${[...lines.keys()].sort((a, b) => a - b).join(", ")}.`));
     }
     const written = new Map(step.path.map(({ e, made }) => [e, T.written(e, made)]).filter(([, q]) => q >= 0));
     const inner = T.inner(step);

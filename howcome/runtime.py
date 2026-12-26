@@ -346,6 +346,10 @@ def snap_repr(v, depth):
         return Snap((type(v).__name__, -1, ()))
 
 
+def snap_bytes(v, depth):
+    return Snap(("=", 0, f"bytearray({bytes(v)!r})" if len(v) <= 24 else f"bytearray({bytes(v[:20])!r}…)"))
+
+
 def snap_class(v, depth):
     return Snap(("=", 0, f"<class {v.__name__}>"))
 
@@ -406,6 +410,7 @@ SNAPS = {
     set: snap_set,
     frozenset: snap_set,
     deque: snap_set,
+    bytearray: snap_bytes,
     FUNCTION: snap_function,
     METHOD: snap_function,
     BUILTIN: snap_function,
@@ -484,6 +489,10 @@ def sync(s, o):
                 break
         else:
             return
+    if type(o) is bytearray:  # these are numbers, and which of them went where cannot be told
+        n = next((i for i, (a, b) in enumerate(zip(vals, o)) if a is not b), min(len(vals), len(o)))
+        s.vals, s.evs = list(o), s.evs[:n] + [None] * (len(o) - n)
+        return
     known = {}
     for x, e in zip(vals, s.evs):
         i = id(x)
@@ -666,7 +675,13 @@ def whole(o, ev, nid, ctl, depth=3):
     t = type(o)
     if t in ATOM or depth == 0:
         return ev
-    if t in (list, tuple, deque):
+    if t is bytearray:
+        s = SH.get(id(o))
+        if s is None or s.obj is not o:
+            return ev
+        sync(s, o)
+        es = s.evs if any(s.evs) else [s.cur]
+    elif t in (list, tuple, deque):
         if t is tuple:
             es = all_elems(o, ev)
         else:
@@ -716,7 +731,7 @@ def fresh(e, o):
     n = grown(e, o, v)
     if n is not e:
         return n
-    if v == e[V] or v[0] == "=":
+    if v == e[V] or v[0] == "=" and type(o) is not bytearray:
         return e
     return [e[N], "now", (), e, v, None, None, tick(), e[E], None]
 
@@ -1369,6 +1384,7 @@ PAIRS = {
     list: it_list,
     tuple: it_list,
     deque: it_list,
+    bytearray: it_list,
     range: it_range,
     str: it_str,
     dict: it_dict,
@@ -1423,6 +1439,8 @@ def exception_event(e):
         if not nid:
             nid = node_at(user)
     evs = tuple(x.ev if type(x) is Star else x for x in evs)
+    if rec is not None and NODES[nid].kind == "set" and len(evs) > 1 and type(rec.get("o")) in PLAIN:  # xs[5] = 1
+        evs = (evs[0], fresh(evs[1], rec["o"]), *evs[2:])
     ev = [nid, "exc", evs, None, Snap(("=", 0, describe_exception(e))), ctl, None, tick(), None, None]
     if type(e) is KeyError and rec is not None and type(rec.get("o")) in DICTS and "k" in rec:
         absent(ev, rec["o"], rec["k"])
@@ -2242,7 +2260,7 @@ class Frame:
             evs = (fresh(evs[0], v), *evs[1:])
         ev = [nid, "set", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
         t = type(o)
-        if t is list or t is deque:
+        if t is list or t is deque or t is bytearray and type(k) is not slice:
             i = k if type(k) is int else operator.index(k) if hasattr(type(k), "__index__") else None
             if i is None:
                 o[k] = v
@@ -2253,7 +2271,7 @@ class Frame:
             o[k] = v
             if i < 0:
                 i += len(o)
-            s.vals[i] = v
+            s.vals[i] = v if t is not bytearray else o[i]
             s.evs[i] = ev
             s.touch = ev[T]
         elif t in DICTS:
@@ -2292,10 +2310,13 @@ class Frame:
             if len(o) != n:
                 s.cur = ev
         else:
+            s = shadow_list(o) if type(o) is bytearray else None
             o[k] = v
-            s = SH.get(id(o))
             if s is not None:
-                s.cur = ev
+                s.evs[k] = [ev] * (len(s.vals[k]) + len(o) - len(s.vals))
+                s.vals = list(o)
+                changed(o, ev, evs[:1])
+                ev[X] = ("bytes",)
 
     def ax(self, nid, old, v, owner):
         nd = NODES[nid]
@@ -3221,11 +3242,17 @@ def opaque(F, ev, func, a, k, aevs, kevs, self_=None, sev=None):
                 full = list(aevs)
             if t in (list, set, deque) or t in DICTS:
                 sizes.append((x, len(x)))
+            elif t is bytearray:
+                sizes.append((x, bytes(x)))
             full[i] = whole(x, aevs[i], nid, F.ctl)
     r = invoke(ev, func, a, k, aevs, kevs, self_, sev)
     if sizes is not None:
         ev[W] = tuple([e for e in full if e is not None and e[K] == "whole"]) + (ev[W] or ())
         for x, n in sizes:
+            if type(x) is bytearray:
+                if x != n:
+                    changed(x, ev, aevs)
+                continue
             s = SH.get(id(x))
             if s is not None and s.obj is x:
                 if len(x) != n:
@@ -3244,7 +3271,11 @@ CHANGES = tuple("set add put push insert update append extend execute read_ load
 
 def changed(o, ev, evs):
     """Notes a change to an object whose insides we do not know, such as an array or a database connection."""
-    if type(o) in PLAIN and type(o) is not bytearray or is_a(o, (list, dict, set)):
+    if type(o) is bytearray:
+        s = shadow_list(o)
+        s.cur = [ev[N], "mut", tuple(evs), None, None, ev[C], ("bytes",), tick(), None, (s.cur,)]
+        return
+    if type(o) in PLAIN or is_a(o, (list, dict, set)):
         return
     d = attrs_of(o, True)
     old = d.get("*")
@@ -3295,7 +3326,7 @@ def call_method(F, ev, o, name, a, k, aevs, kevs, oe, fn=None):
             ev[W] = (ev[W] or ()) + (w,)
         if name == "shuffle" and isinstance(o, random.Random):
             shuffled(ev, a, F)
-        if t not in PLAIN and (r is None or name.startswith(CHANGES)):
+        if (t not in PLAIN or t is bytearray) and (r is None or name.startswith(CHANGES) or name == "pop"):
             changed(o, ev, (None, *aevs, *kevs.values()))
         return r
     r = call(F, ev, f, a, k, aevs, kevs)
@@ -3373,13 +3404,13 @@ def put_dict(o, k, v, ev, ke, new, nid, ctl):
 
 def delete(o, k, ev, evs):
     t = type(o)
-    if t is list or t is deque:
+    if t is list or t is deque or t is bytearray:
         s = shadow_list(o)
         n = len(o)
         del o[k]
         if len(o) == n:  # a slice with nothing in it
             return
-        if t is list:
+        if t is not deque:
             del s.evs[k]
         s.vals = list(o)
         if len(s.evs) != len(s.vals):
@@ -3402,7 +3433,7 @@ def getitem(ev, o, k, evs):
     t = type(o)
     if type(k) is slice and (t is list or t is tuple or t is str):
         return getslice(ev, o, k, evs)
-    if t is list or t is tuple or t is deque:
+    if t is list or t is tuple or t is deque or t is bytearray:
         r = o[k]
         if type(k) is not int:
             if not hasattr(type(k), "__index__"):
@@ -3538,6 +3569,10 @@ def binary(ev, fn, sym, a, b, evs, F, inplace=False):
         elif ev[S] is None and ta not in PLAIN and sym in ("==", "!="):
             wa, wb = whole(a, evs[0], ev[N], ev[C]), whole(b, evs[1], ev[N], ev[C])
             ev[W] = (wa, wb)
+        return r
+    if ta is bytearray and inplace:
+        r = fn(a, b)
+        changed(r, ev, evs[1:])
         return r
     if ta is str and (tb is str or sym not in TESTS):
         r = fn(a, b)

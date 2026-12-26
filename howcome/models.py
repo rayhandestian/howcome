@@ -734,6 +734,18 @@ def l_append(F, ev, o, a, k, aevs, kevs, oe):
     grew(s, ev, F, (e,))
 
 
+def b_append(F, ev, o, a, k, aevs, kevs, oe):
+    if len(a) != 1:
+        return o.append(*a, **k)
+    s = lst(o)
+    o.append(a[0])
+    e = put(ev, F, a[0], aevs[0])
+    s.vals.append(o[-1])
+    s.evs.append(e)
+    grew(s, ev, F, (e,))
+    s.cur[X] = ("bytes",)
+
+
 def l_extend(F, ev, o, a, k, aevs, kevs, oe):
     if len(a) != 1:
         return o.extend(*a, **k)
@@ -909,6 +921,7 @@ TM[list] = {
     "index": l_ask("index"),
     "count": l_ask("count"),
 }
+TM[bytearray] = {"append": b_append}
 TM[deque] = {
     "append": l_append,
     "extend": l_extend,

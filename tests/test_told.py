@@ -821,6 +821,21 @@ CASES = {
         '[',
         ['line 4: print(w)', 'line 2:', 'line 3:', '!line 4: print(w)\n  4'],
     ),
+    "a byte in a bytearray": (
+        "out = bytearray()\nfor n in [5, 9]:\n    out.append(n + 1)\nout.extend(bytes([len(out)]))\nout[0] = 77\nprint('first', out[0])\nprint('second', out[1])\n",
+        "second 10",
+        ["line 3, round 2", "out.append(9 + 1)", "n = 9", "!line 4"],
+    ),
+    "a byte from extend": (
+        "out = bytearray()\nfor n in [5, 9]:\n    out.append(n + 1)\nout.extend(bytes([len(out)]))\nprint('third', out[2])\n",
+        "third 2",
+        ["bytearray(b'\\x06\\n\\x02')[2] gave 2", "line 4: out.extend(bytes([len(out)]))"],
+    ),
+    "too far in a list that grew": (
+        "xs = [1]\nxs.append(2)\nxs[5] = 1\n",
+        "IndexError",
+        ["[1, 2][5] = 1 raised IndexError"],
+    ),
 }  # fmt: skip
 
 

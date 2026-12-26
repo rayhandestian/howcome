@@ -1167,7 +1167,7 @@ class Tale:
             mut = next((x[0] for x in s["path"] if self.k[x[0]] == "mut"), None)
             if mut is not None:
                 n, lines = self.fills(mut)
-                if n > 1:
+                if n > 1 and not (self.x[mut].__class__ is dict and "bytes" in self.x[mut]):
                     where = ", ".join(map(str, sorted(lines)))
                     what = "changes to it" if self.x[mut].__class__ is dict else "changes of its size"
                     res.append(f"{pad}the last of {n} {what} by then, on line{'s' * (len(lines) > 1)} {where}")

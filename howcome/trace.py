@@ -283,7 +283,7 @@ def pack(result, title=None):
                 cols["x"].append({"el": [ref(e) for e in x[1]]})
             elif x[0] == "absent":
                 cols["x"].append({"absent": x[1] or 1, "gone": 1} if x[2] else {"absent": x[1] or 1})
-            elif x[0] in ("default", "rest", "class", "stale"):
+            elif x[0] in ("default", "rest", "class", "stale", "bytes"):
                 cols["x"].append({x[0]: 1})
             elif x[0] == "foreign":
                 cols["x"].append({"foreign": 1})
