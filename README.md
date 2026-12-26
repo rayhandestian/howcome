@@ -114,7 +114,7 @@ An explanation that is sometimes wrong is worse than none, so a large part of th
 
 **Does the program still do the same thing?** Half of [TheAlgorithms/Python](https://github.com/TheAlgorithms/Python) was run with and without howcome: 604 programs that print the same thing twice. 586 of them printed exactly the same when recorded. 16 were not done after two and a half minutes. The other 2 differ from run to run: one prints how long it took, one a set of objects.
 
-Then the test suites of 14 libraries, among them Jinja, attrs, cachetools and boltons, with the library and its tests both recorded. Of 8,562 tests, 11 come out differently: 7 measure time or memory, and 4 look at who still refers to an object. CPYTHON_SENTENCE
+Then the test suites of 19 libraries, among them Jinja, click, attrs, marshmallow and boltons, with the library and its tests both recorded. Of 12,372 tests, 11 come out differently: 7 measure time or memory, and 4 look at who refers to an object. CPYTHON_SENTENCE
 
 234 small programs in [`tests/errors.txt`](tests/errors.txt), most of them with a mistake in them, have to give the same output and the same traceback as without howcome, down to the carets, on Python 3.10 to 3.14 (two of them on all but one of these). (Where an error passes through the standard library on its way, as from `re.sub` into your function and back, the lines about the library itself can be missing.)
 
@@ -132,6 +132,7 @@ Then the test suites of 14 libraries, among them Jinja, attrs, cachetools and bo
 - **It needs memory:** about 250 MB for every million operations that some output depends on. At 2 GB (`--memory`) it lets go of the weaker causes, and when that is not enough, of everything that comes after. A report holds up to 600,000 of them, and of a longer run the main causes come first.
 - **It sees only your code.** Files beside the program are recorded. Installed packages and C code are not, so a result of `numpy` is said to come from all that went in. About 250 builtins, methods and library functions are modelled exactly.
 - **Text that a library prints by itself** is linked to the call that printed it, and no further.
+- **Of a branch that did not run** it knows what the assignments in it would have changed, and not what a function called there would have done.
 - **The numbered trail is one path among many.** Where a value has several causes, howcome guesses which one you want ([how](docs/HOW-IT-WORKS.md#which-way-the-trail-goes)). All the others are underlined, one click away.
 - **Programs that look at themselves** can tell that they are recorded: by their own bytecode or frames, by how much memory they use, or by when exactly an object is freed.
 
