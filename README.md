@@ -126,11 +126,11 @@ Mistakes that were found this way have been fixed, so on programs that it has ne
 
 37 more programs in [`tests/programs`](tests/programs) go through the common parts of the standard library, and are checked the same way with every run of the tests. They have six known misses, such as a file name that comes back from `os.listdir`.
 
-**Do the numbers fit?** An answer shows each expression with its values filled in, like `46.89 -= 46.89 * 0.1`. So one can simply evaluate them all. For the whole collection, that is 3.4 million expressions in 1,503 files, and every one of them gives what the answer says it gave. (Left out is what cannot be evaluated by itself: values that are shown cut short, objects, and the order of a set.)
+**Do the numbers fit?** An answer shows each expression with its values filled in, like `46.89 -= 46.89 * 0.1`. So one can simply evaluate them all. For the whole collection, that is 4.3 million expressions in 1,527 files, and every one of them gives what the answer says it gave. (Left out is what cannot be evaluated by itself: values that are shown cut short, objects, and the order of a set.)
 
 **Do they help?** [QuixBugs](https://github.com/jkoppel/QuixBugs) has 40 small programs with one bug in each, and for 26 of them there is a wrong output to ask about. The faulty line is always among the causes that light up, but in programs this small that is most lines. What counts is the numbered trail: without a single click, it goes through the faulty line in 16 of the 26. From there on, you have to click.
 
-**Do the page and the terminal agree?** They are separate programs, one in JavaScript and one in Python. The tests ask both the same questions about 200 small programs and compare every step. The same comparison for every tenth program of the collection, 3,841 answers about 146 programs, found no difference.
+**Do the page and the terminal agree?** They are separate programs, one in JavaScript and one in Python. The tests ask both the same questions about 200 small programs and compare every step. The same comparison for every tenth program of the collection, 3,838 answers about 145 programs, found no difference.
 
 ## What it cannot do
 
