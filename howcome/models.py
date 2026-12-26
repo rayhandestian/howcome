@@ -233,6 +233,8 @@ def m_getattr(F, ev, func, a, k, aevs, kevs):
         ev[S] = rt.attr_event(o, name, r)
         if ev[S] is None and len(a) > 2 and r is a[2]:
             ev[S] = aevs[2]
+            if type(o) is not rt.MODULE and name not in getattr(o, "__dict__", ()):
+                ev[X] = ("absent", rt.like(getattr(o, "__dict__", ()), name), False)
     return r
 
 
@@ -603,6 +605,8 @@ def m_filter(F, ev, func, a, k, aevs, kevs):
             t = [nid, "test", (c,), None, bool(r), F.ctl, None, tick(), None, None]
             ST.lr = None
             if t[V]:
+                if left_out:
+                    left_out.append(None)
                 return v, [nid, "put", (e,), e, e[V] if e is not None else snap(v), t, None, tick(), None, None]
             left_out.append(t)
 

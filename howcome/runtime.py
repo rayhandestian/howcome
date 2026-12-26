@@ -26,6 +26,7 @@ and never answers with a stale origin.
 
 import contextlib
 import dis
+import functools
 import gc
 import itertools
 import operator
@@ -98,6 +99,8 @@ class State:
         self.thin = False
         self.thread = get_ident()
         self.sent = None  # what was just given to generator.send
+        self.last = None  # (value, event) of what a generator returned last
+        self.later = deque(maxlen=1000)  # calls that gave a function of the program to something that may run it later
         self.gave = {}  # id of a value -> (value, event of the coroutine's return)
         self.finals = False  # whether a class of the program has a __del__
         self.seeded = None  # the last call of random.seed
@@ -127,7 +130,7 @@ class Source:
 
 
 class Shadow:
-    __slots__ = ("obj", "vals", "evs", "cur", "hint", "gone", "moved")
+    __slots__ = ("obj", "vals", "evs", "cur", "hint", "gone", "moved", "touch")
 
     def __init__(self, obj, vals, evs, cur):
         self.obj = obj
@@ -136,6 +139,7 @@ class Shadow:
         self.cur = cur  # the event of the last change in length
         self.hint = None
         self.gone = None  # what is no longer in it, and the event that took it out
+        self.touch = 0  # when an element was last replaced by another
         self.moved = None  # the last time that something was added or taken away at the front
 
     def took(self, *keys):
@@ -825,6 +829,8 @@ def invoke(ev, fn, args, kw, aevs, kevs=NOKW, self_=None, sev=None, ctor=False):
         ST.opq = outer
         ST.pend = None
     lr = ST.lr
+    if (lr is None or lr[0] is not r) and c.frame is not None and c.frame.ret is not None and c.frame.ret[0] is r:
+        lr = c.frame.ret
     if lr is not None:
         ST.lr = None
         if lr[0] is r and not ctor:
@@ -1424,6 +1430,10 @@ def exception_event(e):
         ev[S] = evs[0]
     if keys and type(e) is TypeError:
         ev[W] = tuple(keys)
+    c = e.__context__
+    if c is not None and ev[S] is None:  # pytest.raises() did not like that one
+        if (said := describe_exception(c).partition(": ")[2]) and len(said) > 3 and said in ev[V][2]:
+            ev[W] = (*(ev[W] or ()), exception_event(c))
     try:
         e.__hc__ = ev
         if rec is not None and type(rec.get("a")) is tuple:
@@ -1472,7 +1482,10 @@ def native_at(tb):
 
 def node_at(tb):
     """The statement on the line where the traceback points."""
-    path, line = tb.tb_frame.f_code.co_filename, tb.tb_lineno
+    return statement_at(tb.tb_frame.f_code.co_filename, tb.tb_lineno)
+
+
+def statement_at(path, line):
     best = 0
     if line is None:
         return best
@@ -1571,6 +1584,7 @@ class Frame:
         "keys",
         "hks",  # what the elements of a set or the keys of a dict are filed under
         "drop",
+        "ret",  # what was returned, in case a finally or the end of a with runs after that
         "own",  # the event of the generator that this is the frame of
         "it0",  # comprehensions: events of the elements, of the keys, of failed tests, first iterable
         "__weakref__",
@@ -1582,6 +1596,7 @@ class Frame:
         self.ctl = ctl
         self.cs = {0: ctl}
         self.m = module or self
+        self.ret = self.own = None
 
     def __getattr__(self, name):
         """Most frames never need these, so they are made on first use."""
@@ -1818,6 +1833,8 @@ class Frame:
                     src = f.v.get(name)
                 elif o is sys and name == "argv":
                     src = ST.argv
+            elif t is StopIteration and name == "value" and ST.last is not None and ST.last[0] is r:
+                src = ST.last[1]
             elif type(r) is not METHOD:
                 src = attr_event(o, name, r)
                 if src is None and is_a(o, tuple) and name in getattr(t, "_fields", ()):
@@ -1854,6 +1871,9 @@ class Frame:
         ev[V] = v = snap(r)
         if type(r) in PLAIN and type(r) not in ATOM:
             ev[S] = grown(ev[S], r, v)
+        s = SH.get(id(o))
+        if s is not None and s.touch and evs[0] is not None and s.touch > evs[0][T] and ev[X] is None:
+            ev[X] = ("stale",)  # the container does not look any more as when it got its name
         self.s.append(ev)
         return r
 
@@ -2235,6 +2255,7 @@ class Frame:
                 i += len(o)
             s.vals[i] = v
             s.evs[i] = ev
+            s.touch = ev[T]
         elif t in DICTS:
             n = len(o)
             o[k] = v
@@ -2242,7 +2263,8 @@ class Frame:
         else:
             invoke(ev, operator.setitem, (o, k, v), NOKW, (evs[1], evs[2], evs[0]), NOKW, o, evs[1])
             ev[S] = evs[0]
-            changed(o, ev, evs)
+            if "__hc0__" not in getattr(getattr(t, "__setitem__", None), "__globals__", ()):  # what that one does is recorded
+                changed(o, ev, evs)
             if is_a(o, dict):
                 put_dict(o, k, v, ev, evs[2], False, nid, self.ctl)
             elif is_a(o, list) and type(k) is int:
@@ -2281,7 +2303,7 @@ class Frame:
             r = nd.fn(old, v)
             owner.v[nd.info[1]] = [nid, "aug", nd.kids(self), None, r, self.ctl, None, tick(), None, None]
             return r
-        evs = nd.kids(self)
+        evs = fresh_all(nd.kids(self), (old, v))
         ev = [nid, "aug", evs, None, None, self.ctl, None, tick(), None, None]
         r = binary(ev, nd.fn, nd.info[0], old, v, evs, self, True)
         ev[V] = snap(r)
@@ -2300,7 +2322,7 @@ class Frame:
 
     def a2(self, nid, o, k):
         nd = NODES[nid]
-        evs = nd.kids(self)
+        evs = fresh_all(nd.kids(self), (o,))
         ev = [nid, "sub", evs, None, None, self.ctl, None, tick(), None, None]
         r = getitem(ev, o, k, evs)
         ev[V] = snap(r)
@@ -2539,6 +2561,10 @@ class Frame:
                 self.v[k] = [nid, "set", (src or e,), src, snap(v), ev, None, tick(), None, None]
         return True
 
+    def mz(self, nid, d):
+        """None of the cases matched."""
+        self.cs[d] = self.ctl = [nid, "test", (self.lq,), None, False, self.cs[d - 1], None, tick(), None, None]
+
     def tg_(self, nid, d, v):
         return self.t(nid, d + 1, v)
 
@@ -2601,6 +2627,7 @@ class Frame:
         f.v = {}
         f.s = []
         f.m = self
+        f.ret = f.own = None
         if fn.gen:
             c = STARTS.pop(id(getframe(1)), None)
             f.own = c.ev if c is not None else None
@@ -2618,13 +2645,17 @@ class Frame:
             f.cs = {0: None}
             return f
         if c is not None:
-            if not fn.gen:
-                c.frame, c.node = f, fn.node
             evs = match(fn, params, c)
+            if evs is not None and not fn.gen:
+                c.frame, c.node = f, fn.node
         else:
             evs = None
         if evs is None:
             c = c or ST.opq
+            if c is not None and c.frame is not None:  # that one has got to its function: Python itself called this one
+                c = by_python()
+            if ST.later and get_ident() != ST.thread:
+                c = handed(fn, params) or c
             evs = []
             if c is not None and fn.name == "__post_init__" and params:
                 fields_from_args(c.ev, params[0], type(params[0]), (), c)
@@ -2654,8 +2685,11 @@ class Frame:
                 v[key] = e
             else:
                 x = None
-                if e is not None and (e is fn.defaults.get(key) or (key == fn.var or key == fn.kw) and not p):
-                    x = ("default",)
+                if e is not None:
+                    if e is fn.defaults.get(key):
+                        x = ("default",)
+                    elif (key == fn.var or key == fn.kw) and not p:
+                        x = ("rest",)
                 v[key] = [pn, "param", (e,), e, snap(p), ctl, x, n, None, None]
             i += 1
         return f
@@ -2665,7 +2699,9 @@ class Frame:
         if type(v) not in ATOM:
             evs = (fresh(evs[0], v),)
         r = [nid, "ret", evs, evs[0], snap(v), self.ctl, None, tick(), None, None]
-        ST.lr = (v, r)
+        ST.lr = self.ret = (v, r)
+        if self.own is not None:
+            ST.last = (v, r)  # it will be the value of a StopIteration
         if NODES[nid].info or get_ident() != ST.thread:
             # A coroutine or another thread: the result may arrive by way of asyncio.gather or a future.
             hand_over(v, r)
@@ -2677,6 +2713,8 @@ class Frame:
         offer(v, ev, self.own)
         if NODES[nid].info:
             hand_over(v, ev)
+        if self.v.get("yield"):
+            self.v["yield"].append(None)
         return v
 
     def yr(self, nid, v):
@@ -2860,6 +2898,8 @@ class Frame:
     def ge(self, nid, v):
         e = self.s.pop()
         offer(v, [nid, "yield", (e,), e, snap(v), self.ctl, None, tick(), None, None], self.own)
+        if self.drop:
+            self.drop.append(None)  # what was left out before this did not make it end empty
         return v
 
     def cg(self, nid, v):
@@ -2876,7 +2916,7 @@ class Frame:
         nd = NODES[nid]
         ST.lr = None
         ev = [nid, nd.kind, (), None, snap(r), self.ctl, None, tick(), None, None]
-        ev[W] = tuple(g.drop) + (g.it0[1], current(g.it0[0]))
+        ev[W] = tuple([e for e in g.drop if e is not None]) + (g.it0[1], current(g.it0[0]))
         if not g.acc and g.it0[1] is not None and g.it0[1][W]:  # was it used up?
             ev[W] += tuple([e for e in g.it0[1][W] if e is not None and e[K] == "used"])
         acc = g.acc
@@ -2955,6 +2995,35 @@ def spread(ev, evs, n, names):
     return tuple(aevs), kevs
 
 
+def is_default(fn, name, v):
+    """Whether a parameter has its default. A functools.partial can have given it something else."""
+    e = fn.defaults[name]
+    return e is None or type(v) not in ATOM or type(e[V]) not in ATOM or type(e[V]) is type(v) and (e[V] == v or v != v)
+
+
+def by_python():
+    """For functions that are not called by the program's own hand, such as __getattr__ and __exit__: the line that did it."""
+    for f in user_frames(getframe(2).f_back):
+        F = frame_of(f)
+        if F is not None:
+            key = f.f_code, f.f_lineno, "line"
+            if key not in NAMES_AT:
+                NAMES_AT[key] = statement_at(f.f_code.co_filename, f.f_lineno)
+            return Call([NAMES_AT[key], "call", (), None, None, F.ctl, None, tick(), None, None], (), NOKW, (), NOKW)
+    return None
+
+
+def handed(fn, params):
+    """The call that gave a function to a pool of threads together with its arguments."""
+    code = getframe(2).f_code
+    for i, c in enumerate(ST.later):
+        for j, x in enumerate(c.args):
+            if type(x) is FUNCTION and x.__code__ is code and len(c.args) - j - 1 == len(params) and all(map(operator.is_, c.args[j + 1 :], params)):
+                del ST.later[i]
+                return c
+    return None
+
+
 def match(fn, params, c):
     """Events for a function's parameters, if this is the call that c describes. Ends with how many are `self`."""
     args = c.args
@@ -2987,7 +3056,7 @@ def match(fn, params, c):
             evs.append(kevs[pos[i]])
         elif pos[i] in c.kw:
             evs.append(None)
-        elif pos[i] not in fn.defaults:
+        elif pos[i] not in fn.defaults or not is_default(fn, pos[i], params[i]):
             return None  # the function was called by something else, with an argument that is not in this call
         else:
             evs.append(fn.defaults[pos[i]])
@@ -2997,6 +3066,8 @@ def match(fn, params, c):
         evs.append([c.ev[N], "tuple", rest, None, snap(params[j]), c.called(), None, tick(), rest, None])
         j += 1
     for name in fn.kwonly:
+        if name not in c.kw and name in fn.defaults and not is_default(fn, name, params[j]):
+            return None
         evs.append(kevs.get(name) if name in c.kw else fn.defaults.get(name))
         j += 1
     if fn.kw is not None:
@@ -3026,7 +3097,7 @@ def call(F, ev, func, a, k, aevs, kevs):
             r = invoke(ev, func, a, k, aevs, kevs, o, None)
             if type(r) in STARTED:
                 started(r, ev, a, k, aevs, kevs, o)
-            if func.__name__ == "shuffle" and isinstance(o, random.Random):
+            if getattr(func, "__name__", "") == "shuffle" and isinstance(o, random.Random):
                 shuffled(ev, a, F)
             if o is RANDOM:
                 if func.__name__ == "seed":
@@ -3049,6 +3120,10 @@ def call(F, ev, func, a, k, aevs, kevs):
         return cached(ev, func, a, k, aevs, kevs)
     if isinstance(func, type):
         return construct(ev, func, a, k, aevs, kevs)
+    if t is functools.partial and func in PARTIALS:
+        es, ks = PARTIALS[func]
+        if len(es) == len(func.args) and not any(x is HOLE for x in func.args):  # as if it had been called with all of them
+            return call(F, ev, func.func, (*func.args, *a), {**func.keywords, **k}, (*es, *aevs), {**ks, **kevs})
     return opaque(F, ev, func, a, k, aevs, kevs, func)
 
 
@@ -3059,6 +3134,8 @@ def at_home(func):
     return lambda *a, **k: carry(func, a, k)
 
 
+PARTIALS = weakref.WeakKeyDictionary()  # functools.partial object -> events of the arguments that it holds
+HOLE = getattr(functools, "Placeholder", object())
 CARRY = (lambda func, a, k: func(*a, **k)).__code__
 RANDOM = random.seed.__self__  # what the functions of the module random belong to
 MANAGERS = (contextlib._GeneratorContextManager, contextlib._AsyncGeneratorContextManager)
@@ -3105,6 +3182,9 @@ def construct(ev, cls, a, k, aevs, kevs):
     r = invoke(ev, cls, a, k, aevs, kevs, None, None, True)
     if type(r) not in PLAIN:
         enrich(ev, r, Call(ev, a, k, aevs, kevs))
+        if type(r) is functools.partial and a:
+            es, ks = PARTIALS.get(a[0], ((), {})) if type(a[0]) is functools.partial else ((), {})
+            PARTIALS[r] = (*es, *aevs[1:]), {**ks, **kevs}
     return r
 
 
@@ -3132,6 +3212,8 @@ def opaque(F, ev, func, a, k, aevs, kevs, self_=None, sev=None):
         t = type(x)
         if t in ATOM:
             continue
+        if t is FUNCTION and i < len(a) - 1 and "__hc0__" in x.__globals__:
+            ST.later.append(Call(ev, a, k, aevs, kevs))
         if t in PLAIN or id(x) in ATTR:
             if sizes is None:
                 sizes = []
@@ -3252,7 +3334,6 @@ def method_model(t, name):
 
 
 MODELS = {}  # function or class -> model; models.py fills it
-import functools  # noqa: E402
 
 PROPERTY = (property, functools.cached_property, types.DynamicClassAttribute)
 LRU = type(functools.lru_cache(lambda: 0))
@@ -3285,6 +3366,7 @@ def put_dict(o, k, v, ev, ke, new, nid, ctl):
         s.evs[h] = (v, ev, ke)
         s.cur = [nid, "mut", (ev,), None, None, ctl, None, tick(), None, (s.cur,)]
     else:
+        s.touch = ev[T] if ev is not None else 0
         old = s.evs.get(h)
         s.evs[h] = (v, ev, old[2] if old is not None and old[2] is not None else ke)
 

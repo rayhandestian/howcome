@@ -458,7 +458,7 @@ function mount(root, data, options = {}) {
 
   const where = (nd) => (T.files.filter((f) => f.text).length > 1 ? `${T.files[nd.file].name.split("/").pop()} line ${nd.l0}` : `Line ${nd.l0}`);
 
-  function condition(c) {
+  function condition(c, mixed) {
     // How a test is put into words. For a loop, `where` goes before the rest, and it is empty otherwise.
     const nd = T.node(c);
     if (T.k[c] === "caught") return { text: T.show(c, 90), tail: `was caught on line ${nd.l0}` };
@@ -467,6 +467,8 @@ function mount(root, data, options = {}) {
     if (nd.kind === "call") return { text: T.source(nd).replace(/\s+/g, " "), tail: "let it through" }; // filter(), takewhile()
     if (T.asserts(c)) return { text: T.source(nd).replace(/\s+/g, " "), tail: "held" }; // pytest's version of one
     if (nd.kind === "case") return { text: "case " + T.source(nd), tail: "matched" };
+    if (nd.kind === "match") return { text: "match " + T.source(nd).replace(/\s+/g, " "), tail: "found no case for it" };
+    if (mixed) return { text: T.source(nd).replace(/\s+/g, " "), tail: "was not true" }; // it was not always the same
     return { text: T.source(nd).replace(/\s+/g, " "), tail: `${T.wasBool(c) ? "was" : "counted as"} ${T.text(c)}` };
   }
 
@@ -570,25 +572,31 @@ function mount(root, data, options = {}) {
     if (step.because) {
       const c = step.path[0].e;
       const { text, tail, loop } = condition(c);
-      const { how, of } = T.reason(step);
+      const { how, of } = T.reason(step, S.steps[i - 1]);
       const again = step.left && T.again(step.of) ? " again" : "";
       const about = of >= 0 ? T.node(step.left ? step.of : of) : null;
       const head = { left: about && [where(about), ` did not change it${again}, because`], out: ["The loop was left there, because"], end: ["Nothing ended it early, because"], fell: ["It came that far because"], absent: ["It was left out there, because"], picked: ["It was picked because"], ran: about && [where(about), " ran because"] }[how];
       li.append(num, h("p", { class: "at" }, head ?? "That happened because"));
       if (T.k[c] === "caught") li.append(h("p", { class: "cond" }, h("mark", { class: "why" }, text), " " + tail));
       else {
-        const n = step.left ? new Set(S.steps.slice(0, i).flatMap((s) => s.kept ?? []).filter((q) => T.n[q] === T.n[step.of] && T.alike(T.c[q], c))).size : how === "end" || how === "fell" ? T.times(c) : 1;
+        const n = step.left ? new Set(S.steps.slice(0, i).flatMap((s) => s.held).filter((q) => T.n[q] === T.n[step.of] && T.alike(T.c[q], c))).size : how === "end" || how === "fell" ? T.times(c) : 1;
         const there = ` on ${where(nd).replace(/^Line/, "line")}`;
         li.append(h("p", { class: "cond" }, h("code", {}, text), loop ? there : "", " ", h("mark", { class: "why" }, tail), n > 1 ? `, ${n} times` : "", loop ? "" : there));
         const v = values(step, i);
         if (v.any && !["True", "False"].includes(v.el.textContent)) li.append(v.el);
+      }
+      const z = T.broke(S.steps.slice(0, i), step);
+      if (z >= 0) {
+        const { text, tail } = condition(z);
+        li.append(h("p", { class: "because" }, "after that the loop was left, because ", chip(z, "why", () => turn(i, z, true), text), ` ${tail} on ${where(T.node(z)).replace(/^Line/, "line")}`));
       }
       return li;
     }
     if (step.kind === "param") {
       const call = T.c[step.path[0].e];
       const by = call >= 0 && T.k[call] === "called" && T.node(call).l0 ? where(T.node(call)).replace(/^Line/, "line") : "";
-      if (T.byDefault(step.path[0].e)) li.append(num, h("p", { class: "at" }, `${where(nd)} has it as the default of `, h("code", {}, nd.label), by ? `, because the call on ${by} does not give it` : ""));
+      if (T.byDefault(step.path[0].e) && T.x[step.path[0].e].rest) li.append(num, h("p", { class: "at" }, `${where(nd)} has nothing for `, h("code", {}, nd.label), by ? `, because the call on ${by} gives nothing more` : ""));
+      else if (T.byDefault(step.path[0].e)) li.append(num, h("p", { class: "at" }, `${where(nd)} has it as the default of `, h("code", {}, nd.label), by ? `, because the call on ${by} does not give it` : ""));
       else li.append(num, h("p", { class: "at" }, `${where(nd)} was given it as `, h("code", {}, nd.label), by ? `, by the call on ${by}` : ""));
       li.append(h("code", { class: "vals" }, `${nd.label} = `, chip(step.path[0].e, "on", () => {}, T.show(step.path[0].e))));
       const { conds } = under(step, i);
@@ -631,21 +639,36 @@ function mount(root, data, options = {}) {
     }
     const sieved = T.sieved(step);
     if (sieved) {
-      const [g, n] = sieved;
-      const { text, tail } = condition(g);
-      const there = T.node(g).l0 === nd.l0 ? "" : ` on ${where(T.node(g)).replace(/^Line/, "line")}`;
-      const by = chip(g, "why", () => turn(i, g, true), text);
-      if (T.node(g).kind === "call") li.append(h("p", { class: "because" }, "nothing got through: ", by, `${there} kept ${n > 1 ? `all ${n}` : "it"} out`)); // filter() and the like
-      else li.append(h("p", { class: "because" }, "nothing got through, because ", by, ` ${tail}${there}${n > 1 ? `, ${n} times` : ""}`));
+      const [these, more] = sieved;
+      const words = more ? "nothing more got through" : "nothing got through";
+      const said = these.map(([g, n, mixed]) => {
+        const { text, tail } = condition(g, mixed);
+        const there = T.node(g).l0 === nd.l0 ? "" : ` on ${where(T.node(g)).replace(/^Line/, "line")}`;
+        const by = chip(g, "why", () => turn(i, g, true), text);
+        if (T.node(g).kind === "call") return [by, `${there} kept ${n > 1 ? `all ${n}` : "it"} out`]; // filter() and the like
+        return [by, ` ${tail}${there}${n > 1 ? `, ${n} times` : ""}`];
+      });
+      if (T.node(these[0][0]).kind === "call") li.append(h("p", { class: "because" }, words, ": ", ...said[0]));
+      else li.append(h("p", { class: "because" }, words, ", because ", ...said.flatMap((s, j) => (j ? [" and ", ...s] : s))));
     }
-    for (const { e } of step.path) {
-      if (T.x[e] && T.x[e].absent && T.p[e][1] >= 0) li.append(h("p", { class: "note" }, "There is no ", chip(T.p[e][1], "", () => turn(i, T.p[e][1]), T.show(T.p[e][1])), T.x[e].gone ? " in it any more" : " in it", T.x[e].absent === 1 ? "." : [", but there is ", h("code", {}, T.x[e].absent), "."]));
+    let nothing = false;
+    for (const [j, { e, made: here }] of step.path.entries()) {
+      const key = T.x[e] && T.x[e].absent ? T.asked(e)[1] : -1;
+      if (key >= 0) {
+        const attr = T.node(e).label === "getattr";
+        li.append(h("p", { class: "note" }, attr ? "It has no " : "There is no ", chip(key, "", () => turn(i, key), T.show(key)), attr ? "" : T.x[e].gone ? " in it any more" : " in it", T.x[e].absent === 1 ? "." : [", but there is ", h("code", {}, T.x[e].absent), "."]));
+      }
+      const said = T.written(e, here);
+      if (said >= 0) li.append(h("p", { class: "note" }, h("code", {}, T.show(said)), ` is written on ${where(T.node(said)).replace(/^Line/, "line")}: `, h("code", {}, T.brief(T.nodes[T.node(said).stmt]))));
       const made = T.k[e] === "sub" ? T.s[e] : -1;
       if (made >= 0 && T.k[made] === "default" && T.n[made] === T.n[e] && T.p[e][1] >= 0) li.append(h("p", { class: "note" }, "There was no ", chip(T.p[e][1], "", () => turn(i, T.p[e][1]), T.show(T.p[e][1])), " in it, so that was made.")); // defaultdict
-      const comp = ["listcomp", "setcomp", "dictcomp"].includes(T.k[e]) && T.isEmpty(e) && !(T.w[e] || []).some((q) => q >= 0 && T.k[q] === "used");
-      if (!sieved && (comp || (T.x[e] && T.x[e].el && !T.x[e].el.length))) li.append(h("p", { class: "note" }, "There was nothing to go through."));
-      const used = (T.w[e] || []).find((q) => q >= 0 && T.k[q] === "used");
-      if (used !== undefined) li.append(h("p", { class: "note" }, "It was used up by then: ", where(T.node(used)).replace(/^Line/, "line"), " had gone through all of it."));
+      const used = T.used(e, j ? step.path[j - 1].e : step.came);
+      const comp = ["listcomp", "setcomp", "dictcomp"].includes(T.k[e]) && T.isEmpty(e) && used < 0;
+      if (!sieved && !nothing && (comp || (T.x[e] && T.x[e].el && !T.x[e].el.length))) {
+        li.append(h("p", { class: "note" }, "There was nothing to go through."));
+        nothing = true;
+      }
+      if (used >= 0) li.append(h("p", { class: "note" }, "It was used up by then: ", where(T.node(used)).replace(/^Line/, "line"), " had gone through all of it."));
     }
     li.append(...origins(step, i));
     const mut = step.path.find((p) => T.k[p.e] === "mut");
@@ -677,7 +700,9 @@ function mount(root, data, options = {}) {
   function origins(step, i) {
     const told = new Set();
     for (const s of S.steps.slice(0, i)) T.origins(s, told);
-    return T.origins(step, told).map(({ how, q, who }) => {
+    const next = S.steps[i + 1];
+    const shown = (q) => next && !next.because && next.stmt === T.node(q).stmt; // that comes next
+    return T.origins(step, told).filter(({ q }) => !shown(q)).map(({ how, q, who }) => {
       if (how === "class") {
         let made = T.s[q];
         while (made >= 0 && ["now", "kept", "twin"].includes(T.k[made])) made = T.s[made];

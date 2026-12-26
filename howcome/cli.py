@@ -148,6 +148,8 @@ def ask(argv):
     if o.why or o.at:
         tale = Tale(trace)
         found = tale.find(line=place[0], col=place[1]) if place else tale.find(o.why)
+        if found:
+            found = tale.beside(found) or False
         if not o.quiet:
             print(flush=True)
         if not found:

@@ -58,7 +58,7 @@ CASES = {
     'nothing for *rest': (
         'def show(a, *rest):\n    return rest\nprint(show(1))\n',
         '()',
-        ['rest = () by default, because the call on line 3 does not give it', '!gave ()'],
+        ['rest = (), because the call on line 3 gives nothing more', '!gave ()'],
     ),
     'default that was returned': (
         "def get(d, key, default=None):\n    if key not in d:\n        return default\n    return d[key]\nages = {'ann': 31, 'bob': 40}\ndel ages['bob']\nprint(get(ages, 'bob'))\n",
@@ -645,6 +645,181 @@ CASES = {
         "os.remove('n.txt')\nprint('n is', n)\n",
         "n is 7",
         ["int('7\\n') gave 7", "line 3: f.write(str(len('abc') + 4) + '\\n')", "3 + 4"],
+    ),
+    "two runs of one line": (
+        'a, b = 0, 1\nfor _ in range(5):\n    a, b = b, a + b\nprint(a)\n',
+        '5',
+        ['line 3, round 5', 'line 3, round 4', '2 + 3 gave 5', 'line 3, round 2', '1 + 1 gave 2', 'line 1: a, b = 0, 1'],
+    ),
+    "a dict filled later": (
+        'box = {"n": 0, "m": 0}\nfor k in [1, 5, 1]:\n    if k > 3:\n        box["n"] = k\nprint(box)\n',
+        '{',
+        ['line 1: box = {', '!could have changed'],
+    ),
+    "reduced and extended": (
+        'b = [4]\nb.pop()\nb += []\nprint("left" if b else "nothing")\nd = {"a": 1}\nd["b"] = 2\nd |= {"c": 3}\nprint(len(d))\n',
+        'nothing',
+        ['[] += []'],
+    ),
+    "called by Python itself": (
+        'class Plain:\n    def __getattr__(self, name):\n        return "dyn " + name\n\n\ndef show(p):\n    return p.color\n\n'
+        '\ndef page(p):\n    return show(p)\n\n\nprint(page(Plain()))\n',
+        'color',
+        ["given as name = 'color' by the call on line 7"],
+    ),
+    "__exit__": (
+        'class Timer:\n    def __enter__(self):\n        return self\n\n    def __exit__(self, kind, value, tb):\n'
+        '        self.failed = kind is not None\n\n\ndef job(t, n):\n    with t:\n        n += 1\n\n\nt = Timer()\njob(t, 5)\n'
+        'print(t.failed)\n',
+        'False',
+        ['given as kind = None by the call on line 10'],
+    ),
+    "called by sum()": (
+        'class Row:\n    def __getitem__(self, i):\n        if i > 2:\n            raise IndexError(i)\n        return i * 10\n'
+        '\n\ndef total(r):\n    return sum(r)\n\n\ndef report(r):\n    return total(r)\n\n\nprint(report(Row()))\n',
+        '30',
+        ['given as i = 2 by the call on line 9'],
+    ),
+    "called by eval()": (
+        'def area(w, h):\n    return w * h\n\n\ndef compute(formula):\n    return eval(formula, {"area": area})\n\n\n'
+        'def outer(x):\n    return compute(x)\n\n\nprint(outer("area(3, 4)"))\n',
+        '12',
+        ['given as w = 3 by the call on line 6'],
+    ),
+    "a pool of threads": (
+        'from concurrent.futures import ThreadPoolExecutor\n\n\ndef neg(n):\n    return -n\n\n\n'
+        'with ThreadPoolExecutor(2) as pool:\n    jobs = [pool.submit(neg, n) for n in range(1, 5)]\n'
+        'print([j.result() for j in jobs])\n',
+        '-2',
+        ['given as n = 2 by the call on line 9', 'line 9, round 2', 'n = 2'],
+    ),
+    "used up later": (
+        'rows = map(str, [1, 2])\nfirst = list(rows)\nsecond = list(rows)\nprint(first)\nprint(second)\n',
+        "['",
+        ["list(<map>) gave ['1', '2']", '!used up'],
+    ),
+    "used up before": (
+        'rows = map(str, [1, 2])\nfirst = list(rows)\nsecond = list(rows)\nprint(first)\nprint(second)\n',
+        '[]',
+        ['it was used up by then: line 2 had gone through all of it'],
+    ),
+    "the else of a loop": (
+        'def label(xs):\n    text = "small"\n    for x in xs:\n        text = "large"\n    else:\n'
+        '        text = "all " + text\n    return text\n\n\nprint(label([]))\n',
+        'small',
+        ['line 6: text = "all " + text', '!only because', '!could have changed', 'line 2: text = "small"'],
+    ),
+    "functools.partial": (
+        'import functools\n\n\ndef f(a, c=3):\n    return c\n\n\ng = functools.partial(f, c=9)\nprint(g(1))\n',
+        '9',
+        ['given as c = 9', 'line 8: g = functools.partial(f, c=9)', '!by default'],
+    ),
+    "no keywords": (
+        'def f(**kw):\n    return kw\n\n\nprint(f())\n',
+        '{}',
+        ['kw = {}, because the call on line 5 gives nothing more'],
+    ),
+    "a method that sets nothing": (
+        'class Store:\n    def __init__(self):\n        self.data = {}\n\n    def __setitem__(self, k, v):\n'
+        '        if v is None:\n            return\n        self.data[k] = v\n\n    def __len__(self):\n'
+        '        return len(self.data)\n\n\ns = Store()\ns["a"] = 1\ns["b"] = None\ns["c"] = None\nprint(bool(s))\n',
+        'True',
+        ['line 14: s = Store()', '!the last of'],
+    ),
+    "two tests in a comprehension": (
+        'print([x for x in [1, 5, 9] if x > 1 if x < 0])\n',
+        '[]',
+        ['because `x < 0` was False, 2 times and `x > 1` was False', 'it came that far because `x > 1` was True', '!picked'],
+    ),
+    "false in different ways": (
+        'xs = [5, 6, 0, None]\nprint([x for x in xs if x and x > 10])\n',
+        '[]',
+        ['`x and x > 10` was not true, 4 times'],
+    ),
+    "a loop that never ran, three times": (
+        'def roman(n):\n    out = ""\n    for v in [10, 5, 1]:\n        while n >= v:\n            out += "x"\n'
+        '            n -= v\n    return out\n\n\nprint(repr(roman(0)))\n',
+        "''",
+        ['line 5 did not change it, because `n >= v` was False on line 4, 3 times'],
+    ),
+    "return and finally": (
+        'def job(n):\n    try:\n        return n * 2\n    finally:\n        print("bye")\n\n\nx = 5\ny = job(x)\nprint(y)\n',
+        '10',
+        ['line 3: return n * 2', 'return 5 * 2', 'given as n = 5'],
+    ),
+    "return in a with": (
+        'class Conn:\n    def __init__(self):\n        self.open = 0\n\n    def __enter__(self):\n        self.open += 1\n'
+        '        return self\n\n    def __exit__(self, *a):\n        self.open -= 1\n\n\nconn = Conn()\n\n\ndef load(q):\n'
+        '    with conn:\n        return q * 2\n\n\nx = 4\ny = load(x)\nprint(y)\n',
+        '8',
+        ['line 18: return q * 2', 'return 4 * 2', 'given as q = 4'],
+    ),
+    "nothing in the next list": (
+        'rows = [1, 5, 8]\nbig = [r for r in rows if r > 10]\nprint([r * 2 for r in big])\n',
+        '[]',
+        ['there was nothing to go through', 'line 2: big = [r for r in rows if r > 10]', '`r > 10` was False, 3 times'],
+    ),
+    "a sum with zero": (
+        'class Counter:\n    def __init__(self):\n        self.n = 0\n\n    def add(self, k):\n        self.n = self.n + k\n\n'
+        '\nd = Counter()\nd.add(5)\nprint(d.n)\n',
+        '5',
+        ['self.n = 0 + 5', 'given as k = 5', 'line 10: d.add(5)'],
+    ),
+    "one less every round": (
+        'lives = 3\nfor hit in "ab":\n    lives = lives - 1\nprint(lives)\n',
+        '1',
+        ['lives = 2 - 1', 'lives = 3 - 1', 'line 1: lives = 3'],
+    ),
+    "where a price is written": (
+        'prices = {"tea": 3}\norder = [("tea", 1)]\nfor item, n in order:\n    print(prices[item])\n',
+        '3',
+        ['3 is written on line 1: prices = {"tea": 3}', "item = 'tea'"],
+    ),
+    "no such attribute": (
+        'class C:\n    pass\n\n\nc = C()\ncolor = None\nif color:\n    c.size = 5\nprint(getattr(c, "size", 7))\n',
+        '7',
+        ["it has no 'size'", 'line 5: c = C()'],
+    ),
+    "a generator with a name": (
+        'evens = (x for x in [1, 3, 5] if x % 2 == 0)\nprint(next(evens, "no even"))\n',
+        'no even',
+        ['nothing got through, because `x % 2 == 0` was False on line 1, 3 times'],
+    ),
+    "no case for it": (
+        'speed = 3\nmode = "auto"\nmatch mode:\n    case "manual":\n        speed = 6\nprint(speed)\n',
+        '3',
+        ['line 1: speed = 3', 'line 5 did not change it, because `match mode` found no case for it on line 3', "'auto'", 'line 2: mode = "auto"'],
+    ),
+    "what a coroutine returns": (
+        'def averager():\n    total = 0\n    while (v := (yield)) is not None:\n        total += v\n    return total\n\n\n'
+        'co = averager()\nnext(co)\nfor v in [10, 20]:\n    co.send(v)\ntry:\n    co.send(None)\n'
+        'except StopIteration as stop:\n    result = stop.value\nprint(result)\n',
+        '30',
+        ['line 5: return total', '10 += 20'],
+    ),
+    "left before it was found": (
+        'def gap(xs):\n    found = None\n    for a, b in zip(xs, xs[1:]):\n        if b < a:\n            break\n'
+        '        if b - a > 3:\n            found = (a, b)\n    return found\n\n\nprint(gap([1, 2, 4, 3, 9]))\n',
+        'None',
+        ['because `b - a > 3` was False on line 6, 2 times', 'after that the loop was left, because `b < a` was True on line 4'],
+    ),
+    "one of two pairs": (
+        'def look(xs, i):\n    return xs[i] if i < len(xs) else (None, None)\n\n\nkind, text = look([("a", 1)], 1)\n'
+        'print(text)\n',
+        'None',
+        ['(None, None)', '1 < 1 gave False'],
+    ),
+    "a csv writer": (
+        'import csv\nimport sys\n\nw = csv.writer(sys.stdout)\n'
+        'w.writerows([r["id"], r["note"]] for r in [{"id": 1, "note": "x"}])\nimport io\nbuf = io.StringIO()\n'
+        'csv.writer(buf).writerows([r["id"], r["note"]] for r in [{"id": 1, "note": "x"}])\nprint(buf.getvalue())\n',
+        'x',
+        ['writerows', '!1.writerows'],
+    ),
+    "a list in a dict": (
+        'w = {}\nw.setdefault("k", []).append(1)\nw["k"].append(2)\nprint(w)\n',
+        '[',
+        ['line 4: print(w)', 'line 2:', 'line 3:', '!line 4: print(w)\n  4'],
     ),
 }  # fmt: skip
 

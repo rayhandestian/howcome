@@ -150,11 +150,12 @@ def from_name(e, attr):
 
 
 def item_key(e):
-    """The key in d["key"] or d[0], written so that it can be compared with a value of the trace. For d[name], (name,)."""
+    """The key in d["key"] or d[0], written so that it can be compared with a value of the trace. For d[name], (name,).
+    "?" if it is something else."""
     if isinstance(e, ast.Name):
         return (e.id,)
     v = e.value if isinstance(e, ast.Constant) else None
-    return f"s:{v}" if type(v) is str else f"i:{v}" if type(v) is int else None
+    return f"s:{v}" if type(v) is str else f"i:{v}" if type(v) is int else "?"
 
 
 class Rewriter:
@@ -1141,9 +1142,9 @@ class Rewriter:
             if isinstance(r, ast.Attribute) and isinstance(r.value, ast.Name):
                 note(attrs, (r.value.id, r.attr, item), s)
             elif isinstance(r, ast.Name):
-                note(names, (r.id, item) if item else r.id, s)
+                note(names, (r.id, item), s)
             elif isinstance(root(t), ast.Name):
-                note(names, root(t).id, s)
+                note(names, (root(t).id, "?"), s)
 
         def target(t, s):
             if isinstance(t, ast.Name):
@@ -1276,15 +1277,18 @@ class Rewriter:
         nd.info = escapes(s.body, loop_only=True)
         jumps = any(isinstance(x, (ast.Return, ast.Raise)) for x in body_walk(s.body))
         changed = self.changes(s.body)
+        other = self.changes(s.orelse)
         later, self.later = self.later, []
         self.guard(s.body, nd, "true")
         s.test = self.F("t", self.num(nd.id, s), self.num(d, s), self.operands(nd, [s.test])[0], at=self.blamed(s.test))
         self.stmt = 0
         s.body = self.block(s.body)
         s.orelse = self.block(s.orelse)
+        if s.orelse and not (nd.info if nd.kind == "while" else nd.info[1]):  # it always gets there
+            s.orelse = self.settle(d, False, s.orelse[0]) + s.orelse
         self.later = later
         self.depth -= 1
-        return [s] + self.skip(changed, None, s, "after") + self.settle(d, jumps, s)
+        return [s] + self.skip(changed, other, s, "after") + self.settle(d, jumps, s)
 
     def s_For(self, s):
         nd = self.node(s, "for", self.target_name(s.target))
@@ -1298,6 +1302,7 @@ class Rewriter:
         shape = self.target_shape(s.target)
         nd.info = (shape or "?", escapes(s.body, loop_only=True))
         changed = self.changes([s])
+        other = self.changes(s.orelse)
         later, self.later = self.later, []
         n, dd = self.num(nd.id, s), self.num(d, s)
         it = self.operands(nd, [s.iter])[0]
@@ -1316,9 +1321,11 @@ class Rewriter:
         s.body = start + self.block(s.body)
         self.bound = bound
         s.orelse = self.block(s.orelse)
+        if s.orelse and not (nd.info if nd.kind == "while" else nd.info[1]):  # it always gets there
+            s.orelse = self.settle(d, False, s.orelse[0]) + s.orelse
         self.later = later
         self.depth -= 1
-        return [s] + self.skip(changed, None, s, "after") + self.settle(d, jumps, s)
+        return [s] + self.skip(changed, other, s, "after") + self.settle(d, jumps, s)
 
     s_AsyncFor = s_For
 
@@ -1391,14 +1398,21 @@ class Rewriter:
     s_TryStar = s_Try
 
     def s_Match(self, s):
-        nd = self.node(s, "match", None, self.pos(s.subject))
+        nd = whole = self.node(s, "match", None, self.pos(s.subject))
         self.begin(nd)
         self.depth += 1
         d = self.depth
         s.subject = self.F("ms", self.num(nd.id, s), self.operands(nd, [s.subject])[0], at=s.subject)
         self.stmt = 0
         jumps = any(escapes(c.body) for c in s.cases)
-        for c in s.cases:
+        changed = [self.changes(c.body) for c in s.cases]
+        for i, c in enumerate(s.cases):
+            others = {}, {}
+            for j, them in enumerate(changed):
+                if j != i:
+                    for all_of_them, some in zip(others, them):
+                        for k, stmts in some.items():
+                            all_of_them.setdefault(k, []).extend(stmts)
             names = []
             for p in ast.walk(c.pattern):
                 n = getattr(p, "name", None) or getattr(p, "rest", None)
@@ -1418,9 +1432,18 @@ class Rewriter:
                 self.stmt = 0
                 test = self.F("tg_", self.num(g.id, c.guard), self.num(d, c.guard), v, at=c.guard)
                 c.guard = self.place(ast.BoolOp(ast.And(), [hook, test]), c.guard)
-                c.body = self.block(c.body)
+                c.body = self.skip(others, changed[i], c.body[0]) + self.block(c.body)
             else:
-                c.body = [ast.copy_location(ast.Expr(hook), c.pattern)] + self.block(c.body)
+                c.body = [ast.copy_location(ast.Expr(hook), c.pattern)] + self.skip(others, changed[i], c.body[0]) + self.block(c.body)
+        if s.cases[-1].guard is not None or not takes_all(s.cases[-1].pattern):
+            every = {}, {}
+            for them in changed:
+                for all_of_them, some in zip(every, them):
+                    for k, stmts in some.items():
+                        all_of_them.setdefault(k, []).extend(stmts)
+            if jumps or any(every):
+                last = self.stmt_call("mz", self.num(whole.id, s), self.num(d, s), at=s)
+                s.cases.append(ast.match_case(ast.copy_location(ast.MatchAs(None, None), s.cases[-1].pattern), None, [last] + self.skip(every, None, s)))
         self.depth -= 1
         return [s] + self.settle(d, jumps, s)
 
@@ -1443,6 +1466,13 @@ class Rewriter:
         for nd in NODES[self.first :]:
             nd.kids = fetcher(nd.plan)
         return self.tree
+
+
+def takes_all(p):
+    """Whether a pattern matches everything."""
+    if isinstance(p, ast.MatchOr):
+        return any(takes_all(q) for q in p.patterns)
+    return isinstance(p, ast.MatchAs) and (p.pattern is None or takes_all(p.pattern))
 
 
 class DoubleStar(ast.expr):
