@@ -39,10 +39,10 @@ console.log(real(JSON.stringify({ found: found && [found.a, found.b, found.e], a
   const steps = t.steps(path);
   return {
     token: [k.a, k.b, k.e],
-    steps: steps.map((s) => [
+    steps: steps.map((s, j) => [
       s.kind, s.root, s.because ? (s.left ? 2 : s.path[0].out ? 3 : 1) : 0, s.because ? s.of : -1, (s.kept ?? []).length,
       s.kind === "input" ? "" : t.pieces(s.root).map((q) => q.text).join(""),
-      t.brief(t.nodes[t.node(s.root).stmt]), (t.excerpt(s) ?? []).join(""), t.inner(s), t.times(s.path[0].e), t.fills(s.root).n, t.filter(s), t.sieved(s), s.held.length, s.came, s.path.map((p) => t.written(p.e, p.made)), t.broke(steps, s), t.origins(s).map((o) => [o.how, o.q, o.who]),
+      t.brief(t.nodes[t.node(s.root).stmt]), (t.excerpt(s) ?? []).join(""), t.inner(s), t.times(s.path[0].e), t.fills(s.root).n, t.filter(s), t.sieved(s), s.held.length, s.came, s.path.map((p) => t.written(p.e, p.made)), t.broke(steps, s), s.because && s.left ? t.often(steps.slice(0, j + 1), s) : 0, t.origins(s).map((o) => [o.how, o.q, o.who]),
     ]),
     runs: t.runs(steps),
   };
@@ -99,8 +99,9 @@ def compare(trace, tmp_path, text=None):
              "" if s["kind"] == "input" else "".join(q if q.__class__ is str else q[1] for q in tale.pieces(s["root"])),
              tale.brief(tale.nodes[tale.node(s["root"]).stmt]), "".join(tale.excerpt(s) or ()), tale.inner(s),
              tale.times(s["path"][0][0]), tale.fills(s["root"])[0], tale.filter(s), (z := tale.sieved(s)) and list(z),
-             len(s["held"]), s["came"], [tale.written(p[0], p[3]) for p in s["path"]], tale.broke(steps, s), [list(o) for o in tale.origins(s, set())]]
-            for s in steps
+             len(s["held"]), s["came"], [tale.written(p[0], p[3]) for p in s["path"]], tale.broke(steps, s),
+             tale.often(steps[:j + 1], s) if s["because"] == 2 else 0, [list(o) for o in tale.origins(s, set())]]
+            for j, s in enumerate(steps)
         ]  # fmt: skip
         assert js["steps"] == mine
         assert js["runs"] == [list(r) for r in tale.runs(steps)]

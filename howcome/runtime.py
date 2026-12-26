@@ -99,6 +99,7 @@ class State:
         self.thin = False
         self.thread = get_ident()
         self.sent = None  # what was just given to generator.send
+        self.fed = None  # the last "fed" event of the call that is in progress
         self.last = None  # (value, event) of what a generator returned last
         self.later = deque(maxlen=1000)  # calls that gave a function of the program to something that may run it later
         self.gave = {}  # id of a value -> (value, event of the coroutine's return)
@@ -130,7 +131,7 @@ class Source:
 
 
 class Shadow:
-    __slots__ = ("obj", "vals", "evs", "cur", "hint", "gone", "moved", "touch")
+    __slots__ = ("obj", "vals", "evs", "cur", "hint", "gone", "moved")
 
     def __init__(self, obj, vals, evs, cur):
         self.obj = obj
@@ -139,8 +140,17 @@ class Shadow:
         self.cur = cur  # the event of the last change in length
         self.hint = None
         self.gone = None  # what is no longer in it, and the event that took it out
-        self.touch = 0  # when an element was last replaced by another
-        self.moved = None  # the last time that something was added or taken away at the front
+        self.moved = ()  # the last times that elements were moved: (event, index of the first)
+
+    def shift(self, i, n):
+        """The elements from index i on have been moved by what `cur` did. The list had n of them before."""
+        if i < 0:
+            i = max(0, i + n)
+        self.moved = (*self.moved[-15:], (self.cur, i))
+
+    def who_moved(self, i, e):
+        """What moved an element with event e to index i, if anything did."""
+        return next((m for m, k in reversed(self.moved) if k <= i and m[T] > e[T]), None)
 
     def took(self, *keys):
         """The last change took these out. They are given as hk() has them."""
@@ -438,7 +448,36 @@ def hk(k):
         return k
     if t is tuple:
         return tuple([hk(x) for x in k])
-    return id(k) if t.__hash__ is not object.__hash__ else k
+    how = HASHED.get(t)
+    if how is None:
+        how = HASHED[t] = hashed(t)
+    if how == "id":
+        return id(k)
+    if how == "tuple":
+        return tuple([hk(x) for x in tuple.__iter__(k)])
+    if how == "frozenset":
+        return frozenset([hk(x) for x in k])
+    if how == "itself":
+        return k
+    return t, *[hk(getattr(k, n)) for n in how]
+
+
+HASHED = weakref.WeakKeyDictionary()  # type -> what hk() makes of its objects
+
+
+def hashed(t):
+    f = t.__hash__
+    if f is object.__hash__ or getattr(t, "__module__", "").partition(".")[0] in ("datetime", "decimal", "fractions", "uuid", "pathlib"):
+        return "itself"
+    if t is frozenset:
+        return "frozenset"
+    if f is tuple.__hash__ and t.__eq__ is tuple.__eq__ and t.__iter__ is tuple.__iter__:
+        return "tuple"
+    fields = getattr(t, "__dataclass_fields__", None)
+    made = lambda f: type(f) is FUNCTION and f.__code__.co_filename == "<string>"
+    if fields and made(f) and made(t.__eq__):
+        return [n for n, x in fields.items() if x._field_type.name == "_FIELD" and (x.compare if x.hash is None else x.hash)]
+    return "id"
 
 
 def elems(ev, n):
@@ -581,6 +620,10 @@ def dict_get(o, k, v):
     r = s.evs.get(hk(k))
     if r is not None and r[0] is v:
         return r[1]
+    if r is None and type(k) not in ATOM and len(s.evs) == len(o) <= 1000:  # a key like it, but not the same object
+        same = [t[1] for t in s.evs.values() if t[0] is v]
+        if len(same) == 1:
+            return same[0]
     if s.hint:
         h = s.hint.get(id(v))
         if h is not None and h[0] is v:
@@ -749,6 +792,25 @@ def grown(e, o, v=None):
     return [e[N], "now", (), e, v or snap(o), None, None, tick(), None, (cur,)]
 
 
+def outdated(picture, k, r):
+    """Whether an old picture of a container shows something else at k than r, which is there now."""
+    t, n, items = picture
+    if t == "=" or not items or n < 0:
+        return n == 0 and t != "="
+    if type(r) not in ATOM:
+        r = glance(r)
+    if t == "dict":
+        for a, b in items:
+            if a == k:
+                return b != r
+        return n <= len(items)
+    if type(k) is not int:
+        return False
+    if k < 0:
+        k += n
+    return k >= n or 0 <= k < len(items) and items[k] != r
+
+
 def fresh_all(evs, vals, first=0):
     """evs, with every operand from `first` on as it is now."""
     out = None
@@ -831,7 +893,8 @@ class Call:
 
 def invoke(ev, fn, args, kw, aevs, kevs=NOKW, self_=None, sev=None, ctor=False):
     """Calls code that may or may not be ours, and links the result to its return statement if it is."""
-    outer = ST.opq
+    outer, given = ST.opq, ST.fed
+    ST.fed = None
     ST.opq = ST.pend = c = Call(ev, args, kw, aevs, kevs, self_, sev, ctor)
     ST.lr = None
     d = ST.depth = ST.depth + 1
@@ -843,6 +906,14 @@ def invoke(ev, fn, args, kw, aevs, kevs=NOKW, self_=None, sev=None, ctor=False):
         ST.depth = d - 1
         ST.opq = outer
         ST.pend = None
+    if ST.ly is not None and ST.ly[0] is not r:
+        fed()
+    if ST.fed is not None:  # it went through a generator of the program, up to here
+        ev[W] = (*(ev[W] or ()), ST.fed)
+        for x in args:
+            if type(x) is GENERATOR and x.gi_frame is None:
+                run_out(x, 1, ev[N], None)
+    ST.fed = given
     lr = ST.lr
     if (lr is None or lr[0] is not r) and c.frame is not None and c.frame.ret is not None and c.frame.ret[0] is r:
         lr = c.frame.ret
@@ -1086,7 +1157,8 @@ def fed():
     old = None
     if w and w[-1] is not None and w[-1][K] == "fed":
         w, old = w[:-1], w[-1]
-    own[W] = (*w, [own[N], "fed", (e, old), None, None, None, None, tick(), None, None])
+    ST.fed = [own[N], "fed", (e, old), None, None, None, None, tick(), None, None]
+    own[W] = (*w, ST.fed)
 
 
 class It:
@@ -1591,6 +1663,7 @@ class Frame:
         "wv",  # and what they gave, if that goes to more than a name
         "at_line",  # where the error happened that was caught last
         "wok",  # whether the body of the last with ran to its end
+        "soft",  # whether it may hold back an exception
         "gs",  # frames of comprehensions being evaluated
         "cvs",  # middle values of chained comparisons
         "lx",
@@ -1705,6 +1778,8 @@ class Frame:
     def uo(self, nid, a):
         nd = NODES[nid]
         evs = nd.kids(self)
+        if type(a) in PLAIN and type(a) not in ATOM and nd.label != "not ":
+            evs = (fresh(evs[0], a),)
         ev = [nid, "op", evs, None, None, self.ctl, None, tick(), None, None]
         if type(a) in PLAIN:
             r = nd.fn(a)
@@ -1810,6 +1885,8 @@ class Frame:
         e = s.pop()
         yes = s.pop()
         t = s.pop()
+        if type(r) not in ATOM:
+            e = fresh(e, r)
         s.append([nid, "ifexp", (t, e, None) if yes else (t, None, e), e, snap(r), self.ctl, None, tick(), None, None])
         return r
 
@@ -1831,6 +1908,11 @@ class Frame:
                 member = a and a.get(getattr(o, "_name_", None))
                 if member:
                     ev[S] = member[1]
+            if name in getattr(o, "__dict__", ()):  # a cached_property
+                if ev[S] is not None:
+                    attrs_of(o, True)[name] = r, ev[S]
+                else:
+                    ev[S] = attr_event(o, name, r)
             ev[V] = snap(r)
             self.s.append(ev)
             return r
@@ -1889,16 +1971,15 @@ class Frame:
         ev[V] = v = snap(r)
         if type(r) in PLAIN and type(r) not in ATOM:
             ev[S] = grown(ev[S], r, v)
-        s = SH.get(id(o))
-        if s is not None and s.touch and evs[0] is not None and s.touch > evs[0][T] and ev[X] is None:
-            ev[X] = ("stale",)  # the container does not look any more as when it got its name
+        if evs[0] is not None and type(evs[0][V]) is Snap and outdated(evs[0][V], k, r) and (ev[X] is None or ev[X] == ("elsewhere",)):
+            ev[X] = (*(ev[X] or ()), "stale")  # it does not look any more as when it got its name
         self.s.append(ev)
         return r
 
     def sl(self, nid, o, lo, hi, st):
         evs = NODES[nid].kids(self)
         if type(o) not in ATOM:
-            evs = (grown(evs[0], o), *evs[1:])
+            evs = (fresh(evs[0], o), *evs[1:])
         ev = [nid, "slice", evs, None, None, self.ctl, None, tick(), None, None]
         r = getslice(ev, o, slice(lo, hi, st), evs)
         ev[V] = snap(r)
@@ -1916,8 +1997,10 @@ class Frame:
         nd = NODES[nid]
         evs = nd.kids(self)
         ev = [nid, nd.kind, evs, None, None, self.ctl, None, tick(), None, None]
+        star = False
         for e in evs:
             if type(e) is Star:
+                star = True
                 ev[P] = tuple([e.ev if type(e) is Star else e for e in evs])
                 flat = []
                 for e in evs:
@@ -1930,7 +2013,7 @@ class Frame:
         t = type(r)
         if t is tuple or t is list:
             evs = (LOST,) * len(r) if ST.full else fresh_all(evs, r)
-            if len(ev[P]) == len(evs):
+            if not star and len(ev[P]) == len(evs):
                 ev[P] = tuple(evs)
         if t is tuple:
             ev[E] = tuple(evs)
@@ -1951,6 +2034,8 @@ class Frame:
 
     def st(self, nid, v):
         e = NODES[nid].kids(self)[0]
+        if type(v) in PLAIN:
+            e = fresh(e, v)
         if type(v) in (list, tuple):
             self.s.append(Star(e, [x if x is not None else e for x in all_elems(v, e)]))
             return v
@@ -2007,6 +2092,8 @@ class Frame:
                         raise TypeError(f"{self.callee()} got multiple values for keyword argument '{k}'")
                     names.add(k)
         e = NODES[nid].kids(self)[0] if NODES[nid].plan else self.s.pop()
+        if type(v) in DICTS:
+            e = fresh(e, v)
         if is_a(v, dict):
             self.s.append(Star(e, {k: dict_get(v, k, v[k]) or e for k in list(v)}))
         else:
@@ -2028,8 +2115,12 @@ class Frame:
                 flat.append(evs[i])
                 i += 1
         if None not in nd.info and False not in nd.info and len(flat) == len(r):
-            for (k, v), (ke, ve) in zip(r.items(), flat):
+            now = list(evs)
+            for i, ((k, v), (ke, ve)) in enumerate(zip(r.items(), flat)):
+                if type(v) not in ATOM:
+                    now[2 * i + 1] = ve = fresh(ve, v)
                 d[hk(k)] = (v, ve, ke)
+            ev[P] = tuple(now)
         else:
             byid = {}
             for f in flat:
@@ -2273,7 +2364,6 @@ class Frame:
                 i += len(o)
             s.vals[i] = v if t is not bytearray else o[i]
             s.evs[i] = ev
-            s.touch = ev[T]
         elif t in DICTS:
             n = len(o)
             o[k] = v
@@ -2309,6 +2399,7 @@ class Frame:
             s.vals = list(o)
             if len(o) != n:
                 s.cur = ev
+                s.shift(k.indices(n)[0] + len(v), n)
         else:
             s = shadow_list(o) if type(o) is bytearray else None
             o[k] = v
@@ -2464,14 +2555,58 @@ class Frame:
             w = None
         n = tick()
         c = self.cs[d - 1]
-        if nd.info and self.ctl is not c:  # a loop that can end early: earlier rounds did not end it
-            w = (w or ()) + (self.ctl,)
+        if nd.info and self.how is not None:  # a loop that can end early: earlier rounds did not end it
+            w = (w or ()) + (self.how,)
         if n > ST.check:
             housekeep(n)
         if ST.full:
             c = w = None
         self.cs[d] = self.ctl = [nid, "test", evs, None, v, c, None, n, None, w]
         return v
+
+    def tw(self, d):
+        """Before the test of a while."""
+        c = self.cs[d - 1]
+        self.how = self.ctl if self.ctl is not c else None
+        self.ctl = c
+        return d
+
+    def af(self, d, sure):
+        """After an if, a try or a match of which more than one part leads here. See `after` in rewrite.py."""
+        base = self.cs[d - 1]
+        chain = []
+        c = x = self.ctl
+        while x is not None and x is not base and len(chain) < 50:
+            chain.append(x)
+            x = x[C]
+        if x is base and chain:
+            own = chain.pop()
+            part = 1 if own[K] == "test" and not own[V] else 0
+            if chain or own[K] == "caught" and not sure:
+                flag = "inner"  # another part would have led here as well
+            else:
+                flag = None if own[K] == "caught" or sure >> part & 1 else "past"  # another part may have jumped away
+            if flag:
+                c = [*own[:X], (flag,), tick(), own[E], own[W]]
+                for y in reversed(chain):
+                    c = [*y[:C], c, y[X], tick(), y[E], y[W]]
+        self.cs[d - 1] = self.ctl = c
+
+    def al(self, d):
+        """After a loop that can be left in more than one way."""
+        c = self.ctl
+        if c is not None and c[K] in ("test", "end", "caught") and c[X] is None:
+            c = [*c[:X], ("past",), tick(), c[E], c[W]]
+        self.cs[d - 1] = self.ctl = c
+
+    def fb(self, d):
+        """At the start of a finally."""
+        self.cs[-d] = self.ctl
+        self.ctl = self.cs[d + 1] = self.cs[d - 1]
+
+    def fe(self, d):
+        """At its end."""
+        self.ctl = self.cs[-d]
 
     def it(self, nid, o):
         nd = NODES[nid]
@@ -2520,6 +2655,7 @@ class Frame:
         self.wok = 0
         evs = NODES[nid].kids(self)
         self.w.append((v, evs[0]))
+        self.soft = holds_back(v)
         return v
 
     def wr(self, n):
@@ -2536,12 +2672,21 @@ class Frame:
         src = e if o is v else lr[1] if lr is not None and lr[0] is v else None
         owner.v[NODES[nid].info] = [nid, "set", (e,), src, snap(v), self.ctl, None, tick(), None, None]
 
-    def wx(self, d):
-        """After a with. If its body was left by an exception, that was held back: what comes now runs in any case."""
-        if self.wok:
-            self.wok = 0
+    def wy(self, d):
+        """At the start of what is in a with."""
+        self.cs[d] = self.ctl
+        self.cs[-d] = self.soft
+
+    def wx(self, d, way):
+        """After a with. `way`: 0 if there is no way out of it, 1 if it is by an exception, 2 if there is another.
+
+        If its body was left by an exception, that was held back. Then what comes now runs in any case.
+        """
+        if self.wok and (way == 2 or way and not self.cs[-d]):
+            self.cs[d - 1] = self.ctl
         else:
-            self.ctl = self.cs[d]
+            self.ctl = self.cs[d - 1]
+        self.wok = 0
 
     def wt(self, i):
         o, e = self.w.pop()
@@ -3159,6 +3304,17 @@ PARTIALS = weakref.WeakKeyDictionary()  # functools.partial object -> events of 
 HOLE = getattr(functools, "Placeholder", object())
 CARRY = (lambda func, a, k: func(*a, **k)).__code__
 RANDOM = random.seed.__self__  # what the functions of the module random belong to
+
+
+def holds_back(m):
+    """Whether a context manager may keep an exception to itself, so that the program goes on after the with."""
+    t = type(m)
+    if t in MANAGERS:
+        return "ex" in getattr(getattr(m, "gen", None), "gi_code", getframe().f_code).co_names  # it has an except
+    f = getattr(t, "__exit__", None)
+    return t is contextlib.suppress or type(f) is FUNCTION and "__hc0__" in f.__globals__ and "re" in f.__code__.co_names
+
+
 MANAGERS = (contextlib._GeneratorContextManager, contextlib._AsyncGeneratorContextManager)
 STARTED = frozenset((types.GeneratorType, types.CoroutineType, types.AsyncGeneratorType, *MANAGERS))
 
@@ -3397,7 +3553,6 @@ def put_dict(o, k, v, ev, ke, new, nid, ctl):
         s.evs[h] = (v, ev, ke)
         s.cur = [nid, "mut", (ev,), None, None, ctl, None, tick(), None, (s.cur,)]
     else:
-        s.touch = ev[T] if ev is not None else 0
         old = s.evs.get(h)
         s.evs[h] = (v, ev, old[2] if old is not None and old[2] is not None else ke)
 
@@ -3416,8 +3571,7 @@ def delete(o, k, ev, evs):
         if len(s.evs) != len(s.vals):
             s.evs = [None] * len(s.vals)
         s.cur = ev
-        if k == 0:
-            s.moved = ev
+        s.shift(k if type(k) is int else k.indices(n)[0] if type(k) is slice else 0, n)
     elif t in DICTS:
         del o[k]
         s = SH.get(id(o))
@@ -3444,8 +3598,13 @@ def getitem(ev, o, k, evs):
             s = SH.get(id(o))
             if e is None:
                 ev[W] = (current(o),)
-            elif s is not None and s.moved is not None and s.moved[T] > e[T] and k >= 0:
-                ev[W] = (s.moved,)
+            else:
+                k = k + len(o) if k < 0 else k
+                m = s.who_moved(k, e) if s is not None else None
+                if m is not None:
+                    ev[W] = (m,)
+                if e[K] == "sorted" and (m is not None or e[X] != k):
+                    ev[X] = ("elsewhere",)  # it is not there any more where sorting put it
         return r
     if t is str:
         r = o[k]
@@ -3503,15 +3662,16 @@ def twins(o, r, ev):
         return
     inner = lambda x, e: e is not None and type(x) in PLAIN and type(x) not in ATOM and type(x) not in FIXED
     twin = lambda e: [ev[N], "twin", (e,), e, e[V], ev[C], None, tick(), e[E], None]
+    lent = lambda e: [ev[N], "twin", (e,), e, e[V], ev[C], ("lent",), tick(), e[E], None]  # it was there before
     if type(b.evs) is list:
         if len(a.evs) == len(r):
             for i, (x, e) in enumerate(zip(r, b.evs)):
                 if inner(x, e):
-                    a.evs[i] = b.evs[i] = twin(e)
+                    a.evs[i], b.evs[i] = lent(e), twin(e)
     else:
         for h, t in list(b.evs.items()):
             if type(t) is tuple and h in a.evs and inner(t[0], t[1]):
-                a.evs[h] = b.evs[h] = (t[0], twin(t[1]), t[2])
+                a.evs[h], b.evs[h] = (t[0], lent(t[1]), t[2]), (t[0], twin(t[1]), t[2])
 
 
 def shared_by(e):

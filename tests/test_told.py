@@ -298,7 +298,7 @@ CASES = {
     'after a loop': (
         'def find(xs, want):\n    for x in xs:\n        if x == want:\n            return "hit"\n        if x > want:\n            break\n    return "miss"\nprint(find([1, 4], 3))\n',
         'miss',
-        ['line 7: return "miss"', 'line 7 ran because `x > want` was True on line 5'],
+        ['line 7: return "miss"', 'line 7 could have been skipped, but `x > want` was True on line 5'],
     ),
     'captured variables': (
         'def f(a):\n    if not all(x < a for x in [1, 5]):\n        raise ValueError("too big")\nf(3)\n',
@@ -835,6 +835,152 @@ CASES = {
         "xs = [1]\nxs.append(2)\nxs[5] = 1\n",
         "IndexError",
         ["[1, 2][5] = 1 raised IndexError"],
+    ),
+    "a container by its new contents": (
+        'def summary(xs):\n    good = []\n    for x in xs:\n        if x > 1:\n            good.append(x)\n'
+        '    return {"good": good}\nprint(summary([1, 2, 3]))\n',
+        '{',
+        ['return {"good": [2, 3]}'],
+    ),
+    "after a caught raise": (
+        'def f(n):\n    try:\n        if n < 0:\n            raise ValueError\n    except ValueError:\n        pass\n'
+        "    print('after', 1)\nf(3)\n",
+        'after',
+        ["line 7: print('after', 1)", '!because'],
+    ),
+    "in a finally": (
+        "def f(n):\n    try:\n        if n < 0:\n            return 'neg'\n        return 'pos'\n    finally:\n"
+        "        print('closed')\nf(3)\n",
+        'closed',
+        ["line 7: print('closed')", '!because'],
+    ),
+    "after a finally": (
+        "def f(n):\n    try:\n        if n < 0:\n            return 'neg'\n    finally:\n        n += 1\n    print('on', 1)\n"
+        'f(3)\n',
+        'on',
+        ['line 7 ran because `n < 0` was False on line 3'],
+    ),
+    "after a suppressed raise": (
+        'from contextlib import suppress\ndef f(n):\n    with suppress(ValueError):\n        if n < 0:\n'
+        "            raise ValueError\n    print('on', 1)\nf(3)\n",
+        'on',
+        ["line 6: print('on', 1)", '!because'],
+    ),
+    "after a with that raises": (
+        "def f(n):\n    with open('x.txt', 'w') as g:\n        if n < 0:\n            raise ValueError\n    print('on', 1)\n"
+        'f(3)\n',
+        'on',
+        ['line 5 ran because `n < 0` was False on line 3'],
+    ),
+    "past a nested return": (
+        "def f(a, b):\n    if a:\n        if b:\n            return 'both'\n    return 'not both'\nprint(f(0, 1))\n",
+        'not both',
+        ['line 5 could have been skipped, but `a` counted as False on line 2'],
+    ),
+    "past the inner of two tests": (
+        "def f(a, b):\n    if a:\n        if b:\n            return 'both'\n    return 'not both'\nprint(f(1, 0))\n",
+        'not both',
+        ['line 5 ran because `b` counted as False on line 3', '!`a` counted'],
+    ),
+    "a loop left by break or return": (
+        'def f(xs):\n    for x in xs:\n        if x > 5:\n            break\n        if x == 3:\n            return x\n'
+        "    return 'none'\nprint(f([1, 2]))\n",
+        'none',
+        ['line 7 could have been skipped, but `for x in xs` on line 2 came to its end after 2 rounds'],
+    ),
+    "continue and the test after it": (
+        'def g(xs):\n    i = 0\n    while i < len(xs):\n        i += 1\n        if xs[i - 1] % 2:\n            continue\n'
+        '        print("even")\ng([1, 2])\n',
+        'even',
+        ['2 % 2', '1 < 2', '!counted as True'],
+    ),
+    "only so many times for this one": (
+        'xs = [9, 1, 7, 5]\nbest = [1] * 4\nfor i in range(4):\n    for j in range(i):\n        if xs[j] < xs[i]:\n'
+        '            best[i] = best[j] + 1\nprint(best[3])\n',
+        '2',
+        ['best[3] = 1 + 1', 'line 6 did not change it, because `xs[j] < xs[i]` was False on line 5\n'],
+    ),
+    "one update of three keys": (
+        "d = {}\nd.update({'a': 1, 'b': 2, 'c': 3})\nd['x'] = 1\nprint('size', len(d))\n",
+        'size 4',
+        ['the last of 2 changes of its size by then, on lines 2, 3'],
+    ),
+    "a deep copy after a shallow one": (
+        'import copy\nrows = [[1], [2]]\nview = list(rows)\nsave = copy.deepcopy(rows)\nsave[0].append(9)\nprint(save)\n'
+        'print(rows)\n',
+        '9',
+        ['line 5: save[0].append(9)', '!is in both'],
+    ),
+    "sorted and then moved": (
+        "rows = [{'n': 3}, {'n': 1}, {'n': 2}]\nrows.sort(key=lambda r: r['n'])\nrows.pop(0)\nprint('first', rows[0]['n'])\n",
+        'first 2',
+        ['line 1: rows = ', '!put rows[0] there'],
+    ),
+    "sorted and still there": (
+        "rows = [{'n': 3}, {'n': 1}, {'n': 2}]\nrows.sort(key=lambda r: r['n'])\nprint('first', rows[0]['n'])\n",
+        'first 1',
+        ['line 2 put rows[0] there'],
+    ),
+    "moved by the last of two": (
+        'xs = [7, 8, 9]\nxs.insert(0, 1)\nxs.remove(7)\nprint(xs[1])\n',
+        '8',
+        ['line 3 moved it to xs[1]: xs.remove(7)'],
+    ),
+    "a copy was made of it": (
+        "rows = [[1], [2]]\nback = rows[:]\nprint('second', rows[1])\n",
+        ']',
+        ['line 1: rows = [[1], [2]]', '!line 2: back'],
+    ),
+    "one starred argument": (
+        "w = 'end'\nxs = []\nxs.append(2)\nprint(w, *xs)\n",
+        'end',
+        ["print('end', *[2])"],
+    ),
+    "a generator asked with in": (
+        "a, b = 2, 4\nevens = (n for n in [a, 3, b] if n % 2 == 0)\nprint('has', 2 in evens, 7 in evens, list(evens))\n",
+        'has True',
+        ['picked because `n % 2 == 0` was True', 'line 1: a, b = 2, 4'],
+    ),
+    "used up by in": (
+        "a, b = 2, 4\nevens = (n for n in [a, 3, b] if n % 2 == 0)\nx = 7 in evens\nprint('rest', list(evens))\n",
+        '[]',
+        ['it was used up by then: line 3 had gone through all of it'],
+    ),
+    "a date as a key": (
+        'from datetime import date\nhours = {}\nhours[date(2024, 1, 1)] = 7\nhours[date(2024, 1, 2)] = 8\n'
+        'print(hours[date(2024, 1, 1)])\n',
+        '7',
+        ['line 3: hours[date(2024, 1, 1)] = 7'],
+    ),
+    "a dataclass as a key": (
+        'from dataclasses import dataclass\n@dataclass(frozen=True)\nclass P:\n    x: int\nd = {}\nd[P(1)] = 7\nd[P(2)] = 8\n'
+        "print('one', d[P(1)])\n",
+        'one 7',
+        ['line 6: d[P(1)] = 7'],
+    ),
+    "a stale cached_property": (
+        'from functools import cached_property\nclass Order:\n    def __init__(self, items):\n        self.items = items\n'
+        '    @cached_property\n    def total(self):\n        return sum(self.items)\no = Order([5, 20])\nprint(o.total)\n'
+        'o.items.append(3)\nprint("now", o.total)\n',
+        'now 25',
+        ['line 7: return sum(self.items)', 'sum([5, 20]) gave 25'],
+    ),
+    "added to a word": (
+        'def grade(points):\n    g = "B"\n    if points % 10 < 3:\n        g += "-"\n    return g\nprint([grade(82)])\n'
+        'print(grade(82))\n',
+        '[',
+        ['line 4: g += "-"', 'line 4 ran because `points % 10 < 3` was True'],
+    ),
+    "not in stock": (
+        'stock = {"tea": 5}\ndef check(item, n):\n    if stock.get(item, 0) < n:\n        return "short"\n    return "fine"\n'
+        'print(check("Tea", 1))\n',
+        'short',
+        ["there is no 'Tea' in it, but there is 'tea'", "item = 'Tea'"],
+    ),
+    "an item that was replaced": (
+        "xs = [1, 2, 3]\nys = xs\nxs[0] = 5\nprint('sum', ys[0] + xs[1])\n",
+        'sum 7',
+        ['5 + 2'],
     ),
 }  # fmt: skip
 

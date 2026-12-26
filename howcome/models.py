@@ -780,8 +780,8 @@ def l_insert(F, ev, o, a, k, aevs, kevs, oe):
     s.vals.insert(a[0], a[1])
     s.evs.insert(a[0], e)
     grew(s, ev, F, (e, aevs[0]))
-    if a[0] == 0:
-        s.moved = s.cur
+    n = len(o) - 1
+    s.shift(max(0, a[0] + n) + 1 if a[0] < 0 else a[0] + 1, n)
 
 
 def l_pop(F, ev, o, a, k, aevs, kevs, oe):
@@ -793,10 +793,12 @@ def l_pop(F, ev, o, a, k, aevs, kevs, oe):
     ev[S] = e if x is r else None
     if x is not r:
         s.vals, s.evs = list(o), [None] * len(o)
+    at = i + len(o) + 1 if i < 0 else i
+    if e is not None and e[K] == "sorted" and (e[X] != at or s.who_moved(at, e) is not None):
+        ev[X] = ("elsewhere",)
     ev[W] = (s.cur,)
     grew(s, ev, F, (aevs[0],) if aevs else ())
-    if i == 0:
-        s.moved = s.cur
+    s.shift(i, len(o) + 1)
     return r
 
 
@@ -804,11 +806,13 @@ def l_popleft(F, ev, o, a, k, aevs, kevs, oe):
     s = lst(o)
     r = o.popleft(*a, **k)
     if s.vals and s.vals[0] is r:
-        ev[S] = s.evs[0]
+        ev[S] = e = s.evs[0]
+        if e is not None and e[K] == "sorted" and (e[X] != 0 or s.who_moved(0, e) is not None):
+            ev[X] = ("elsewhere",)
     del s.vals[0], s.evs[0]
     ev[W] = (s.cur,)
     grew(s, ev, F, ())
-    s.moved = s.cur
+    s.shift(0, len(o) + 1)
     return r
 
 
@@ -822,7 +826,7 @@ def l_appendleft(F, ev, o, a, k, aevs, kevs, oe):
         s.vals.pop()
         s.evs.pop()
     grew(s, ev, F, (e,))
-    s.moved = s.cur
+    s.shift(1, len(o))
 
 
 def l_change(name):
@@ -861,8 +865,10 @@ def l_change(name):
                 return
         ST.lr = None
         s.cur = [ev[N], "mut", aevs, None, None, F.ctl, None, tick(), None, (s.cur, w)]
-        if name == "remove" and type(old[i]) in ATOM:
-            s.took(old[i])
+        if name == "remove":
+            s.shift(i, n)
+            if type(old[i]) in ATOM:
+                s.took(old[i])
 
     return m
 
@@ -1229,10 +1235,11 @@ def copy_shadow(o, r, ev, deep, seen=None):
         return
     seen[id(o)] = o
     s = SH.get(id(o))
+    own = lambda e: e[S] if deep and e is not None and e[K] == "twin" else e  # that there is a shallow copy is not about this one
     if s is not None and s.obj is o and s.obj.__class__ is type(r):
         if s.evs.__class__ is list and len(o) == len(r):
             sync(s, o)
-            new_list(r, list(s.evs), ev)
+            new_list(r, [own(e) for e in s.evs], ev)
             if deep:
                 for x, y in zip(o, r):
                     copy_shadow(x, y, ev, True, seen)
@@ -1241,7 +1248,7 @@ def copy_shadow(o, r, ev, deep, seen=None):
             for (kx, x), (ky, y) in zip(o.items(), r.items()):
                 t = s.evs.get(hk(kx))
                 if t is not None:
-                    d[hk(ky)] = (y, t[1], t[2])
+                    d[hk(ky)] = (y, own(t[1]), t[2])
                 if deep:
                     copy_shadow(x, y, ev, True, seen)
             new_dict(r, d, ev)
@@ -1258,7 +1265,7 @@ def copy_shadow(o, r, ev, deep, seen=None):
                 y = object.__getattribute__(r, n)
             except AttributeError:
                 continue
-            d[n] = (y, e)
+            d[n] = (y, own(e))
             if deep:
                 copy_shadow(v, y, ev, True, seen)
 
@@ -1559,10 +1566,13 @@ def m_print(F, ev, func, a, k, aevs, kevs):
     sep = " " if sep is None else sep
     end = "\n" if end is None else end
     out, parts, n = [], [], 0
+    given = (None, *aevs, *kevs.values())
+    if any([rt.NODES[c].kind == "star" for c in rt.NODES[ev[N]].ch]) and len(ev[P]) == len(rt.NODES[ev[N]].ch):
+        given = (None, *ev[P][1:])  # print(*xs) is about xs as a whole
 
     def write():
         t = "".join(out)
-        p = [ev[N], "print", (None,) + tuple(aevs) + tuple(kevs.values()), None, t, F.ctl, parts, tick(), None, None]
+        p = [ev[N], "print", given, None, t, F.ctl, parts, tick(), None, None]
         if name is not None:
             emit(name, t, p)
         elif buf is not None:

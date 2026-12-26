@@ -66,6 +66,7 @@ FRAME_READERS = frozenset(("super", "locals", "globals", "vars", "dir", "eval", 
 GUARDS = {}  # file -> [(first line, last line, node id, what has to happen for these lines to run)]
 
 LOOPS = (ast.For, ast.AsyncFor, ast.While)
+TRIES = (ast.Try, ast.TryStar) if sys.version_info >= (3, 11) else (ast.Try,)
 HAS_TEMPLATES = hasattr(ast, "TemplateStr")
 
 
@@ -121,13 +122,49 @@ def escapes(stmts, loop_only=False, raising=True):
     With loop_only, only what ends the surrounding loop for good counts. Without raising, raise does not:
     what comes after a try statement goes on whether something was raised in it or not.
     """
-    for s in body_walk(stmts):
-        if isinstance(s, ast.Return) or (raising and isinstance(s, ast.Raise)):
-            return True
+    if any(isinstance(s, ast.Return) for s in body_walk(stmts)) or raising and raises(stmts):
+        return True
     for s in body_walk(stmts, into_loops=False):
         if isinstance(s, ast.Break) or (isinstance(s, ast.Continue) and not loop_only):
             return True
     return False
+
+
+def raises(stmts):
+    """Whether there is a raise in these statements that no except in them is there for."""
+    for s in stmts:
+        if isinstance(s, ast.Raise):
+            return True
+        if isinstance(s, FUNCTIONS + (ast.ClassDef,)):
+            continue
+        inside = [] if isinstance(s, TRIES) and s.handlers else getattr(s, "body", [])
+        parts = [inside, getattr(s, "orelse", []), getattr(s, "finalbody", []), *(x.body for x in (*getattr(s, "handlers", ()), *getattr(s, "cases", ())))]
+        if any(raises(p) for p in parts):
+            return True
+    return False
+
+
+def certain(stmts):
+    """Whether control is sure to leave these statements early, so that nothing after them runs."""
+    for s in stmts:
+        if isinstance(s, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            return True
+        if isinstance(s, ast.If) and certain(s.body) and certain(s.orelse):
+            return True
+        if isinstance(s, (ast.With, ast.AsyncWith)) and certain(s.body):
+            return True
+        if isinstance(s, TRIES) and (certain(s.finalbody) or certain(s.body + s.orelse) and all(certain(h.body) for h in s.handlers)):
+            return True
+        if isinstance(s, ast.While) and isinstance(s.test, ast.Constant) and s.test.value and not escapes(s.body, loop_only=True):
+            return True
+        if isinstance(s, ast.Match) and takes_all(s.cases[-1].pattern) and all(certain(c.body) for c in s.cases):
+            return True
+    return False
+
+
+def inner_ways_out(stmts):
+    """Whether one of these statements has others in it, and control can leave early from there."""
+    return any(hasattr(s, "body") or isinstance(s, ast.Match) for s in stmts if not isinstance(s, FUNCTIONS + (ast.ClassDef,)) and escapes([s]))
 
 
 ITERABLE = sys.version_info >= (3, 13)  # what Python blames when iterating fails in a comprehension: this, or all of it
@@ -1234,7 +1271,7 @@ class Rewriter:
         return [self.stmt_call("sk", self.num(nd.id, at), *objs, *frames, at=at)]
 
     def settle(self, d, jumps, at):
-        """After a branch: what comes next no longer depends on it, unless it could have jumped away."""
+        """After a statement with others in it: what comes next no longer depends on it, unless it could have jumped away."""
         F = lambda: self.name(self.scope.var, at)
         ctl = lambda ctx: ast.Attribute(F(), "ctl", ctx)
         cs = lambda ctx: ast.Subscript(ast.Attribute(F(), "cs", ast.Load()), ast.Constant(d - 1), ctx)
@@ -1243,6 +1280,28 @@ class Rewriter:
         else:
             new = ast.Assign([ctl(ast.Store())], cs(ast.Load()))
         return [self.place(new, head(at))]
+
+    def base(self, d, at):
+        """Before statements that do not depend on a test of their own, as those in a try."""
+        F = lambda: self.name(self.scope.var, at)
+        to = ast.Subscript(ast.Attribute(F(), "cs", ast.Load()), ast.Constant(d), ast.Store())
+        return [self.place(ast.Assign([to], ast.Attribute(F(), "ctl", ast.Load())), head(at))]
+
+    def after(self, d, jumps, at, parts):
+        """After a statement of which one part of several has run. What comes next depends on which one only if the
+        others were sure to jump away; and if there was a way out in the part that ran, on that."""
+        falls = [p for p in parts if not certain(p)]
+        if not jumps or len(falls) < 2 and not any(map(inner_ways_out, falls)):
+            return self.settle(d, jumps, at)
+        sure = sum(1 << i for i, p in enumerate(parts) if len(falls) - (p in falls) == 0)
+        return [self.stmt_call("af", self.num(d, at), self.num(sure, at), at=head(at))]
+
+    def after_loop(self, d, s):
+        """After a loop. If it can be left by break as well as by return, neither its end nor the break is the reason."""
+        jumps = raises(s.body) or any(isinstance(x, ast.Return) for x in body_walk(s.body))
+        if jumps and any(isinstance(x, ast.Break) for x in body_walk(s.body, into_loops=False)):
+            return [self.stmt_call("al", self.num(d, s), at=head(s))]
+        return self.settle(d, jumps, s)
 
     def guard(self, stmts, nd, how):
         """Notes which node decides whether these statements run."""
@@ -1256,7 +1315,7 @@ class Rewriter:
         self.depth += 1
         d = self.depth
         taken, other = self.changes(s.body), self.changes(s.orelse)
-        jumps = escapes(s.body) or escapes(s.orelse)
+        after = self.after(d, escapes(s.body) or escapes(s.orelse), s, [s.body, s.orelse])
         self.guard(s.body, nd, "true")
         self.guard(s.orelse, nd, "false")
         s.test = self.F("t", self.num(nd.id, s), self.num(d, s), self.operands(nd, [s.test])[0], at=self.blamed(s.test))
@@ -1266,7 +1325,7 @@ class Rewriter:
         s.body = first + self.block(s.body)
         s.orelse = before + self.block(s.orelse)
         self.depth -= 1
-        return [s] + self.settle(d, jumps, s)
+        return [s] + after
 
     def s_While(self, s):
         nd = self.node(s, "while", None, self.pos(s.test))
@@ -1275,12 +1334,13 @@ class Rewriter:
         self.depth += 1
         d = self.depth
         nd.info = escapes(s.body, loop_only=True)
-        jumps = any(isinstance(x, (ast.Return, ast.Raise)) for x in body_walk(s.body))
+        after = self.after_loop(d, s)
         changed = self.changes(s.body)
         other = self.changes(s.orelse)
         later, self.later = self.later, []
         self.guard(s.body, nd, "true")
-        s.test = self.F("t", self.num(nd.id, s), self.num(d, s), self.operands(nd, [s.test])[0], at=self.blamed(s.test))
+        start = self.F("tw", self.num(d, s), at=self.blamed(s.test))  # how the last round went does not matter for this
+        s.test = self.F("t", self.num(nd.id, s), start, self.operands(nd, [s.test])[0], at=self.blamed(s.test))
         self.stmt = 0
         s.body = self.block(s.body)
         s.orelse = self.block(s.orelse)
@@ -1288,7 +1348,7 @@ class Rewriter:
             s.orelse = self.settle(d, False, s.orelse[0]) + s.orelse
         self.later = later
         self.depth -= 1
-        return [s] + self.skip(changed, other, s, "after") + self.settle(d, jumps, s)
+        return [s] + self.skip(changed, other, s, "after") + after
 
     def s_For(self, s):
         nd = self.node(s, "for", self.target_name(s.target))
@@ -1297,7 +1357,7 @@ class Rewriter:
         self.begin(nd)
         self.depth += 1
         d = self.depth
-        jumps = any(isinstance(x, (ast.Return, ast.Raise)) for x in body_walk(s.body))
+        after = self.after_loop(d, s)
         self.guard(s.body, nd, "round")
         shape = self.target_shape(s.target)
         nd.info = (shape or "?", escapes(s.body, loop_only=True))
@@ -1325,7 +1385,7 @@ class Rewriter:
             s.orelse = self.settle(d, False, s.orelse[0]) + s.orelse
         self.later = later
         self.depth -= 1
-        return [s] + self.skip(changed, other, s, "after") + self.settle(d, jumps, s)
+        return [s] + self.skip(changed, other, s, "after") + after
 
     s_AsyncFor = s_For
 
@@ -1335,6 +1395,8 @@ class Rewriter:
 
     def s_With(self, s):
         start = []
+        way = 2 if escapes(s.body, raising=False) else 1 if escapes(s.body) else 0
+        d = self.depth + 1
         for n, i in enumerate(s.items):
             nd = self.node(i.context_expr, "with")
             self.begin(nd)
@@ -1360,8 +1422,11 @@ class Rewriter:
             # unknown. Keep evaluation order native.
             start.insert(0, self.stmt_call("wr", self.num(len(s.items), s), at=s))
         end = self.place(ast.Assign([ast.Attribute(ast.Name(self.scope.var, ast.Load()), "wok", ast.Store())], ast.Constant(1)), head(s))
+        start.append(self.stmt_call("wy", self.num(d, s), at=head(s)))
+        self.depth += 1
         s.body = start + self.block(s.body) + [end]
-        return [s, self.stmt_call("wx", self.num(self.depth, s), at=head(s))]
+        self.depth -= 1
+        return [s, self.stmt_call("wx", self.num(d, s), self.num(way, s), at=head(s))]
 
     s_AsyncWith = s_With
 
@@ -1370,9 +1435,8 @@ class Rewriter:
         d = self.depth
         changed = self.changes(s.body)
         jumps = escapes(s.body, raising=not s.handlers) or any(escapes(h.body) for h in s.handlers) or escapes(s.orelse)
-        self.depth -= 1
-        s.body = self.block(s.body)
-        self.depth += 1
+        after = self.after(d, jumps, s, [s.body + s.orelse, *(h.body for h in s.handlers)]) if s.handlers else self.settle(d, jumps, s)
+        s.body = self.base(d, s) + self.block(s.body)
         for h in s.handlers:
             if h.type is not None:
                 nd = self.node(h, "except")
@@ -1389,11 +1453,14 @@ class Rewriter:
             self.stmt = 0
             start = [self.stmt_call("ex", self.num(nd.id, h), self.num(d, h), at=h)]
             h.body = start + self.skip(changed, self.changes(h.body), h) + self.block(h.body)
-        self.depth -= 1
         s.orelse = self.block(s.orelse)
-        if s.finalbody:
-            s.finalbody = self.settle(d, False, s.finalbody[0]) + self.block(s.finalbody)
-        return [s] + self.settle(d, jumps, s)
+        if s.finalbody:  # it runs in any case
+            self.depth += 1
+            at = head(s.finalbody[0])
+            s.finalbody = [self.stmt_call("fb", self.num(d, at), at=at), *self.block(s.finalbody), self.stmt_call("fe", self.num(d, at), at=at)]
+            self.depth -= 1
+        self.depth -= 1
+        return [s] + after
 
     s_TryStar = s_Try
 
@@ -1405,6 +1472,8 @@ class Rewriter:
         s.subject = self.F("ms", self.num(nd.id, s), self.operands(nd, [s.subject])[0], at=s.subject)
         self.stmt = 0
         jumps = any(escapes(c.body) for c in s.cases)
+        whole_way = s.cases[-1].guard is None and takes_all(s.cases[-1].pattern)
+        after = self.after(d, jumps, s, [c.body for c in s.cases] + ([] if whole_way else [[]]))
         changed = [self.changes(c.body) for c in s.cases]
         for i, c in enumerate(s.cases):
             others = {}, {}
@@ -1435,7 +1504,7 @@ class Rewriter:
                 c.body = self.skip(others, changed[i], c.body[0]) + self.block(c.body)
             else:
                 c.body = [ast.copy_location(ast.Expr(hook), c.pattern)] + self.skip(others, changed[i], c.body[0]) + self.block(c.body)
-        if s.cases[-1].guard is not None or not takes_all(s.cases[-1].pattern):
+        if not whole_way:
             every = {}, {}
             for them in changed:
                 for all_of_them, some in zip(every, them):
@@ -1445,7 +1514,7 @@ class Rewriter:
                 last = self.stmt_call("mz", self.num(whole.id, s), self.num(d, s), at=s)
                 s.cases.append(ast.match_case(ast.copy_location(ast.MatchAs(None, None), s.cases[-1].pattern), None, [last] + self.skip(every, None, s)))
         self.depth -= 1
-        return [s] + self.settle(d, jumps, s)
+        return [s] + after
 
     # -- module ----------------------------------------------------------------
 

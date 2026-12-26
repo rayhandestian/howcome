@@ -7,6 +7,7 @@ const COPIES = new Set(["alias", "twin", "inside", "shape", "now", "set", "param
 const PLAIN_CALLS = new Set("len strip lstrip rstrip upper lower title split join replace str int float bool repr abs round sum min max sorted set list dict tuple frozenset deque defaultdict OrderedDict Counter".split(" "));
 const EMPTY = new Set("set list dict tuple frozenset deque defaultdict OrderedDict Counter str int float bool bytes".split(" "));
 const PARTS = new Set(["sum", "count", "index", "prod", "fsum"]); // calls that are about certain elements
+const COMPARED = new Set(["==", "!=", "<", "<=", ">", ">=", "in", "not in", "is", "is not"]);
 const COMPS = ["listcomp", "setcomp", "dictcomp"];
 const NOT_CODE = new Set(["def", "import", "lost", "const"]);
 
@@ -318,7 +319,7 @@ class Trace {
   back(e, a, b) {
     let ps = this.parts(e);
     if (ps) {
-      if (b === Infinity && ["aug", "op"].includes(this.k[e])) {
+      if (["aug", "op"].includes(this.k[e]) && (b === Infinity || (this.k[e] === "aug" && a <= 0 && b >= this.text(e).length))) {
         // Of a text as a whole, what was added last.
         const last = ps.filter(([, , q]) => q >= 0 && !(this.k[e] === "aug" ? q === this.p[e][0] : this.sameLoop(e, q)));
         if (last.length) ps = last;
@@ -383,7 +384,7 @@ class Trace {
     }
     const sized = (k === "call" && (nd.label === "len" || nd.label === "bool")) || (k === "op" && (nd.label === "in" || nd.label === "not in" || nd.label === "not ")) || k === "test";
     if (sized) {
-      const key = k === "op" && this.text(e) === { in: "True", "not in": "False" }[nd.label] ? w.find((q) => !["mut", "whole", "fed"].includes(this.k[q])) : undefined;
+      const key = k === "op" && this.text(e) === { in: "True", "not in": "False" }[nd.label] ? w.find((q) => !["mut", "whole", "fed"].includes(this.k[q])) ?? w.find((q) => this.k[q] === "fed") : undefined;
       if (key !== undefined) return to(key);
       const m = w.find((q) => this.k[q] === "mut");
       if (m === undefined && k === "op" && ["in", "not in"].includes(nd.label) && this.p[e][1] >= 0) {
@@ -455,7 +456,8 @@ class Trace {
     const x = this.x[e];
     const k = this.k[e];
     if (x && x.el) for (const q of x.el) if (q >= 0) ops.push({ q, i: 99 });
-    if (k !== "whole") for (const q of w) if (this.k[q] === "whole" || this.k[q] === "fed") ops.push({ q, i: 98 });
+    // What a generator gave is told by the call that took it.
+    if (k !== "whole") for (const q of w) if (this.k[q] === "whole" || (this.k[q] === "fed" && this.n[q] !== this.n[e])) ops.push({ q, i: 98 });
     if (!ops.length) return null;
     if (k === "call" && ["any", "all"].includes(this.node(e).label) && x && x.el && x.el.length) return x.el.at(-1); // the one that decided it
     if (k === "call" && this.node(e).label === "sum" && x && x.el && x.el.length > 1 && this.p[e].length > 1 && x.el.every((q) => q >= 0 && this.isLiteral(q) && this.v[q] === this.v[x.el[0]])) return this.p[e][1]; // sum(1 for ...) counts
@@ -481,7 +483,7 @@ class Trace {
       }
       if (k === "op" && sign === "+" && number(t) === 0 && this.p[e].some((r) => r !== q && r >= 0 && number(this.text(r)) !== 0)) s -= 6;
       if (this.sameLoop(e, q)) s -= s > -7 ? 3 : 0.5;
-      else if (this.k[q] === "call" && this.x[q] && this.x[q].absent && k === "op") s -= 3 + (i === 0 ? 1 : 0); // the 0 in d.get(name, 0) + x
+      else if (this.k[q] === "call" && this.x[q] && this.x[q].absent && k === "op") s += COMPARED.has(sign) ? 3 : i === 0 ? -4 : -3; // the 0 in d.get(name, 0) + x
       if (this.k[q] === "param" && this.node(q).label === "self") s -= 6;
       if (/^[-\d.]+$/.test(plain(this.text(e))) && /^-?[\d.]+(e[-+]?\d+)?$/.test(plain(t))) s += 2;
       if (i === 99 && PARTS.has(sign)) s += 12;
@@ -537,12 +539,17 @@ class Trace {
   // The changes that made a container as long as it is, before and including this one: {n, lines: Map}.
   fills(e) {
     const lines = new Map();
-    let n = 0;
+    let n = 0, last = "";
     while (e !== undefined && e >= 0 && n < 100000) {
       if (this.k[e] !== "mut") break;
-      n++;
-      const l = this.node(e).l0;
-      lines.set(l, (lines.get(l) ?? 0) + 1);
+      const it = this.n[e] + ":" + this.c[e];
+      if (it !== last) {
+        // d.update() is one change, however much it adds.
+        last = it;
+        n++;
+        const l = this.node(e).l0;
+        lines.set(l, (lines.get(l) ?? 0) + 1);
+      }
       e = (this.w[e] || []).find((q) => q >= 0 && this.k[q] === "mut");
     }
     return { n, lines };
@@ -584,14 +591,14 @@ class Trace {
     return 0;
   }
 
-  // How many times in a row a test came out like this, up to this one.
+  // How often a test came out like this in a loop. 1 as well if that cannot be said.
   times(c) {
     let n = 0;
-    for (let q = c, far = 0; q !== undefined && q >= 0 && far < 50; far++) {
+    for (let q = c, far = 0; q !== undefined && q >= 0; far++) {
+      if (far >= 50 || (this.n[q] === this.n[c] && !this.alike(q, c))) return 1;
       if (this.n[q] === this.n[c]) {
-        if (!this.alike(q, c)) break;
         n++;
-        far = 0;
+        far = -1;
       }
       const up = this.c[q] >= 0 && this.k[this.c[q]] === "iter" ? this.c[q] : undefined;
       q = (this.w[q] || []).find((r) => r >= 0 && (this.k[r] === "test" || this.k[r] === "iter")) ?? up;
@@ -613,7 +620,7 @@ class Trace {
   // Why a condition is told: how: left, again, out, end, picked or ran, and the event of what it decided about.
   reason(step, before) {
     const c = step.path[0].e;
-    const how = step.left ? (this.node(step.of).kind !== "after" || this.node(c).kind === "while" || this.k[c] === "end" ? "left" : "out") : step.path[0].out ? "absent" : step.of >= 0 && this.k[step.of] === "end" ? "end" : step.of >= 0 && this.k[step.of] === "fell" ? "fell" : ["test", "call"].includes(this.node(c).kind) ? (before && this.sieved(before) ? "fell" : "picked") : "ran";
+    const how = step.left ? (this.node(step.of).kind !== "after" || this.node(c).kind === "while" || this.k[c] === "end" ? "left" : "out") : step.path[0].out ? "absent" : step.of >= 0 && this.k[step.of] === "end" ? "end" : step.of >= 0 && this.k[step.of] === "fell" ? "fell" : this.isPast(c) ? "past" : ["test", "call"].includes(this.node(c).kind) ? (before && this.sieved(before) ? "fell" : "picked") : "ran";
     return { how, of: step.of >= 0 ? this.main(step.of) : -1 };
   }
 
@@ -788,7 +795,7 @@ class Trace {
       for (let o = q; o >= 0 && COPIES.has(this.k[o]); o = this.s[o]) if (this.k[o] === "iter") return -1;
       return q >= 0 && this.k[q] !== "const" ? q : -1;
     }
-    if (k === "call" && ["min", "max"].includes(this.node(e).label) && this.s[e] >= 0) return this.p[e].slice(1).find((q) => q >= 0 && q !== this.s[e] && !this.isConstant(q)) ?? -1; // min(x, 60)
+    if (k === "call" && ["min", "max"].includes(this.node(e).label) && this.s[e] >= 0 && this.p[e].indexOf(this.s[e], 1) > 0) return this.p[e].slice(1).find((q) => q >= 0 && q !== this.s[e] && !this.isConstant(q)) ?? -1; // min(x, 60)
     if (k === "op" && this.node(e).label === "*" && ps && ps.length) {
       // "-" * n
       const q = this.p[e][ps[0][2] === this.p[e][0] ? 1 : 0];
@@ -814,13 +821,18 @@ class Trace {
   }
 
   isCondition(e) {
-    if (e < 0) return false;
+    if (e < 0 || (this.x[e] && this.x[e].inner)) return false; // what is inside it matters, and not this
     if (this.k[e] === "caught" || this.k[e] === "end") return true;
     if (this.k[e] !== "test") return false;
     const nd = this.node(e), q = this.p[e][0];
     // Of what pytest makes of an assert, only the last test says anything, and only if it held.
     if (nd.kind === "if" && this.asserts(e)) return this.text(e) === "False" && nd.ch.length > 0 && this.nodes[nd.ch[0]].label === "not ";
     return !(q >= 0 && this.k[q] === "const"); // not `while True`
+  }
+
+  // Whether a test led past a place where the program may have jumped away, and not for certain.
+  isPast(c) {
+    return !!(this.x[c] && this.x[c].past);
   }
 
   // The path cut into steps, one per statement that ran.
@@ -836,6 +848,7 @@ class Trace {
         continue;
       }
       if (last && (k === "now" || (k === "shape" && nd.stmt !== last.stmt))) continue;
+      if (k === "twin" && this.x[p.e] && this.x[p.e].lent) continue; // somebody made a copy of this one
       if (k === "param" && nd.label === "self") continue;
       if (k === "kept") {
         const c = this.c[p.e];
@@ -855,6 +868,9 @@ class Trace {
       } else if (!nd.l0) {
         if (last) last.path.push(p);
       } else if (!p.because && last && last.kind === "code" && last.stmt === nd.stmt && k !== "param" && this.inside(last, p.e)) {
+        last.path.push(p);
+      } else if (!p.because && last && last.kind === "code" && last.stmt === nd.stmt && k === "set" && nd.id === nd.stmt && this.node(last.root).kind === "target" && this.p[last.root].includes(p.e)) {
+        last.root = p.e; // all of a, b = x
         last.path.push(p);
       } else start(k === "param" || k === "given" ? "param" : "code");
     }
@@ -883,6 +899,12 @@ class Trace {
     if (!made || this.picker(e) < 0 || !this.isLiteral(q)) return -1;
     while (this.k[q] !== "const") q = this.s[q];
     return this.node(q).l0 && this.node(q).stmt !== this.node(e).stmt ? q : -1;
+  }
+
+  // How often a test kept something from being changed, for a step that says so.
+  often(before, step) {
+    const held = before.findLast((t) => t.held.includes(step.of))?.held ?? [];
+    return new Set(held.filter((z) => this.n[z] === this.n[step.of] && this.alike(this.c[z], step.path[0].e))).size;
   }
 
   // The test that ended a loop early, after the last chance to change something had been passed over. Or -1.
@@ -1129,9 +1151,12 @@ class Trace {
   }
 
   origin(q, deep = true) {
+    let there = true, at = null; // whether it is still where sorting put it
     for (let n = 0; n < 40 && q >= 0; n++) {
-      const k = this.k[q];
-      if (k === "sorted" || k === "alias") return [k, q];
+      const k = this.k[q], x = this.x[q] || {};
+      if (k === "alias" || (k === "sorted" && there && (at === null || at === (x.i ?? null)))) return [k, q];
+      if (x.elsewhere || k === "put" || (k === "set" && this.p[q].length > 2)) there = false;
+      if (k === "iter") at = x.i ?? null;
       if (k === "call" && CHOOSERS.has(this.node(q).label) && this.s[q] >= 0) return ["chosen", q];
       if (k === "set") {
         const t = this.s[q];

@@ -472,6 +472,14 @@ function mount(root, data, options = {}) {
     return { text: T.source(nd).replace(/\s+/g, " "), tail: `${T.wasBool(c) ? "was" : "counted as"} ${T.text(c)}` };
   }
 
+  // That something was not found where it was looked for, if e is about that.
+  function missing(e, i) {
+    const key = T.x[e] && T.x[e].absent ? T.asked(e)[1] : -1;
+    if (key < 0) return "";
+    const attr = T.node(e).label === "getattr";
+    return h("p", { class: "note" }, attr ? "It has no " : "There is no ", chip(key, "", () => turn(i, key), T.show(key)), attr ? "" : T.x[e].gone ? " in it any more" : " in it", T.x[e].absent === 1 ? "." : [", but there is ", h("code", {}, T.x[e].absent), "."]);
+  }
+
   // An error and its message. Of a long one, as pytest makes them, the first line.
   const said = (e) => T.show(e, 200).replace(/\n[^]*/, " …");
 
@@ -495,7 +503,7 @@ function mount(root, data, options = {}) {
     // The nearest one, and what it was inside of; the failed tests of an elif before it say little.
     const conds = out.filter((o) => o.c !== undefined).filter((o, j) => !j || T.text(o.c) !== "False").slice(0, 2).map((o) => {
       const { text, tail } = condition(o.c);
-      return h("p", { class: "because" }, "only because ", chip(o.c, "why", () => turn(i, o.c, true), text), " " + tail);
+      return h("p", { class: "because" }, T.isPast(o.c) ? "could have been skipped, but " : "only because ", chip(o.c, "why", () => turn(i, o.c, true), text), " " + tail);
     });
     const r = out.find((o) => o.round);
     return { conds, round: r && T.node(step.root).l0 !== r.line ? `round ${r.round} of the loop on line ${r.line}` : "" };
@@ -578,16 +586,17 @@ function mount(root, data, options = {}) {
       const { how, of } = T.reason(step, S.steps[i - 1]);
       const again = step.left && T.again(step.of) ? " again" : "";
       const about = of >= 0 ? T.node(step.left ? step.of : of) : null;
-      const head = { left: about && [where(about), ` did not change it${again}, because`], out: ["The loop was left there, because"], end: ["Nothing ended it early, because"], fell: ["It came that far because"], absent: ["It was left out there, because"], picked: ["It was picked because"], ran: about && [where(about), " ran because"] }[how];
+      const head = { left: about && [where(about), ` did not change it${again}, because`], out: ["The loop was left there, because"], end: ["Nothing ended it early, because"], fell: ["It came that far because"], absent: ["It was left out there, because"], picked: ["It was picked because"], past: about && [where(about), " could have been skipped, but"], ran: about && [where(about), " ran because"] }[how];
       li.append(num, h("p", { class: "at" }, head ?? "That happened because"));
       if (T.k[c] === "caught") li.append(h("p", { class: "cond" }, h("mark", { class: "why" }, text), " " + tail));
       else {
-        const n = step.left ? new Set(S.steps.slice(0, i).flatMap((s) => s.held).filter((q) => T.n[q] === T.n[step.of] && T.alike(T.c[q], c))).size : how === "end" || how === "fell" ? T.times(c) : 1;
+        const n = step.left ? T.often(S.steps.slice(0, i + 1), step) : how === "end" || how === "fell" ? T.times(c) : 1;
         const there = ` on ${where(nd).replace(/^Line/, "line")}`;
         li.append(h("p", { class: "cond" }, h("code", {}, text), loop ? there : "", " ", h("mark", { class: "why" }, tail), n > 1 ? `, ${n} times` : "", loop ? "" : there));
         const v = values(step, i);
         if (v.any && !["True", "False"].includes(v.el.textContent)) li.append(v.el);
       }
+      li.append(...step.path.map(({ e }) => missing(e, i)));
       const z = T.broke(S.steps.slice(0, i), step);
       if (z >= 0) {
         const { text, tail } = condition(z);
@@ -656,11 +665,7 @@ function mount(root, data, options = {}) {
     }
     let nothing = false;
     for (const [j, { e }] of step.path.entries()) {
-      const key = T.x[e] && T.x[e].absent ? T.asked(e)[1] : -1;
-      if (key >= 0) {
-        const attr = T.node(e).label === "getattr";
-        li.append(h("p", { class: "note" }, attr ? "It has no " : "There is no ", chip(key, "", () => turn(i, key), T.show(key)), attr ? "" : T.x[e].gone ? " in it any more" : " in it", T.x[e].absent === 1 ? "." : [", but there is ", h("code", {}, T.x[e].absent), "."]));
-      }
+      li.append(missing(e, i));
       const made = T.k[e] === "sub" ? T.s[e] : -1;
       if (made >= 0 && T.k[made] === "default" && T.n[made] === T.n[e] && T.p[e][1] >= 0) li.append(h("p", { class: "note" }, "There was no ", chip(T.p[e][1], "", () => turn(i, T.p[e][1]), T.show(T.p[e][1])), " in it, so that was made.")); // defaultdict
       const used = T.used(e, j ? step.path[j - 1].e : step.came);
