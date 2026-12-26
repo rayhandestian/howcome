@@ -3,6 +3,7 @@ come out different have to name it."""
 
 import glob
 import os
+import shutil
 import sys
 
 import pytest
@@ -18,9 +19,11 @@ KNOWN = {"containers": 1, "files": 5}
 
 
 @pytest.mark.parametrize("name", PROGRAMS)
-def test_causes(name, monkeypatch):
+def test_causes(name, monkeypatch, tmp_path):
     monkeypatch.setenv("TRIES", os.environ.get("TRIES", "6"))
-    r = truth.child(PROGRAMS[name])
+    # A changed literal can be the name of a file, so this is done on a copy.
+    copy = shutil.copytree(os.path.join(HERE, "programs"), tmp_path / "programs")
+    r = truth.child(os.path.join(copy, os.path.basename(PROGRAMS[name])))
     assert "skip" not in r, r
     assert r["literals"] and r["hit"]
     assert r["miss"] <= KNOWN.get(name, 0), r["misses"]
