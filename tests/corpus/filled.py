@@ -101,7 +101,7 @@ def child(path):
 def main():
     if sys.argv[1] == "--child":
         return child(sys.argv[2])
-    paths = [q for p in map(pathlib.Path, sys.argv[1:]) for q in (sorted(p.rglob("*.py")) if p.is_dir() else [p])]
+    paths = [q.resolve() for p in map(pathlib.Path, sys.argv[1:]) for q in (sorted(p.rglob("*.py")) if p.is_dir() else [p])]
     programs = checked = wrong = 0
 
     def one(path):
