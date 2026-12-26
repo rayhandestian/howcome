@@ -1564,3 +1564,29 @@ def gen():
 k = gen(); next(k)
 try: k.send(0)
 except StopIteration: print("over")
+
+---
+# a deque that is extended by itself, and a list
+from collections import deque
+d = deque("ab")
+d.extend(d)
+d += d
+xs = [1, 2]
+xs.extend(xs)
+print(list(d), xs)
+print(xs[9])
+---
+# keys that count how often they are compared
+class K:
+    n = 0
+    def __init__(self, x):
+        self.x = x
+    def __hash__(self):
+        return 1
+    def __eq__(self, other):
+        K.n += 1
+        return self.x == other.x
+a, b = K(1), K(2)
+d = {a: "a", b: "b"}
+print(d[a], d[K(2)], K.n)
+print(d[K(3)])

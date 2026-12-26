@@ -750,7 +750,7 @@ def l_extend(F, ev, o, a, k, aevs, kevs, oe):
     if len(a) != 1:
         return o.extend(*a, **k)
     error = None
-    if type(a[0]) is list or type(a[0]) is tuple:
+    if type(a[0]) is list or type(a[0]) is tuple or a[0] is o:
         vals, es = gather(a[0], aevs[0], F, ev)
         vals = list(vals)
         s = lst(o)

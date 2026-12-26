@@ -800,6 +800,8 @@ def outdated(picture, k, r):
     if type(r) not in ATOM:
         r = glance(r)
     if t == "dict":
+        if type(k) not in ATOM:
+            k = glance(k)  # comparing it could run code of the program
         for a, b in items:
             if a == k:
                 return b != r
@@ -1504,7 +1506,10 @@ def exception_event(e):
                 except IndexError:
                     evs = ()
         elif nid := native_at(user):
-            evs = NODES[nid].kids(F)
+            try:
+                evs = NODES[nid].kids(F)
+            except IndexError:  # they have been used already
+                evs = ()
         elif F.s:
             evs = tuple(x for x in F.s if type(x) is list)[-1:]
             nid = evs[0][N] if evs else 0
