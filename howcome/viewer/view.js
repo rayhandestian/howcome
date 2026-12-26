@@ -626,6 +626,9 @@ function mount(root, data, options = {}) {
       li.append(h("code", { class: "vals" }, `${name} = `, chip(e, "on", () => {}, T.show(e, 70))));
     } else if (k === "fell") {
       li.append(h("p", { class: "note" }, h("code", {}, nd.label + "()"), " came to its end without returning anything."));
+    } else if (k === "idle") {
+      const n = T.idles(step.path[0].e);
+      li.append(h("p", { class: "note" }, `There was nothing to add${n > 1 ? `, ${n} times` : ""}.`));
     } else if (T.k[step.root] === "raise") {
       if (v.any) li.append(v.el);
     } else if (k === "str" && T.p[step.path[0].e][0] >= 0 && T.k[T.p[step.path[0].e][0]] === "exc" && ["sub", "attr", "call", "op"].includes(nd.kind)) {

@@ -357,6 +357,11 @@ class Trace {
       const q = w.find((q) => this.k[q] === "mut") ?? w.find((q) => this.noneIn(q));
       return q === undefined ? null : to(q);
     }
+    if (k === "idle") {
+      // What was to be added; why was it empty?
+      const q = this.p[e][0];
+      return q >= 0 && !this.isConstant(q) ? to(q) : null;
+    }
     if (k === "mut") {
       // A container grew or shrank: why, or with what.
       if (this.isCondition(this.c[e])) return to(this.c[e], { because: true, of: e });
@@ -710,8 +715,12 @@ class Trace {
       const next = this.onward(cur.e, came);
       // What could have changed a container since.
       if (next && this.k[next.e] === "mut") for (const q of this.p[cur.e]) for (const z of this.since(q, next.e)) this.base.set(z, next.e), out.push({ e: z, a: 0, b: Infinity, made: false });
+      const idle = !next && !left && this.isBlank(cur.e) ? this.idle(out, cur.e) : -1;
       if (next) cur = next;
-      else if (guard >= 0) {
+      else if (idle >= 0) {
+        cur = { e: idle, a: 0, b: Infinity };
+        guard = -1;
+      } else if (guard >= 0) {
         cur = { e: guard, a: 0, b: Infinity, because: of >= 0, left: of >= 0 && left, of };
         guard = -1;
         left = false;
@@ -766,6 +775,24 @@ class Trace {
       if (this.k[q] !== "kept" && this.k[q] !== "now") return at(this.nodes[this.node(q).stmt], this.node(z));
     }
     return false;
+  }
+
+  // The last time that something was to be added to e, an empty container, and there was nothing to add. Or -1.
+  idle(path, e) {
+    for (const p of path)
+      for (const q of this.w[p.e] || []) {
+        let r = q;
+        while (r >= 0 && this.k[r] === "idle") r = (this.w[r] || [])[0] ?? -1;
+        if (r === e && q !== e) return q;
+      }
+    return -1;
+  }
+
+  // How often that line had nothing to add.
+  idles(q) {
+    let n = 0;
+    for (const at = this.n[q]; q >= 0 && this.k[q] === "idle"; q = (this.w[q] || [])[0] ?? -1) n += this.n[q] === at ? 1 : 0;
+    return n;
   }
 
   // The notes that a container could have been changed after m, latest first.
@@ -1084,7 +1111,7 @@ class Trace {
   // Whether nothing is in it, or it is what was asked for in case there is nothing.
   isEmpty(e) {
     const x = this.x[e], t = this.text(e);
-    if (x && x.el && !x.el.length) return true;
+    if (this.k[e] === "idle" || (x && x.el && !x.el.length)) return true;
     if (this.k[e] === "call" && ["next", "max", "min"].includes(this.node(e).label) && this.s[e] >= 0) return this.p[e].slice(2).includes(this.s[e]);
     return this.isText(e) ? t === "" : ["[]", "()", "{}", "set()", "frozenset()", "deque([])"].includes(t);
   }

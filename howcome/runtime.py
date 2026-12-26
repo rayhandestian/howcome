@@ -762,6 +762,13 @@ def whole(o, ev, nid, ctl, depth=3):
     return [nid, "whole", tuple(es), None, snap(o), ctl, None, tick(), None, (ev, cur) if cur is not None else (ev,)]
 
 
+def idle(s, ev, e):
+    """Something was to be added to a container, and it was empty: a note of that, unless the container has got something
+    in another way."""
+    if s.cur is None or s.cur[K] != "mut":
+        s.cur = [ev[N], "idle", (e,), None, None, ev[C], None, tick(), None, (s.cur,)]
+
+
 def fresh(e, o):
     """e, or if the object it stands for has changed since, a note of what it looks like now."""
     if e is None or type(o) in ATOM or type(e[V]) is not Snap:
@@ -3777,6 +3784,8 @@ def binary(ev, fn, sym, a, b, evs, F, inplace=False):
                 s.vals, s.evs = list(r), ea + eb
                 if b:
                     s.cur = [ev[N], "mut", (evs[1],), None, None, ev[C], None, tick(), None, (s.cur,)]
+                else:
+                    idle(s, ev, evs[1])
             else:
                 new_list(r, ea + eb, ev)
             return r

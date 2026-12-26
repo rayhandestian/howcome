@@ -112,19 +112,23 @@ It works in the other direction as well: click a word in an input file to see wh
 
 An explanation that is sometimes wrong is worse than none, so a large part of the work went into checking. Everything here can be repeated with the scripts in [`tests/`](tests).
 
-**Does the program still do the same thing?** Half of [TheAlgorithms/Python](https://github.com/TheAlgorithms/Python) was run with and without howcome: 604 programs that print the same thing twice. 586 of them printed exactly the same when recorded. 16 were not done after two and a half minutes. The other 2 differ from run to run: one prints how long it took, one a set of objects.
+**Does the program still do the same thing?** Half of [TheAlgorithms/Python](https://github.com/TheAlgorithms/Python) was run with and without howcome: 610 programs that print the same thing twice. 596 of them printed exactly the same when recorded. The other 14 were not done after two and a half minutes.
 
-Then the test suites of 19 libraries, among them Jinja, click, attrs, marshmallow and boltons, with the library and its tests both recorded. Of 12,372 tests, 11 come out differently: 7 measure time or memory, and 4 look at who refers to an object. CPYTHON_SENTENCE
+Then the test suites of 19 libraries, among them Jinja, click, attrs, marshmallow and boltons, with the library and its tests both recorded. Of 12,372 tests, 12 come out differently: 8 measure time or memory, and 4 look at who refers to an object.
 
-234 small programs in [`tests/errors.txt`](tests/errors.txt), most of them with a mistake in them, have to give the same output and the same traceback as without howcome, down to the carets, on Python 3.10 to 3.14 (two of them on all but one of these). (Where an error passes through the standard library on its way, as from `re.sub` into your function and back, the lines about the library itself can be missing.)
+CPython's own tests of the language are harsher, because they look at Python from the inside. Of 17,535 tests in 116 files, 170 (1%) come out differently. Most of those are about reference counts, stack frames, bytecode, sizes in memory, or copies of half-used iterators. Six more files gave no result, four of them because they took too long.
+
+236 small programs in [`tests/errors.txt`](tests/errors.txt), most of them with a mistake in them, have to give the same output and the same traceback as without howcome, down to the carets, on Python 3.10 to 3.14 (two of them on all but one of these). (Where an error passes through the standard library on its way, as from `re.sub` into your function and back, the lines about the library itself can be missing.)
 
 **Are the answers true?** There is a way to find out without trusting howcome. Change one literal in a program, run it with plain Python, and see which words of the output changed. For each of those, howcome's answer, recorded before the change, has to name that literal. This was done with every fifth program of the same collection, parts of which had been used during development. 557 literals were changed, 986 words came out different, and the answers named the literal for 984 of them. The other two were an element that a slice had moved, which is fixed, and a value whose place in a stream depended on the ones before it, which is not.
 
-36 more programs in [`tests/programs`](tests/programs) go through the common parts of the standard library, and are checked the same way with every run of the tests. They have six known misses, such as a file name that comes back from `os.listdir`.
+37 more programs in [`tests/programs`](tests/programs) go through the common parts of the standard library, and are checked the same way with every run of the tests. They have six known misses, such as a file name that comes back from `os.listdir`.
 
-**Do they help?** [QuixBugs](https://github.com/jkoppel/QuixBugs) has 40 small programs with one bug in each, and for 26 of them there is a wrong output to ask about. The faulty line is always among the causes that light up, but in programs this small that is most lines. What counts is the numbered trail: without a single click, it goes through the faulty line in 15 of the 26. From there on, you have to click.
+**Do the numbers fit?** An answer shows each expression with its values filled in, like `46.89 -= 46.89 * 0.1`. So one can simply evaluate them all. For the whole collection, that is 3.4 million expressions in 1,503 files, and every one of them gives what the answer says it gave. (Left out is what cannot be evaluated by itself: values that are shown cut short, objects, and the order of a set.)
 
-**Do the page and the terminal agree?** They are separate programs, one in JavaScript and one in Python. AGREE_PARAGRAPH
+**Do they help?** [QuixBugs](https://github.com/jkoppel/QuixBugs) has 40 small programs with one bug in each, and for 26 of them there is a wrong output to ask about. The faulty line is always among the causes that light up, but in programs this small that is most lines. What counts is the numbered trail: without a single click, it goes through the faulty line in 16 of the 26. From there on, you have to click.
+
+**Do the page and the terminal agree?** They are separate programs, one in JavaScript and one in Python. The tests ask both the same questions about 200 small programs and compare every step. The same comparison for every tenth program of the collection, 3,841 answers about 146 programs, found no difference.
 
 ## What it cannot do
 
@@ -155,6 +159,7 @@ python3 -m pytest                          # needs pytest, and Node for the test
 python3 tools/build_site.py                # makes the built files in docs/
 python3 tools/film.py                      # films the animation above; needs Playwright, Chrome and ffmpeg
 python3 tests/corpus/truth.py --all DIR    # changes literals in all programs under DIR and checks the answers
+python3 tests/corpus/filled.py DIR         # evaluates every expression that an answer could show
 python3 tests/corpus/suites.py DIR NAME    # runs the tests of the library DIR/NAME with and without howcome
 ```
 

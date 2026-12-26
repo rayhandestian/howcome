@@ -987,6 +987,17 @@ CASES = {
         "sum 12",
         ["3 + 9", "!3("],
     ),
+    "nothing to add": (
+        "def subsequences(a, b, k):\n    if k == 0:\n        return []\n    ret = []\n    for i in range(a, b + 1 - k):\n"
+        "        ret.extend([i] + rest for rest in subsequences(i + 1, b, k - 1))\n    return ret\nprint(subsequences(1, 5, 2))\n",
+        "[",
+        ["line 4: ret = []", "line 6, round 3", "there was nothing to add, 3 times", "line 3: return []", "line 3 ran because `k == 0` was True"],
+    ),
+    "nothing passed to add": (
+        "seen = {}\nseen.update({k: 1 for k in [1, 5] if k > 9})\nprint('n', len(seen))\n",
+        "n 0",
+        ["len({}) gave 0", "line 1: seen = {}", "line 2: seen.update", "there was nothing to add", "because `k > 9` was False, 2 times"],
+    ),
 }  # fmt: skip
 
 

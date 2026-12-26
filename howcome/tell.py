@@ -248,6 +248,9 @@ class Tale:
         if k in COMPS and self.empty(e):  # there was nothing to go through; why?
             q = next((q for q in w if self.k[q] == "mut"), next((q for q in w if self.none_in(q)), None))
             return None if q is None else (q, 0, INF, 0, -1)
+        if k == "idle":  # what was to be added; why was it empty?
+            q = self.p[e][0]
+            return (q, 0, INF, 0, -1) if q >= 0 and not self.constant(q) else None
         if k == "mut":
             if self.condition(self.c[e]):
                 return self.c[e], 0, INF, 1, e
@@ -657,10 +660,33 @@ class Tale:
                 for z in [z for q in self.p[e] for z in self.since(q, cur[0])]:
                     self.base[z] = cur[0]
                     out.append((z, 0, INF, False, 0, False, -1))
+            if cur is None and not left and self.blank(e):
+                q = self.idle(out, e)
+                if q >= 0:
+                    cur, guard = (q, 0, INF, 0, -1), -1
             if cur is None and guard >= 0:
                 cur = (guard, 0, INF, 0 if of < 0 else 2 if left else 1, of)
                 guard, left = -1, False
         return out
+
+    def idle(self, path, e):
+        """The last time that something was to be added to e, an empty container, and there was nothing to add. Or -1."""
+        for p in path:
+            for q in self.w[p[0]] or ():
+                r = q
+                while r >= 0 and self.k[r] == "idle":
+                    r = self.w[r][0] if self.w[r] else -1
+                if r == e and q != e:
+                    return q
+        return -1
+
+    def idles(self, q):
+        """How often that line had nothing to add."""
+        n, at = 0, self.n[q]
+        while q >= 0 and self.k[q] == "idle":
+            n += self.n[q] == at
+            q = self.w[q][0] if self.w[q] else -1
+        return n
 
     def since(self, q, m):
         """The notes that a container could have been changed after m, latest first."""
@@ -1127,6 +1153,9 @@ class Tale:
             res.append(f"{head}{place}{rnd}: {paint(code, '1')}")
             if self.k[e0] == "fell":
                 res.append(f"{pad}{nd.label}() came to its end without returning anything")
+            elif self.k[e0] == "idle":
+                n = self.idles(e0)
+                res.append(f"{pad}there was nothing to add" + (f", {n} times" if n > 1 else ""))
             elif self.k[s["root"]] == "iter" or self.k[e0] == "iter":
                 res.append(f"{pad}{self.node(e0).label or nd.label} = {paint(self.show(e0), '33')}")
             elif self.k[s["root"]] == "raise":
@@ -1382,7 +1411,7 @@ class Tale:
     def empty(self, e):
         """Whether nothing is in it, or it is what was asked for in case there is nothing."""
         x, t = self.x[e], self.text(e)
-        if x.__class__ is dict and x.get("el") == []:
+        if self.k[e] == "idle" or x.__class__ is dict and x.get("el") == []:
             return True
         if self.k[e] == "call" and self.node(e).label in ("next", "max", "min") and self.s[e] >= 0:
             return self.s[e] in self.p[e][2:]

@@ -769,6 +769,8 @@ def l_extend(F, ev, o, a, k, aevs, kevs, oe):
         s.vals, s.evs = s.vals[n:], s.evs[n:]
     if es:
         grew(s, ev, F, [*es, aevs[0], current(a[0])])
+    else:
+        rt.idle(s, ev, aevs[0])
     if error is not None:
         raise error
 
@@ -1035,10 +1037,14 @@ def d_update(F, ev, o, a, k, aevs, kevs, oe):
         return o.update(*a, **k)
     if a and type(a[0]) not in PLAIN and not is_a(a[0], It) and type(a[0]) is not It:
         return rt.opaque(F, ev, o.update, a, k, aevs, kevs)
+    some = False
     for x, v, e, ke in dict_items(F, ev, a, k, aevs, kevs):
+        some = True
         n = len(o)
         o[x] = v
         rt.put_dict(o, x, v, put(ev, F, v, e, False), ke, len(o) != n, ev[N], F.ctl)
+    if a and not some:
+        rt.idle(rt.shadow_dict(o), ev, aevs[0])
 
 
 def d_view(name):
@@ -1168,6 +1174,8 @@ def s_update(F, ev, o, a, k, aevs, kevs, oe):
             raise error
     if new:
         grew(s, ev, F, [*new, *aevs, *map(current, a)])
+    elif a:
+        rt.idle(s, ev, aevs[0])
 
 
 def s_drop(name):

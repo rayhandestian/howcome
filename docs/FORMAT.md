@@ -38,6 +38,7 @@ Most kinds are named after the piece of source they come from (`op`, `call`, `su
 | `param`, `called` | a value arriving in a function; the call that it came with |
 | `kept` | a variable that could have been set here and was not, because of the test in `c` |
 | `mut`, `put`, `now`, `whole` | a change to a container; the element that was put in; the container as it was by then; the container with all that is in it |
+| `idle` | something was to be added to an empty container, and there was nothing to add |
 | `sorted`, `inside` | an element where sorting, reversing or shuffling put it; a value in a tuple or list, by way of the line that put the whole of it into another one |
 | `alias`, `twin` | an object that one line put in several places; a list, dict and so on that is in a container and in a shallow copy of it |
 | `used` | the end of the loop that had gone through an iterator before |
