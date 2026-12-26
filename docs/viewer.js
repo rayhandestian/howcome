@@ -419,7 +419,12 @@ class Trace {
       }
     }
     if (k === "fed") return to(this.p[e][0]);
-    if (k === "whole" && w.length && ![...this.p[e], ...w].some((q) => this.k[q] === "mut")) return to(w[0]);
+    if (k === "whole" && w.length && ![...this.p[e], ...w].some((q) => this.k[q] === "mut")) {
+      let o = w[0];
+      for (let i = 0; i < 60 && o >= 0 && (COPIES.has(this.k[o]) || this.s[o] >= 0); i++) o = this.s[o];
+      const put = this.p[e].filter((q) => o >= 0 && q > o && this.k[q] === "set" && this.p[q].length > 2);
+      return to(put.length ? Math.max(...put) : w[0]); // what was put into it last, if it was made with other things in it
+    }
     // Any one of the elements of a display would be a guess.
     if (["list", "tuple", "set", "dict", "shape"].includes(k) && this.p[e].filter((q) => q >= 0).length > 1) return null;
     const q = this.choice(e, w);
