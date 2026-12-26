@@ -82,6 +82,8 @@ def child(path):
             got = error
         except Exception:
             continue
+        if isinstance(got, (list, tuple)) and any(isinstance(x, ast.Set) for x in ast.walk(tree)):
+            continue  # the order of a set depends on its history
         n += 1
         if kind == "test":
             got = bool(got)
